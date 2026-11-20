@@ -1,4 +1,7 @@
-use crate::import::{SurfaceMaterial, SurfaceTexture};
+use crate::{
+    import::{SurfaceMaterial, SurfaceTexture},
+    objects::MeshKey,
+};
 use anyhow::{Result, anyhow, ensure};
 use bytemuck::{Pod, Zeroable};
 use eframe::{
@@ -43,9 +46,11 @@ pub struct Preview {
     vao: glow::VertexArray,
     vertices: glow::Buffer,
     indices: glow::Buffer,
-    batches: Vec<Batch>,
+    meshes: HashMap<MeshKey, Vec<Batch>>,
     textures: HashMap<usize, glow::Texture>,
     view_projection: glow::UniformLocation,
+    model: glow::UniformLocation,
+    normal_transform: glow::UniformLocation,
     texture_mode: glow::UniformLocation,
     pub missing_textures: BTreeSet<String>,
 }
@@ -58,29 +63,41 @@ impl Preview {
         textures: &[TextureImage],
     ) -> Result<Self> {
         let mut geometry = Geometry::default();
-        for article in &track.world {
-            geometry.append(article, article.transform, materials)?;
-        }
-        let mut library = HashMap::new();
-        for article in &track.library {
-            if !article.meshes().is_empty() {
-                library.entry(article.tag).or_insert(article);
-            }
-        }
-        for instance in &track.instances {
-            if let Some(article) = library.get(&instance.tag) {
-                geometry.append(article, instance.transform * article.transform, materials)?;
-            }
-        }
         let mut indices = Vec::new();
-        let mut batches = Vec::new();
-        for (surface, batch_indices) in geometry.indices {
-            batches.push(Batch {
-                surface,
-                count: i32::try_from(batch_indices.len())?,
-                offset: i32::try_from(indices.len() * size_of::<u32>())?,
-            });
-            indices.extend(batch_indices);
+        let mut meshes = HashMap::new();
+        let articles = track
+            .world
+            .iter()
+            .map(|article| (MeshKey::Crp(article.index), article))
+            .chain(
+                track
+                    .library
+                    .iter()
+                    .filter(|article| {
+                        track
+                            .instances
+                            .iter()
+                            .any(|instance| instance.tag == article.tag)
+                    })
+                    .map(|article| (MeshKey::Scn(article.tag), article)),
+            );
+        for (key, article) in articles {
+            if meshes.contains_key(&key) {
+                continue;
+            }
+            geometry.append(article, materials)?;
+            let mut batches = Vec::new();
+            for (surface, batch_indices) in std::mem::take(&mut geometry.indices) {
+                batches.push(Batch {
+                    surface,
+                    count: i32::try_from(batch_indices.len())?,
+                    offset: i32::try_from(indices.len() * size_of::<u32>())?,
+                });
+                indices.extend(batch_indices);
+            }
+            if !batches.is_empty() {
+                meshes.insert(key, batches);
+            }
         }
         ensure!(!indices.is_empty(), "Alps has no drawable triangles");
         // This runs on the UI thread with the eframe OpenGL context current.
@@ -94,6 +111,12 @@ impl Preview {
             let texture_mode = gl
                 .get_uniform_location(program, "texture_mode")
                 .ok_or_else(|| anyhow!("Missing texture mode uniform"))?;
+            let model = gl
+                .get_uniform_location(program, "model")
+                .ok_or_else(|| anyhow!("Missing model uniform"))?;
+            let normal_transform = gl
+                .get_uniform_location(program, "normal_transform")
+                .ok_or_else(|| anyhow!("Missing normal transform uniform"))?;
             let vao = gl.create_vertex_array().map_err(|error| anyhow!(error))?;
             pending.vao = Some(vao);
             let vertex_buffer = gl.create_buffer().map_err(|error| anyhow!(error))?;
@@ -137,8 +160,9 @@ impl Preview {
                 "Cannot upload Alps geometry (OpenGL error {buffer_error:#x})"
             );
 
-            for image in batches
-                .iter()
+            for image in meshes
+                .values()
+                .flatten()
                 .filter_map(|batch| batch.surface.map(|surface| surface.image))
             {
                 if let std::collections::hash_map::Entry::Vacant(entry) =
@@ -155,9 +179,11 @@ impl Preview {
                 vao,
                 vertices: vertex_buffer,
                 indices: index_buffer,
-                batches,
+                meshes,
                 textures: std::mem::take(&mut pending.textures),
                 view_projection,
+                model,
+                normal_transform,
                 texture_mode,
                 missing_textures: geometry.missing,
             })
@@ -169,6 +195,7 @@ impl Preview {
         painter: &egui::Painter,
         rect: egui::Rect,
         view_projection: Mat4,
+        objects: Vec<(MeshKey, Mat4)>,
     ) {
         let preview = self.clone();
         painter.add(egui::PaintCallback {
@@ -190,34 +217,49 @@ impl Preview {
                     );
                     gl.bind_vertex_array(Some(preview.vao));
                     gl.active_texture(glow::TEXTURE0);
-                    for batch in &preview.batches {
-                        let mode = if let Some(surface) = batch.surface {
-                            gl.bind_texture(
-                                glow::TEXTURE_2D,
-                                Some(preview.textures[&surface.image]),
-                            );
-                            for (axis, address) in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T]
-                                .into_iter()
-                                .zip(surface.address)
-                            {
-                                let wrap = match address {
-                                    0 => glow::CLAMP_TO_EDGE,
-                                    2 => glow::MIRRORED_REPEAT,
-                                    _ => glow::REPEAT,
-                                };
-                                gl.tex_parameter_i32(glow::TEXTURE_2D, axis, wrap as i32);
-                            }
-                            if surface.cutout { 2 } else { 1 }
-                        } else {
-                            0
+                    for &(key, model) in &objects {
+                        let Some(batches) = preview.meshes.get(&key) else {
+                            continue;
                         };
-                        gl.uniform_1_i32(Some(&preview.texture_mode), mode);
-                        gl.draw_elements(
-                            glow::TRIANGLES,
-                            batch.count,
-                            glow::UNSIGNED_INT,
-                            batch.offset,
+                        gl.uniform_matrix_4_f32_slice(
+                            Some(&preview.model),
+                            false,
+                            &model.to_cols_array(),
                         );
+                        gl.uniform_matrix_4_f32_slice(
+                            Some(&preview.normal_transform),
+                            false,
+                            &model.inverse().transpose().to_cols_array(),
+                        );
+                        for batch in batches {
+                            let mode = if let Some(surface) = batch.surface {
+                                gl.bind_texture(
+                                    glow::TEXTURE_2D,
+                                    Some(preview.textures[&surface.image]),
+                                );
+                                for (axis, address) in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T]
+                                    .into_iter()
+                                    .zip(surface.address)
+                                {
+                                    let wrap = match address {
+                                        0 => glow::CLAMP_TO_EDGE,
+                                        2 => glow::MIRRORED_REPEAT,
+                                        _ => glow::REPEAT,
+                                    };
+                                    gl.tex_parameter_i32(glow::TEXTURE_2D, axis, wrap as i32);
+                                }
+                                if surface.cutout { 2 } else { 1 }
+                            } else {
+                                0
+                            };
+                            gl.uniform_1_i32(Some(&preview.texture_mode), mode);
+                            gl.draw_elements(
+                                glow::TRIANGLES,
+                                batch.count,
+                                glow::UNSIGNED_INT,
+                                batch.offset,
+                            );
+                        }
                     }
                     gl.bind_texture(glow::TEXTURE_2D, None);
                     gl.bind_vertex_array(None);
@@ -242,13 +284,7 @@ impl Preview {
 }
 
 impl Geometry {
-    fn append(
-        &mut self,
-        article: &ArticleMeshes,
-        transform: Mat4,
-        materials: &[SurfaceMaterial],
-    ) -> Result<()> {
-        let normal_transform = transform.inverse().transpose();
+    fn append(&mut self, article: &ArticleMeshes, materials: &[SurfaceMaterial]) -> Result<()> {
         let palette = [
             [0.45, 0.49, 0.48],
             [0.58, 0.57, 0.51],
@@ -272,18 +308,11 @@ impl Geometry {
             let color = surface.map_or(palette[material % palette.len()], |_| [1.0; 3]);
             u32::try_from(self.vertices.len() + part.mesh.vertices.len())?;
             self.vertices
-                .extend(part.mesh.vertices.iter().map(|vertex| {
-                    Vertex {
-                        position: transform
-                            .transform_point3(Vec3::from(vertex.position))
-                            .to_array(),
-                        normal: normal_transform
-                            .transform_vector3(Vec3::from(vertex.normal))
-                            .normalize_or_zero()
-                            .to_array(),
-                        color,
-                        uv: vertex.uv,
-                    }
+                .extend(part.mesh.vertices.iter().map(|vertex| Vertex {
+                    position: vertex.position,
+                    normal: vertex.normal,
+                    color,
+                    uv: vertex.uv,
                 }));
             self.indices
                 .entry(surface)
@@ -415,13 +444,18 @@ unsafe fn create_program(gl: &glow::Context) -> Result<glow::Program> {
             layout(location = 2) in vec3 color;
             layout(location = 3) in vec2 uv;
             uniform mat4 view_projection;
+            uniform mat4 model;
+            uniform mat4 normal_transform;
             out vec3 shade;
             out vec2 surface_uv;
             void main() {
-                float light = max(0.0, dot(normal, normalize(vec3(0.45, 0.85, 0.25))));
+                vec3 world_normal = mat3(normal_transform) * normal;
+                float magnitude = length(world_normal);
+                if (magnitude > 0.0) world_normal /= magnitude;
+                float light = max(0.0, dot(world_normal, normalize(vec3(0.45, 0.85, 0.25))));
                 shade = color * (0.52 + 0.48 * light);
                 surface_uv = uv;
-                gl_Position = view_projection * vec4(position, 1.0);
+                gl_Position = view_projection * model * vec4(position, 1.0);
             }
         "#,
         ),

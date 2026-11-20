@@ -11,6 +11,10 @@
 - Write documentation, OpenSpec artifacts, and skills in English. Use placeholders for installation paths and other machine-local settings.
 - Treat game installations as read-only. Export to a separate staging folder. Keep game resources, saves, replays, staged exports, build output, and local settings out of Git.
 
+## Computer Use
+
+- After the final UI check, reset the Computer Use session before ending the turn so Windows releases the screen capture and removes the yellow border. For `@oai/sky`, call `mcp__node_repl__js_reset`. For `cua_repl`, call `mcp__cua_repl.js_reset`. Do this automatically, including when UI work is interrupted.
+
 ## Verification
 
 - Run `cargo test --locked` for implementation changes. Run `openspec validate <change> --strict` before closing a change and `openspec validate --specs --strict` after syncing main specs.

@@ -1,7 +1,8 @@
 use crate::{
-    document::{Document, Position},
+    document::{Document, ObjectEdit, Position},
     import::Alps,
     mcp::{Endpoint, SharedDocument},
+    objects::{MeshKey, Transform},
     viewport::{self, Preview, View},
 };
 use anyhow::{Context as _, Result};
@@ -46,11 +47,38 @@ struct Draft {
     fields: [String; 3],
 }
 
+struct ObjectDraft {
+    revision: u64,
+    original: Transform,
+    position: [String; 3],
+    rotation: [String; 3],
+}
+
+impl ObjectDraft {
+    fn new(revision: u64, original: Transform) -> Self {
+        Self {
+            revision,
+            original,
+            position: original.position.map(|axis| axis.to_string()),
+            rotation: original.rotation_degrees.map(|axis| axis.to_string()),
+        }
+    }
+
+    fn pristine(&self) -> bool {
+        self.position == self.original.position.map(|axis| axis.to_string())
+            && self.rotation == self.original.rotation_degrees.map(|axis| axis.to_string())
+    }
+}
+
 struct Editor {
     document: SharedDocument,
     preview: Option<Arc<Preview>>,
     view: View,
     draft: Option<Draft>,
+    objects_tab: bool,
+    selected_object: Option<usize>,
+    object_draft: Option<ObjectDraft>,
+    object_filter: String,
     mcp: Option<Endpoint>,
     status: String,
     error: bool,
@@ -70,6 +98,10 @@ impl Editor {
             preview: None,
             view: View::near([0.0; 3]),
             draft: None,
+            objects_tab: false,
+            selected_object: None,
+            object_draft: None,
+            object_filter: String::new(),
             mcp: None,
             status: String::new(),
             error: false,
@@ -85,7 +117,8 @@ impl Editor {
         let outcome = (|| {
             let gl = gl.context("OpenGL is required for the track viewport")?;
             let track = Alps::load(path)?;
-            let document = Document::new(track.root, track.camera_bytes, &track.scene)?;
+            let mut document = Document::new(track.root, track.camera_bytes, &track.scene)?;
+            document.load_objects(track.objects, track.object_scene, track.track_geometry);
             let preview = Arc::new(Preview::new(
                 gl,
                 &track.geometry,
@@ -94,12 +127,16 @@ impl Editor {
             )?);
             self.view = View::near(document.cameras[0].position);
             let count = document.cameras.len();
+            let objects = document.objects().count();
             if let Some(previous) = self.preview.replace(preview) {
                 previous.destroy(gl);
             }
             *self.document.lock().expect("editor state") = Some(document);
             self.draft = None;
-            Ok(format!("Opened Alps · {count} cameras"))
+            self.selected_object = None;
+            self.object_draft = None;
+            self.object_filter.clear();
+            Ok(format!("Opened Alps · {count} cameras · {objects} objects"))
         })();
         self.report(outcome);
     }
@@ -135,10 +172,45 @@ impl Editor {
                     }
                 }
                 self.draft = None;
+                self.object_draft = None;
             }
-            if ui
-                .add_enabled(open, egui::Button::new("Export scene…"))
-                .clicked()
+            let mut export: Option<fn(&Document, &Path) -> Result<PathBuf>> = None;
+            let has_object_scene = self
+                .document
+                .lock()
+                .expect("editor state")
+                .as_ref()
+                .is_some_and(Document::has_object_scene);
+            ui.add_enabled_ui(open, |ui| {
+                ui.menu_button("Export…", |ui| {
+                    for (label, available, action) in [
+                        (
+                            "Camera scene (.scn)",
+                            true,
+                            Document::export as fn(&Document, &Path) -> Result<PathBuf>,
+                        ),
+                        (
+                            "Object scene (.scn)",
+                            has_object_scene,
+                            Document::export_object_scene,
+                        ),
+                        (
+                            "Track geometry (.crp)",
+                            true,
+                            Document::export_track_geometry,
+                        ),
+                    ] {
+                        if ui
+                            .add_enabled(available, egui::Button::new(label))
+                            .clicked()
+                        {
+                            export = Some(action);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            if let Some(export) = export
                 && let Some(path) = rfd::FileDialog::new()
                     .set_title("Select the export staging folder")
                     .pick_folder()
@@ -149,7 +221,7 @@ impl Editor {
                     .expect("editor state")
                     .as_ref()
                     .context("Open a track first")
-                    .and_then(|document| document.export(&path))
+                    .and_then(|document| export(document, &path))
                     .map(|path| format!("Exported {}", path.display()));
                 self.report(result);
             }
@@ -159,10 +231,17 @@ impl Editor {
     fn inspector(&mut self, ui: &mut egui::Ui) {
         let document = self.document.clone();
         let mut state = document.lock().expect("editor state");
-        ui.heading("Cameras");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.objects_tab, false, "Cameras");
+            ui.selectable_value(&mut self.objects_tab, true, "Objects");
+        });
         ui.add_space(8.0);
         if let Some(document) = state.as_mut() {
-            self.camera_inspector(ui, document);
+            if self.objects_tab {
+                self.object_inspector(ui, document);
+            } else {
+                self.camera_inspector(ui, document);
+            }
         } else {
             ui.label(RichText::new("Open an installation to load Alps.").color(MUTED));
         }
@@ -190,6 +269,131 @@ impl Editor {
                 ui.ctx().copy_text(endpoint.token.clone());
             }
         }
+    }
+
+    fn select_object(&mut self, id: usize) {
+        if self.selected_object != Some(id) {
+            self.selected_object = Some(id);
+            self.object_draft = None;
+        }
+    }
+
+    fn object_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document) {
+        ui.add(
+            egui::TextEdit::singleline(&mut self.object_filter).hint_text("Filter by name or ID"),
+        );
+        let filter = self.object_filter.to_lowercase();
+        let visible: Vec<_> = document
+            .objects()
+            .filter(|object| {
+                filter.is_empty()
+                    || object.name.to_lowercase().contains(&filter)
+                    || object.id.to_string().contains(&filter)
+            })
+            .collect();
+        egui::ScrollArea::vertical()
+            .id_salt("object-list")
+            .max_height(170.0)
+            .show_rows(
+                ui,
+                ui.spacing().interact_size.y,
+                visible.len(),
+                |ui, rows| {
+                    for object in &visible[rows] {
+                        let source = match object.source {
+                            MeshKey::Scn(_) => "SCN",
+                            MeshKey::Crp(_) => "CRP",
+                        };
+                        let response = ui
+                            .add(
+                                egui::Button::selectable(
+                                    self.selected_object == Some(object.id),
+                                    format!("{} · {} · {}", object.id, source, object.name),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&object.name);
+                        if response.clicked() {
+                            self.select_object(object.id);
+                        }
+                        if response.double_clicked() {
+                            self.view.focus(object.transform.position);
+                        }
+                    }
+                },
+            );
+        ui.separator();
+        let Some(object) = self.selected_object.and_then(|id| document.object(id)) else {
+            self.object_draft = None;
+            ui.label(
+                RichText::new("Select an object in the list or near its pivot in the viewport.")
+                    .color(MUTED),
+            );
+            return;
+        };
+        let id = object.id;
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(&object.name).strong());
+            if ui.small_button("Focus").clicked() {
+                self.view.focus(object.transform.position);
+            }
+        });
+        let revision = document.revision();
+        let draft = self
+            .object_draft
+            .get_or_insert_with(|| ObjectDraft::new(revision, object.transform));
+        if draft.revision != revision && draft.pristine() {
+            *draft = ObjectDraft::new(revision, object.transform);
+        }
+        let current = draft.revision == revision;
+        ui.label(RichText::new("Position · game coordinates").color(MUTED));
+        object_fields(ui, "object-position", &mut draft.position);
+        let move_clicked = ui
+            .add_enabled(current, egui::Button::new("Apply position"))
+            .clicked();
+        ui.label(RichText::new("World-axis rotation · degrees from import").color(MUTED));
+        object_fields(ui, "object-rotation", &mut draft.rotation);
+        let rotate_clicked = ui
+            .add_enabled(current, egui::Button::new("Apply rotation"))
+            .clicked();
+        let delete_clicked = ui
+            .add_enabled(current, egui::Button::new("Delete object"))
+            .clicked();
+        if !current {
+            ui.label(
+                RichText::new("The scene changed. Refresh the object before applying.")
+                    .color(ACCENT),
+            );
+            if ui.button("Refresh").clicked() {
+                self.object_draft = None;
+            }
+            return;
+        }
+        let edit = if move_clicked {
+            parse_fields(&draft.position).map(ObjectEdit::Move)
+        } else if rotate_clicked {
+            parse_fields(&draft.rotation).map(ObjectEdit::Rotate)
+        } else if delete_clicked {
+            Ok(ObjectEdit::Delete)
+        } else {
+            return;
+        };
+        let result = edit
+            .and_then(|edit| document.edit_object(id, edit))
+            .map(|result| {
+                if result.object.is_none() {
+                    "Object deleted"
+                } else if result.changed {
+                    "Object updated"
+                } else {
+                    "Object is unchanged"
+                }
+                .to_owned()
+            });
+        if result.is_ok() {
+            self.object_draft = None;
+        }
+        self.report(result);
     }
 
     fn camera_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document) {
@@ -300,11 +504,55 @@ impl Editor {
         };
         self.view.navigate(&response);
         let matrix = self.view.matrix(rect);
-        preview.paint(&painter, rect, matrix);
-        let mut document = self.document.lock().expect("editor state");
+        let shared = self.document.clone();
+        let mut document = shared.lock().expect("editor state");
         let Some(document) = document.as_mut() else {
             return;
         };
+        preview.paint(
+            &painter,
+            rect,
+            matrix,
+            document
+                .objects()
+                .map(|object| (object.source, object.model()))
+                .collect(),
+        );
+        if self.objects_tab {
+            let pointer = response.hover_pos();
+            let mut nearest = None;
+            let mut distance = 14.0;
+            for object in document.objects() {
+                let Some(point) = viewport::project(object.transform.position, matrix, rect) else {
+                    continue;
+                };
+                if self.selected_object == Some(object.id) {
+                    painter.circle_stroke(point, 8.0, (2.0, ACCENT));
+                }
+                if let Some(pointer) = pointer {
+                    let candidate = point.distance(pointer);
+                    if candidate < distance {
+                        distance = candidate;
+                        nearest = Some((object.id, point, &object.name));
+                    }
+                }
+            }
+            if let Some((id, point, name)) = nearest {
+                painter.circle_filled(point, 4.0, ACCENT);
+                painter.text(
+                    point + egui::vec2(10.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    name,
+                    egui::FontId::proportional(13.0),
+                    Color32::WHITE,
+                );
+                if response.clicked() {
+                    self.select_object(id);
+                    ui.ctx().request_repaint();
+                }
+            }
+            return;
+        }
         let pointer = response
             .interact_pointer_pos()
             .filter(|_| response.clicked());
@@ -369,6 +617,19 @@ impl Editor {
             MUTED,
         );
     }
+}
+
+fn object_fields(ui: &mut egui::Ui, id: &str, fields: &mut [String; 3]) {
+    egui::Grid::new(id).show(ui, |ui| {
+        for (axis, field) in ["X", "Y", "Z"].into_iter().zip(fields) {
+            ui.monospace(axis);
+            ui.add_sized(
+                [158.0, 22.0],
+                egui::TextEdit::singleline(field).id_salt((id, axis)),
+            );
+            ui.end_row();
+        }
+    });
 }
 
 impl eframe::App for Editor {

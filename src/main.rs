@@ -1,7 +1,9 @@
 mod app;
+mod crp_export;
 mod document;
 mod import;
 mod mcp;
+mod objects;
 mod viewport;
 
 use anyhow::{Context, Result};

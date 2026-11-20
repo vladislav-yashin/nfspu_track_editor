@@ -13,6 +13,8 @@ use std::{
 
 pub const TRACK_ID: &str = "alps";
 pub const SCENE_PATH: &str = "GameData/Track/alps_cameras.scn";
+pub const OBJECT_SCENE_PATH: &str = "GameData/Track/alps_fstart.scn";
+pub const TRACK_GEOMETRY_PATH: &str = "GameData/Track/alps.crp";
 
 pub struct Alps {
     pub root: PathBuf,
@@ -21,6 +23,9 @@ pub struct Alps {
     pub geometry: TrackGeometry,
     pub materials: Vec<SurfaceMaterial>,
     pub textures: Vec<TextureImage>,
+    pub object_scene: Option<Vec<u8>>,
+    pub track_geometry: Vec<u8>,
+    pub objects: Vec<crate::objects::Object>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -104,6 +109,21 @@ impl Alps {
                 SurfaceMaterial::resolve(material, blend, &images)
             })
             .collect();
+        let object_scene = GamePaths::find_file(&paths.track_dir(), "alps_fstart.scn")
+            .map(fs::read)
+            .transpose()
+            .context("Cannot read forward object scene")?;
+        let track_geometry = fs::read(
+            GamePaths::find_file(&paths.track_dir(), "alps.crp").context("Cannot find alps.crp")?,
+        )
+        .context("Cannot read alps.crp")?;
+        let mut objects = Vec::new();
+        if let Some(source) = &object_scene {
+            crate::objects::read_scn(source, &mut objects)
+                .context("Cannot import forward scene objects")?;
+        }
+        crate::objects::read_crp(&track.crp, &track.crp_data, &geometry, &mut objects)
+            .context("Cannot import CRP articles")?;
         Ok(Self {
             root,
             camera_bytes,
@@ -111,6 +131,9 @@ impl Alps {
             geometry,
             materials,
             textures: track.textures,
+            object_scene,
+            track_geometry,
+            objects,
         })
     }
 }

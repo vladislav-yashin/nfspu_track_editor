@@ -1,6 +1,6 @@
 # Porsche Track Editor
 
-Porsche Track Editor opens the PC game's Alps track in a 3D viewport and edits the positions of its replay cameras. A local MCP client can use the same selection, document, and undo history.
+Porsche Track Editor opens the PC game's Alps track in a 3D viewport and edits replay cameras, scene placements, and track geometry. A local MCP client can edit the same document and use the editor's undo history.
 
 ## Run on Windows
 
@@ -18,17 +18,32 @@ cargo run --locked -- --inspect "<game-installation>"
 
 You can also launch the editor with `--open "<game-installation>"`.
 
-Run `cargo test --locked` for the automated history, staged export, and MCP endpoint checks. The tests use synthetic scenes and require no game installation.
+Run `cargo test --locked` for automated history, staged export, and MCP checks. To also verify both object export formats against installed Alps data, run the fixture test separately.
+
+```powershell
+$env:TRACK_EDITOR_TEST_INSTALLATION = "<game-installation>"
+cargo test --locked installed_alps_object_exports_round_trip -- --ignored
+```
 
 ## Edit and export
 
 1. Select a camera from the viewport or camera list. Use **Focus** to center the view. Right-drag to orbit, middle-drag to pan, and scroll to zoom.
 2. Enter the X, Y, and Z coordinates in game space and select **Apply position**. Use **Undo** and **Redo** for both manual and MCP edits.
-3. Select **Export scene…** and choose an existing folder outside the game installation. The editor writes the complete scene at `GameData/Track/alps_cameras.scn` below that folder. Keep the export folder outside version control.
+3. Choose **Export… → Camera scene (.scn)** and then an existing folder outside the game installation. The editor writes the complete scene at `GameData/Track/alps_cameras.scn` below that folder. Keep the export folder outside version control.
 
 The viewport uses installed Alps textures for the road, terrain, and scenery. Surfaces without a usable texture are shaded. If a texture reference cannot be resolved, hover over the viewport warning for the missing texture names.
 
 The export changes only edited position tokens. Trigger data, camera orientation, and other scene bytes are preserved.
+
+### Edit objects and track geometry
+
+Open **Objects** and select an item from the list or click near its pivot in the viewport. The list labels forward scene placements as **SCN** and drawable track articles as **CRP**. Filter by name or ID and use **Focus** to center the view on the selected object.
+
+- **Apply position** sets the absolute XYZ game-space coordinates of the object's pivot.
+- **Apply rotation** sets the offset from the imported orientation, in degrees around the world X, Y, and Z axes in that order. Enter zero for all three axes to restore the imported orientation.
+- **Delete object** removes the placement or drawable track article. **Undo** and **Redo** apply to UI and MCP edits.
+
+Use **Export… → Object scene (.scn)** to stage `GameData/Track/alps_fstart.scn` and **Export… → Track geometry (.crp)** to stage `GameData/Track/alps.crp`. Export both files when a change spans both sources. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid. The editor works with the forward Alps scene and its track geometry.
 
 ## Connect an MCP client
 
@@ -64,6 +79,16 @@ Call `get_editor_context` after selecting a camera. Copy its `document_id`, `rev
 ```
 
 The result gives the new revision and position. If the tool returns `conflict`, fetch the context again and check the selection before resubmitting. Disable the server to close the endpoint.
+
+Call `list_objects` to get the current `document_id`, `revision`, and list of visible placements and track articles. Each entry includes an `id`, `name`, `source`, `position`, and `rotation_degrees`. The source contains the SCN mesh tag or CRP article index.
+
+| Tool | Arguments in addition to `document_id`, `expected_revision`, and `object_id` |
+| --- | --- |
+| `move_object` | `position` with three game-space coordinates |
+| `rotate_object` | `rotation_degrees` with three world-axis offsets from import |
+| `delete_object` | None |
+
+Object tools address the listed IDs directly. Use the returned revision for the next edit. A successful deletion returns `object: null`. If a call returns `conflict`, refresh the list and check that the intended object still exists before retrying.
 
 ## Verify a scene in OpenUnleashed
 
