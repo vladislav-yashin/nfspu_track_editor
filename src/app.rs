@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use eframe::{
-    egui::{self, Color32, RichText},
+    egui::{self, AtomExt as _, Color32, RichText},
     glow,
 };
 use glam::{Mat4, Vec3};
@@ -18,7 +18,15 @@ use std::{
 };
 
 const ACCENT: Color32 = Color32::from_rgb(110, 224, 205);
-const MUTED: Color32 = Color32::from_rgb(151, 165, 174);
+const MUTED: Color32 = Color32::from_rgb(163, 174, 183);
+const GRAPHITE: Color32 = Color32::from_rgb(24, 29, 35);
+const SURFACE: Color32 = Color32::from_rgb(33, 40, 48);
+const RECESSED: Color32 = Color32::from_rgb(15, 20, 25);
+const BORDER: Color32 = Color32::from_rgb(53, 64, 74);
+const WARNING: Color32 = Color32::from_rgb(241, 195, 122);
+const COMPACT_WIDTH: f32 = 1000.0;
+const COMPACT_INSPECTOR_WIDTH: f32 = 244.0;
+const SCENE_ROW_HEIGHT: f32 = 28.0;
 const AXIS_X: Color32 = Color32::from_rgb(224, 108, 117);
 const AXIS_Y: Color32 = Color32::from_rgb(152, 195, 121);
 const AXIS_Z: Color32 = Color32::from_rgb(97, 175, 239);
@@ -99,13 +107,13 @@ struct ObjectDrag {
     mode: GizmoMode,
     axis: GizmoAxis,
     start_pointer: egui::Pos2,
+    viewport: egui::Rect,
     start_transform: Transform,
     preview: Transform,
     active: bool,
     last_angle: f32,
     angle_delta: f32,
 }
-
 
 pub fn run(installation: Option<PathBuf>, track_id: Option<String>) -> Result<()> {
     let options = eframe::NativeOptions {
@@ -123,18 +131,8 @@ pub fn run(installation: Option<PathBuf>, track_id: Option<String>) -> Result<()
             let mut editor = Editor::new(creation);
             if let Some(path) = installation {
                 editor.discover(&path);
-                if let Some(id) = track_id
-                    && let Some(installation) = &editor.installation
-                {
-                    editor.selected_track = installation
-                        .tracks
-                        .iter()
-                        .position(|track| track.id.eq_ignore_ascii_case(&id));
-                    if editor.selected_track.is_some() {
-                        editor.open_track(creation.gl.as_deref(), false);
-                    } else {
-                        editor.report(Err(anyhow::anyhow!("Track {id:?} is not available")));
-                    }
+                if let Some(id) = track_id {
+                    editor.open_track(&id, creation.gl.as_deref(), false);
                 }
             }
             Ok(Box::new(editor))
@@ -174,8 +172,7 @@ impl ObjectDraft {
 
 struct Editor {
     installation: Option<Installation>,
-    selected_track: Option<usize>,
-    confirm_track_open: bool,
+    pending_track_open: Option<String>,
     document: SharedDocument,
     preview: Option<Arc<Preview>>,
     view: View,
@@ -184,6 +181,8 @@ struct Editor {
     selected_object: Option<usize>,
     object_draft: Option<ObjectDraft>,
     object_filter: String,
+    reveal_selection: bool,
+    compact_inspector_open: bool,
     gizmo_mode: GizmoMode,
     object_drag: Option<ObjectDrag>,
     delete_request: Option<usize>,
@@ -195,16 +194,26 @@ struct Editor {
 impl Editor {
     fn new(creation: &eframe::CreationContext<'_>) -> Self {
         let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(22, 28, 34);
-        visuals.window_fill = visuals.panel_fill;
-        visuals.extreme_bg_color = Color32::from_rgb(15, 20, 25);
-        visuals.selection.bg_fill = Color32::from_rgb(31, 72, 71);
+        visuals.panel_fill = GRAPHITE;
+        visuals.window_fill = GRAPHITE;
+        visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER);
+        visuals.extreme_bg_color = RECESSED;
+        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
+        visuals.widgets.inactive.weak_bg_fill = SURFACE;
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(42, 54, 62);
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(45, 60, 67);
+        visuals.selection.bg_fill = Color32::from_rgb(29, 66, 65);
+        visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
         visuals.hyperlink_color = ACCENT;
-        creation.egui_ctx.set_visuals(visuals);
+        creation.egui_ctx.global_style_mut(|style| {
+            style.visuals = visuals;
+            style.spacing.item_spacing = egui::vec2(8.0, 5.0);
+            style.spacing.button_padding = egui::vec2(9.0, 4.0);
+            style.spacing.interact_size.y = 25.0;
+        });
         Self {
             installation: None,
-            selected_track: None,
-            confirm_track_open: false,
+            pending_track_open: None,
             document: Default::default(),
             preview: None,
             view: View::near([0.0; 3]),
@@ -213,6 +222,8 @@ impl Editor {
             selected_object: None,
             object_draft: None,
             object_filter: String::new(),
+            reveal_selection: false,
+            compact_inspector_open: false,
             gizmo_mode: GizmoMode::Move,
             object_drag: None,
             delete_request: None,
@@ -231,25 +242,24 @@ impl Editor {
         let result = Installation::discover(path).map(|installation| {
             let status = format!("Found {} tracks", installation.tracks.len());
             self.installation = Some(installation);
-            self.selected_track = None;
+            self.pending_track_open = None;
             status
         });
         self.report(result);
     }
 
-    fn open_track(&mut self, gl: Option<&glow::Context>, confirmed: bool) {
-        let (Some(installation), Some(index)) = (&self.installation, self.selected_track) else {
+    fn open_track(&mut self, id: &str, gl: Option<&glow::Context>, confirmed: bool) {
+        let Some(installation) = &self.installation else {
             return;
         };
         let shared = self.document.clone();
         let mut active = shared.lock().expect("editor state");
         if !confirmed && active.as_ref().is_some_and(Document::can_undo) {
-            self.confirm_track_open = true;
+            self.pending_track_open = Some(id.to_owned());
             return;
         }
         let outcome = (|| {
             let gl = gl.context("OpenGL is required for the track viewport")?;
-            let id = &installation.tracks[index].id;
             let track = installation.load(id)?;
             let mut document =
                 Document::new(track.root, track.files, track.camera_bytes, &track.scene)?;
@@ -273,6 +283,7 @@ impl Editor {
             self.object_drag = None;
             self.delete_request = None;
             self.object_filter.clear();
+            self.reveal_selection = false;
             Ok(format!("{count} cameras · {objects} objects"))
         })();
         self.report(outcome);
@@ -280,49 +291,63 @@ impl Editor {
 
     fn toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Porsche Track Editor").size(20.0).strong());
-            ui.add_space(12.0);
-            if ui.button("Open installation…").clicked()
+            let (track_id, undo, redo, has_object_scene) =
+                self.document.lock().expect("editor state").as_ref().map_or(
+                    (None, false, false, false),
+                    |document| {
+                        (
+                            Some(document.track_id().to_owned()),
+                            document.can_undo(),
+                            document.can_redo(),
+                            document.has_object_scene(),
+                        )
+                    },
+                );
+            let active = track_id.as_deref().unwrap_or("No track open");
+            ui.label(
+                RichText::new(active)
+                    .size(16.0)
+                    .strong()
+                    .color(if track_id.is_some() { ACCENT } else { MUTED }),
+            );
+            let mut browse = false;
+            let mut requested_track = None;
+            ui.menu_button("Track…", |ui| {
+                ui.set_min_width(210.0);
+                if let Some(installation) = &self.installation {
+                    ui.label("Installed tracks");
+                    egui::ScrollArea::vertical()
+                        .max_height(230.0)
+                        .show(ui, |ui| {
+                            for track in &installation.tracks {
+                                if ui.button(&track.id).clicked() {
+                                    requested_track = Some(track.id.clone());
+                                }
+                            }
+                        });
+                    ui.separator();
+                }
+                browse = ui.button("Open installation…").clicked();
+                if browse || requested_track.is_some() {
+                    ui.close();
+                }
+            });
+            if browse
                 && let Some(path) = rfd::FileDialog::new()
                     .set_title("Select the game installation")
                     .pick_folder()
             {
                 self.discover(&path);
             }
-            if let Some(installation) = &self.installation {
-                let selected = self.selected_track.map_or("Select track…", |index| {
-                    installation.tracks[index].id.as_str()
-                });
-                egui::ComboBox::from_id_salt("installed-tracks")
-                    .selected_text(selected)
-                    .show_ui(ui, |ui| {
-                        for (index, track) in installation.tracks.iter().enumerate() {
-                            ui.selectable_value(&mut self.selected_track, Some(index), &track.id);
-                        }
-                    });
-                if ui
-                    .add_enabled(
-                        self.selected_track.is_some(),
-                        egui::Button::new("Open track"),
-                    )
-                    .clicked()
-                {
-                    self.open_track(frame.gl().map(Arc::as_ref), false);
-                }
+            if let Some(id) = requested_track {
+                self.open_track(&id, frame.gl().map(Arc::as_ref), false);
+                ui.ctx().request_repaint();
             }
-            let (open, undo, redo) = self
-                .document
-                .lock()
-                .expect("editor state")
-                .as_ref()
-                .map_or((false, false, false), |document| {
-                    (true, document.can_undo(), document.can_redo())
-                });
+            ui.separator();
             let undo_clicked = ui.add_enabled(undo, egui::Button::new("Undo")).clicked();
             let redo_clicked = ui.add_enabled(redo, egui::Button::new("Redo")).clicked();
             if undo_clicked || redo_clicked {
-                let mut document = self.document.lock().expect("editor state");
-                if let Some(document) = document.as_mut() {
+                if let Some(document) = self.document.lock().expect("editor state").as_mut() {
                     if undo_clicked {
                         document.undo();
                     } else {
@@ -333,41 +358,43 @@ impl Editor {
                 self.object_draft = None;
                 self.object_drag = None;
                 self.delete_request = None;
+                let status = if undo_clicked {
+                    "Edit undone"
+                } else {
+                    "Edit redone"
+                };
+                self.report(Ok(status.to_owned()));
             }
             let mut export: Option<fn(&Document, &Path) -> Result<PathBuf>> = None;
-            let has_object_scene = self
-                .document
-                .lock()
-                .expect("editor state")
-                .as_ref()
-                .is_some_and(Document::has_object_scene);
-            ui.add_enabled_ui(open, |ui| {
-                ui.menu_button("Export…", |ui| {
-                    for (label, available, action) in [
-                        (
-                            "Camera scene (.scn)",
-                            true,
-                            Document::export as fn(&Document, &Path) -> Result<PathBuf>,
-                        ),
-                        (
-                            "Object scene (.scn)",
-                            has_object_scene,
-                            Document::export_object_scene,
-                        ),
-                        (
-                            "Track geometry (.crp)",
-                            true,
-                            Document::export_track_geometry,
-                        ),
-                    ] {
-                        if ui
-                            .add_enabled(available, egui::Button::new(label))
-                            .clicked()
-                        {
-                            export = Some(action);
-                            ui.close();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(track_id.is_some(), |ui| {
+                    ui.menu_button(RichText::new("Stage export…").strong(), |ui| {
+                        for (label, available, action) in [
+                            (
+                                "Camera scene (.scn)",
+                                true,
+                                Document::export as fn(&Document, &Path) -> Result<PathBuf>,
+                            ),
+                            (
+                                "Object scene (.scn)",
+                                has_object_scene,
+                                Document::export_object_scene,
+                            ),
+                            (
+                                "Track geometry (.crp)",
+                                true,
+                                Document::export_track_geometry,
+                            ),
+                        ] {
+                            if ui
+                                .add_enabled(available, egui::Button::new(label))
+                                .clicked()
+                            {
+                                export = Some(action);
+                                ui.close();
+                            }
                         }
-                    }
+                    });
                 });
             });
             if let Some(export) = export
@@ -382,37 +409,39 @@ impl Editor {
                     .as_ref()
                     .context("Open a track first")
                     .and_then(|document| export(document, &path))
-                    .map(|path| format!("Exported {}", path.display()));
+                    .map(|path| {
+                        let name = path.file_name().unwrap_or_default().to_string_lossy();
+                        format!("Exported {name} · {}", path.display())
+                    });
                 self.report(result);
             }
         });
     }
 
     fn track_open_dialog(&mut self, ctx: &egui::Context, gl: Option<&glow::Context>) {
-        if !self.confirm_track_open {
+        let Some(id) = self.pending_track_open.as_deref() else {
             return;
-        }
+        };
         let mut confirm = false;
         let mut cancel = false;
         let dialog = egui::Modal::new(egui::Id::new("replace-track")).show(ctx, |ui| {
-            ui.heading("Replace the open track?");
+            ui.heading(format!("Open {id}?"));
             ui.label("Opening a track discards the current edits and undo history.");
             ui.horizontal(|ui| {
-                confirm = ui.button("Open track").clicked();
+                confirm = ui.button("Replace track").clicked();
                 cancel = ui.button("Cancel").clicked();
             });
         });
         if confirm || cancel || dialog.should_close() {
-            self.confirm_track_open = false;
-        }
-        if confirm {
-            self.open_track(gl, true);
+            let requested_track = self.pending_track_open.take();
+            if confirm && let Some(id) = requested_track {
+                self.open_track(&id, gl, true);
+            }
         }
     }
 
-    fn inspector(&mut self, ui: &mut egui::Ui) {
-        let document = self.document.clone();
-        let mut state = document.lock().expect("editor state");
+    fn scene_panel(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Scene");
         ui.horizontal(|ui| {
             if ui
                 .selectable_value(&mut self.objects_tab, false, "Cameras")
@@ -428,19 +457,19 @@ impl Editor {
                 self.draft = None;
             }
         });
-        ui.add_space(8.0);
+        ui.separator();
+        let document = self.document.clone();
+        let mut state = document.lock().expect("editor state");
         if let Some(document) = state.as_mut() {
             if self.objects_tab {
-                self.object_inspector(ui, document);
+                self.object_list(ui, document);
             } else {
-                self.camera_inspector(ui, document);
+                self.camera_list(ui, document);
             }
         }
-        drop(state);
-        ui.add_space(14.0);
-        ui.separator();
-        ui.add_space(10.0);
-        ui.heading("MCP");
+    }
+
+    fn mcp_controls(&mut self, ui: &mut egui::Ui) {
         if self.mcp.is_some() {
             if ui.button("Disable server").clicked() {
                 self.mcp = None;
@@ -472,11 +501,15 @@ impl Editor {
         }
     }
 
-    fn object_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document) {
-        ui.add(
-            egui::TextEdit::singleline(&mut self.object_filter).hint_text("Filter by name or ID"),
-        );
-        let filter = self.object_filter.to_lowercase();
+    fn object_list(&mut self, ui: &mut egui::Ui, document: &Document) {
+        let filter_changed = ui
+            .add(
+                egui::TextEdit::singleline(&mut self.object_filter)
+                    .hint_text("Filter by name or ID")
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+        let filter = self.object_filter.trim().to_lowercase();
         let visible: Vec<_> = document
             .objects()
             .filter(|object| {
@@ -485,38 +518,107 @@ impl Editor {
                     || object.id.to_string().contains(&filter)
             })
             .collect();
-        egui::ScrollArea::vertical()
-            .id_salt("object-list")
-            .max_height(170.0)
-            .show_rows(
-                ui,
-                ui.spacing().interact_size.y,
-                visible.len(),
-                |ui, rows| {
-                    for object in &visible[rows] {
-                        let source = match object.source {
-                            MeshKey::Scn(_) => "SCN",
-                            MeshKey::Crp(_) => "CRP",
-                        };
-                        let response = ui
-                            .add(
-                                egui::Button::selectable(
-                                    self.selected_object == Some(object.id),
-                                    format!("{} · {} · {}", object.id, source, object.name),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&object.name);
-                        if response.clicked() {
-                            self.select_object(object.id);
-                        }
-                        if response.double_clicked() {
-                            self.view.focus(object.transform.position);
-                        }
+        let mut scroll = egui::ScrollArea::vertical().id_salt("object-list");
+        if filter_changed {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        if std::mem::take(&mut self.reveal_selection)
+            && let Some(index) = visible
+                .iter()
+                .position(|object| Some(object.id) == self.selected_object)
+        {
+            scroll = reveal_scene_row(scroll, ui, index);
+        }
+        if visible.is_empty() {
+            ui.label(RichText::new("No matching objects").color(MUTED));
+        }
+        scroll.show_rows(ui, SCENE_ROW_HEIGHT, visible.len(), |ui, rows| {
+            for object in &visible[rows] {
+                let response = scene_row(
+                    ui,
+                    object.id,
+                    &object.name,
+                    &format!("{} #{}", object_source(object.source), object.id),
+                    self.selected_object == Some(object.id),
+                );
+                if response.clicked() {
+                    self.select_object(object.id);
+                }
+                if response.double_clicked() {
+                    self.view.focus(object.transform.position);
+                }
+            }
+        });
+    }
+
+    fn camera_list(&mut self, ui: &mut egui::Ui, document: &mut Document) {
+        let mut scroll = egui::ScrollArea::vertical().id_salt("camera-list");
+        if std::mem::take(&mut self.reveal_selection)
+            && let Some(index) = document
+                .cameras
+                .iter()
+                .position(|camera| Some(camera.id) == document.selected)
+        {
+            scroll = reveal_scene_row(scroll, ui, index);
+        }
+        scroll.show_rows(ui, SCENE_ROW_HEIGHT, document.cameras.len(), |ui, rows| {
+            let mut selected = None;
+            for camera in &document.cameras[rows] {
+                let response = scene_row(
+                    ui,
+                    camera.id,
+                    &camera.name,
+                    &format!("#{}", camera.id),
+                    document.selected == Some(camera.id),
+                );
+                if response.clicked() {
+                    selected = Some(camera.id);
+                }
+                if response.double_clicked() {
+                    self.view.focus(camera.position);
+                }
+            }
+            if let Some(id) = selected {
+                self.select_camera(document, id);
+            }
+        });
+    }
+
+    fn select_camera(&mut self, document: &mut Document, id: usize) {
+        if document.selected != Some(id) {
+            document.select(id);
+            self.draft = None;
+        }
+    }
+
+    fn inspector(&mut self, ui: &mut egui::Ui, compact: bool) {
+        ui.horizontal(|ui| {
+            ui.heading("Inspector");
+            if compact {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Close").clicked() {
+                        self.compact_inspector_open = false;
                     }
-                },
-            );
+                });
+            }
+        });
         ui.separator();
+        let document = self.document.clone();
+        let mut state = document.lock().expect("editor state");
+        if let Some(document) = state.as_mut() {
+            egui::ScrollArea::vertical()
+                .id_salt("inspector-properties")
+                .show(ui, |ui| {
+                    if self.objects_tab {
+                        self.object_inspector(ui, document);
+                    } else {
+                        self.camera_inspector(ui, document);
+                    }
+                });
+        }
+    }
+
+    fn object_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document) {
         let Some(object) = self.selected_object.and_then(|id| document.object(id)) else {
             self.object_draft = None;
             ui.label(
@@ -526,36 +628,14 @@ impl Editor {
             return;
         };
         let id = object.id;
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(&object.name).strong());
-            if ui.small_button("Focus").clicked() {
-                self.view.focus(object.transform.position);
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Viewport gizmo").color(MUTED));
-            if ui
-                .selectable_label(self.gizmo_mode == GizmoMode::Move, "Move")
-                .clicked()
-            {
-                self.gizmo_mode = GizmoMode::Move;
-                self.object_drag = None;
-            }
-            if ui
-                .selectable_label(self.gizmo_mode == GizmoMode::Rotate, "Rotate")
-                .clicked()
-            {
-                self.gizmo_mode = GizmoMode::Rotate;
-                self.object_drag = None;
-            }
-        });
+        ui.label(RichText::new(&object.name).strong());
         ui.label(
-            RichText::new(
-                "Click a mesh to select. Drag a handle to edit; Escape cancels a drag.",
-            )
-            .color(MUTED)
-            .small(),
+            RichText::new(format!("{} #{}", object_source(object.source), id))
+                .monospace()
+                .color(MUTED)
+                .small(),
         );
+        ui.add_space(5.0);
         let revision = document.revision();
         let draft = self
             .object_draft
@@ -564,16 +644,24 @@ impl Editor {
             *draft = ObjectDraft::new(revision, object.transform);
         }
         let current = draft.revision == revision;
-        ui.label(RichText::new("Position · game coordinates").color(MUTED));
-        object_fields(ui, "object-position", &mut draft.position);
+        ui.label(RichText::new("Position").strong());
+        ui.label(RichText::new("Game-space XYZ").small().color(MUTED));
+        coordinate_fields(ui, "object-position", &mut draft.position);
         let move_clicked = ui
             .add_enabled(current, egui::Button::new("Apply position"))
             .clicked();
-        ui.label(RichText::new("World-axis rotation · degrees from import").color(MUTED));
-        object_fields(ui, "object-rotation", &mut draft.rotation);
+        ui.add_space(5.0);
+        ui.label(RichText::new("Rotation").strong());
+        ui.label(
+            RichText::new("World axes · degrees from import")
+                .small()
+                .color(MUTED),
+        );
+        coordinate_fields(ui, "object-rotation", &mut draft.rotation);
         let rotate_clicked = ui
             .add_enabled(current, egui::Button::new("Apply rotation"))
             .clicked();
+        ui.separator();
         let delete_clicked = ui
             .add_enabled(current, egui::Button::new("Delete object…"))
             .clicked();
@@ -617,36 +705,14 @@ impl Editor {
     }
 
     fn camera_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document) {
-        egui::ScrollArea::vertical()
-            .id_salt("camera-list")
-            .max_height(175.0)
-            .show(ui, |ui| {
-                for camera in &document.cameras {
-                    let response = ui.selectable_label(
-                        document.selected == Some(camera.id),
-                        format!("{:02}    {}", camera.id + 1, camera.name),
-                    );
-                    if response.clicked() {
-                        document.selected = Some(camera.id);
-                        self.draft = None;
-                    }
-                    if response.double_clicked() {
-                        self.view.focus(camera.position);
-                    }
-                }
-            });
-        ui.separator();
         let Some(camera) = document.selected_camera() else {
             ui.label(RichText::new("Select a camera in the list or viewport.").color(MUTED));
             return;
         };
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&camera.name).strong());
-            if ui.small_button("Focus").clicked() {
-                self.view.focus(camera.position);
-            }
-        });
-        ui.label(RichText::new("Position · game coordinates").color(MUTED));
+        ui.label(RichText::new(&camera.name).strong());
+        ui.add_space(5.0);
+        ui.label(RichText::new("Position").strong());
+        ui.label(RichText::new("Game-space XYZ").small().color(MUTED));
         let revision = document.revision();
         let draft = self.draft.get_or_insert_with(|| Draft {
             revision,
@@ -660,16 +726,7 @@ impl Editor {
             draft.position = camera.position;
             draft.fields = camera.position.map(|axis| axis.to_string());
         }
-        egui::Grid::new("position-fields").show(ui, |ui| {
-            for (axis, field) in ["X", "Y", "Z"].into_iter().zip(&mut draft.fields) {
-                ui.monospace(axis);
-                ui.add_sized(
-                    [158.0, 22.0],
-                    egui::TextEdit::singleline(field).id_salt(axis),
-                );
-                ui.end_row();
-            }
-        });
+        coordinate_fields(ui, "camera-position", &mut draft.fields);
         let stale_draft = draft.revision != revision;
         if stale_draft {
             ui.label(
@@ -705,6 +762,69 @@ impl Editor {
         } else if refresh {
             self.draft = None;
         }
+    }
+
+    fn viewport_toolbar(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let position = self
+            .document
+            .lock()
+            .expect("editor state")
+            .as_ref()
+            .and_then(|document| {
+                if self.objects_tab {
+                    self.selected_object
+                        .and_then(|id| document.object(id))
+                        .map(|object| object.transform.position)
+                } else {
+                    document.selected_camera().map(|camera| camera.position)
+                }
+            });
+        ui.horizontal(|ui| {
+            if self.objects_tab {
+                ui.add_enabled_ui(position.is_some(), |ui| {
+                    let previous_mode = self.gizmo_mode;
+                    ui.selectable_value(&mut self.gizmo_mode, GizmoMode::Move, "Move");
+                    ui.selectable_value(&mut self.gizmo_mode, GizmoMode::Rotate, "Rotate");
+                    if self.gizmo_mode != previous_mode {
+                        self.object_drag = None;
+                    }
+                });
+                ui.separator();
+            }
+            if ui
+                .add_enabled(position.is_some(), egui::Button::new("Focus"))
+                .clicked()
+                && let Some(position) = position
+            {
+                self.view.focus(position);
+            }
+            if compact {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.toggle_value(&mut self.compact_inspector_open, "Inspector");
+                });
+            }
+        });
+        ui.add_space(3.0);
+    }
+
+    fn compact_inspector(&mut self, ui: &mut egui::Ui, viewport: egui::Rect) -> egui::Rect {
+        let rect = egui::Rect::from_min_max(
+            egui::pos2(viewport.right() - COMPACT_INSPECTOR_WIDTH, viewport.top()),
+            viewport.right_bottom(),
+        );
+        egui::Area::new(egui::Id::new("compact-inspector"))
+            .order(egui::Order::Middle)
+            .fixed_pos(rect.min)
+            .constrain_to(viewport)
+            .show(ui.ctx(), |ui| {
+                ui.set_max_size(rect.size());
+                ui.set_min_size(rect.size());
+                workspace_frame(SURFACE).show(ui, |ui| {
+                    ui.set_min_size(rect.size() - egui::Vec2::splat(24.0));
+                    self.inspector(ui, true);
+                });
+            });
+        rect
     }
 
     fn delete_dialog(&mut self, ctx: &egui::Context) {
@@ -773,16 +893,16 @@ impl Editor {
         }
     }
 
-    fn viewport(&mut self, ui: &mut egui::Ui) {
+    fn viewport(&mut self, ui: &mut egui::Ui, overlay: Option<egui::Rect>) {
         let (response, painter) =
             ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
         let rect = response.rect;
-        painter.rect_filled(rect, 4.0, Color32::from_rgb(13, 19, 25));
+        painter.rect_filled(rect, 4.0, RECESSED);
         let Some(preview) = self.preview.clone() else {
             let hint = if self.installation.is_some() {
-                "Select a track, then click Open track"
+                "Choose a track from the Track menu"
             } else {
-                "Open a game installation to find tracks"
+                "Open a game installation from the Track menu"
             };
             painter.text(
                 rect.center(),
@@ -793,14 +913,16 @@ impl Editor {
             );
             return;
         };
+        let latest_pointer = ui.input(|input| input.pointer.latest_pos());
+        let covered = latest_pointer
+            .is_some_and(|pointer| overlay.is_some_and(|overlay| overlay.contains(pointer)));
         let primary_down = ui.input(|input| input.pointer.primary_down());
-        if self.object_drag.is_none() && self.delete_request.is_none() && !primary_down {
+        if !covered && self.object_drag.is_none() && self.delete_request.is_none() && !primary_down
+        {
             self.view.navigate(&response);
         }
         let matrix = self.view.matrix(rect);
-        let pointer = response
-            .hover_pos()
-            .or_else(|| ui.input(|input| input.pointer.latest_pos()));
+        let pointer = latest_pointer.filter(|_| !covered);
         let primary_pressed =
             ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary));
         let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
@@ -814,7 +936,9 @@ impl Editor {
         if let Some(drag) = &self.object_drag
             && (drag.revision != document.revision()
                 || !self.objects_tab
-                || self.selected_object != Some(drag.id))
+                || self.selected_object != Some(drag.id)
+                || drag.viewport != rect
+                || covered)
         {
             self.object_drag = None;
         }
@@ -841,16 +965,12 @@ impl Editor {
                     }
                 }
                 if !primary_down {
-                    if drag.active
-                        && rect.contains(pointer)
-                        && drag.preview != drag.start_transform
+                    if drag.active && rect.contains(pointer) && drag.preview != drag.start_transform
                     {
                         let id = drag.id;
                         let edit = match drag.mode {
                             GizmoMode::Move => ObjectEdit::Move(drag.preview.position),
-                            GizmoMode::Rotate => {
-                                ObjectEdit::Rotate(drag.preview.rotation_degrees)
-                            }
+                            GizmoMode::Rotate => ObjectEdit::Rotate(drag.preview.rotation_degrees),
                         };
                         let result = document.edit_object(id, edit).map(|result| {
                             if !result.changed {
@@ -866,6 +986,7 @@ impl Editor {
                             self.object_draft = None;
                         }
                         self.report(result);
+                        ui.ctx().request_repaint();
                     }
                     keep = false;
                 }
@@ -892,10 +1013,16 @@ impl Editor {
             self.object_draft = None;
         }
         let gizmo = selection.as_ref().and_then(|(_, transform)| {
-            gizmo_screen(&self.view, matrix, rect, transform.position, self.gizmo_mode)
+            gizmo_screen(
+                &self.view,
+                matrix,
+                rect,
+                transform.position,
+                self.gizmo_mode,
+            )
         });
         let hovered = match (&gizmo, pointer) {
-            (Some(gizmo), Some(pointer)) if self.object_drag.is_none() => {
+            (Some(gizmo), Some(pointer)) if response.hovered() && self.object_drag.is_none() => {
                 hit_gizmo(gizmo, pointer, self.gizmo_mode)
             }
             _ => None,
@@ -920,7 +1047,7 @@ impl Editor {
         if !self.objects_tab {
             let pointer = response
                 .interact_pointer_pos()
-                .filter(|_| response.clicked());
+                .filter(|_| !covered && response.clicked_by(egui::PointerButton::Primary));
             let mut nearest = None;
             let mut distance = 14.0;
             for camera in &document.cameras {
@@ -965,8 +1092,8 @@ impl Editor {
                 }
             }
             if let Some(id) = nearest {
-                document.select(id);
-                self.draft = None;
+                self.select_camera(document, id);
+                self.reveal_selection = true;
                 ui.ctx().request_repaint();
             }
             paint_viewport_help(&painter, rect, "WASD move   Right drag look", 200.0);
@@ -988,7 +1115,7 @@ impl Editor {
             if selection.as_ref().is_some_and(|(id, _)| *id == object.id) {
                 painter.circle_stroke(point, 8.0, (2.0, ACCENT));
             }
-            if let Some(pointer) = pointer {
+            if let Some(pointer) = pointer.filter(|_| response.hovered()) {
                 let candidate = point.distance(pointer);
                 if candidate < pivot_distance {
                     pivot_distance = candidate;
@@ -1028,6 +1155,7 @@ impl Editor {
         if self.object_drag.is_none()
             && self.delete_request.is_none()
             && !consumed
+            && !covered
             && primary_pressed
             && response.hovered()
             && let (Some(gizmo), Some(pointer), Some((id, transform))) =
@@ -1047,6 +1175,7 @@ impl Editor {
                         mode: GizmoMode::Move,
                         axis,
                         start_pointer: pointer,
+                        viewport: rect,
                         start_transform: *transform,
                         preview: *transform,
                         active: false,
@@ -1063,6 +1192,7 @@ impl Editor {
                         mode: GizmoMode::Rotate,
                         axis,
                         start_pointer: pointer,
+                        viewport: rect,
                         start_transform: *transform,
                         preview: *transform,
                         active: false,
@@ -1076,6 +1206,7 @@ impl Editor {
         }
 
         if !consumed
+            && !covered
             && self.delete_request.is_none()
             && response.clicked_by(egui::PointerButton::Primary)
         {
@@ -1091,7 +1222,10 @@ impl Editor {
             });
             let target = picked.or_else(|| pivot_nearest.map(|(id, _)| id));
             match target {
-                Some(id) => self.select_object(id),
+                Some(id) => {
+                    self.select_object(id);
+                    self.reveal_selection = true;
+                }
                 None => {
                     self.selected_object = None;
                     self.object_draft = None;
@@ -1099,22 +1233,117 @@ impl Editor {
             }
             ui.ctx().request_repaint();
         }
-        paint_viewport_help(
-            &painter,
-            rect,
-            "Left click select   Drag handle edit   Esc cancel   WASD move   Right drag look",
-            440.0,
-        );
+        if overlay.is_some() {
+            paint_viewport_help(&painter, rect, "WASD move   Right drag look", 200.0);
+        } else {
+            paint_viewport_help(
+                &painter,
+                rect,
+                "Left click select   Drag handle edit   Esc cancel   WASD move   Right drag look",
+                440.0,
+            );
+        }
+    }
+
+    fn footer(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let mcp_state = if self.mcp.is_some() {
+                "MCP: On"
+            } else {
+                "MCP: Off"
+            };
+            ui.menu_button(mcp_state, |ui| {
+                ui.set_min_width(200.0);
+                self.mcp_controls(ui);
+            });
+            if let Some(preview) = &self.preview
+                && !preview.missing_textures.is_empty()
+            {
+                let count = preview.missing_textures.len();
+                ui.menu_button(
+                    RichText::new(format!("Texture warnings ({count})")).color(WARNING),
+                    |ui| {
+                        ui.set_width(320.0);
+                        ui.label(RichText::new("Unresolved textures").strong());
+                        ui.label("Affected surfaces use fallback shading.");
+                        egui::ScrollArea::vertical()
+                            .max_height(210.0)
+                            .show(ui, |ui| {
+                                for name in &preview.missing_textures {
+                                    ui.monospace(name);
+                                }
+                            });
+                    },
+                );
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                if !self.status.is_empty() {
+                    ui.add(
+                        egui::Label::new(RichText::new(&self.status).color(if self.error {
+                            Color32::LIGHT_RED
+                        } else {
+                            MUTED
+                        }))
+                        .truncate(),
+                    )
+                    .on_hover_text(&self.status);
+                }
+            });
+        });
     }
 }
 
-fn object_fields(ui: &mut egui::Ui, id: &str, fields: &mut [String; 3]) {
+fn workspace_frame(fill: Color32) -> egui::Frame {
+    egui::Frame::new().fill(fill).inner_margin(12)
+}
+
+fn object_source(source: MeshKey) -> &'static str {
+    match source {
+        MeshKey::Scn(_) => "SCN",
+        MeshKey::Crp(_) => "CRP",
+    }
+}
+
+fn scene_row(
+    ui: &mut egui::Ui,
+    id: usize,
+    name: &str,
+    metadata: &str,
+    selected: bool,
+) -> egui::Response {
+    let width = ui.available_width();
+    ui.push_id(id, |ui| {
+        let name_atom = name
+            .atom_grow(true)
+            .atom_shrink(true)
+            .atom_align(egui::Align2::LEFT_CENTER);
+        let metadata = RichText::new(metadata).monospace().small().color(MUTED);
+        ui.add(
+            egui::Button::selectable(selected, (name_atom, metadata))
+                .truncate()
+                .min_size(egui::vec2(width, SCENE_ROW_HEIGHT)),
+        )
+        .on_hover_text(name)
+    })
+    .inner
+}
+
+fn reveal_scene_row(scroll: egui::ScrollArea, ui: &egui::Ui, index: usize) -> egui::ScrollArea {
+    let row_height = SCENE_ROW_HEIGHT + ui.spacing().item_spacing.y;
+    scroll.vertical_scroll_offset(
+        ((index as f32 + 0.5) * row_height - ui.available_height() / 2.0).max(0.0),
+    )
+}
+
+fn coordinate_fields(ui: &mut egui::Ui, id: &str, fields: &mut [String; 3]) {
     egui::Grid::new(id).show(ui, |ui| {
         for (axis, field) in ["X", "Y", "Z"].into_iter().zip(fields) {
             ui.monospace(axis);
             ui.add_sized(
-                [158.0, 22.0],
-                egui::TextEdit::singleline(field).id_salt((id, axis)),
+                [158.0, 25.0],
+                egui::TextEdit::singleline(field)
+                    .id_salt((id, axis))
+                    .font(egui::TextStyle::Monospace),
             );
             ui.end_row();
         }
@@ -1134,7 +1363,8 @@ fn update_move_preview(
     };
     let units_per_pixel = view.units_per_pixel(drag.start_transform.position, rect);
     let axis_world_length = GIZMO_AXIS_PIXELS * units_per_pixel;
-    let axis_end = Vec3::from(drag.start_transform.position) + drag.axis.vector() * axis_world_length;
+    let axis_end =
+        Vec3::from(drag.start_transform.position) + drag.axis.vector() * axis_world_length;
     let Some(end) = viewport::project_unclipped(axis_end.to_array(), matrix, rect) else {
         return;
     };
@@ -1252,11 +1482,7 @@ fn ring_screen_points(
     rect: egui::Rect,
 ) -> Vec<egui::Pos2> {
     const SEGMENTS: usize = 72;
-    let helper = if axis.x.abs() < 0.9 {
-        Vec3::X
-    } else {
-        Vec3::Y
-    };
+    let helper = if axis.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
     let u = axis.cross(helper).normalize();
     let v = axis.cross(u).normalize();
     (0..=SEGMENTS)
@@ -1269,11 +1495,7 @@ fn ring_screen_points(
         .unwrap_or_default()
 }
 
-fn hit_gizmo(
-    gizmo: &GizmoScreen,
-    pointer: egui::Pos2,
-    mode: GizmoMode,
-) -> Option<GizmoHandle> {
+fn hit_gizmo(gizmo: &GizmoScreen, pointer: egui::Pos2, mode: GizmoMode) -> Option<GizmoHandle> {
     if pointer.distance(gizmo.delete) <= DELETE_HIT_PIXELS {
         return Some(GizmoHandle::Delete);
     }
@@ -1376,11 +1598,7 @@ fn paint_gizmo(
         }
     }
     painter.circle_filled(gizmo.pivot, 3.5, Color32::WHITE);
-    painter.circle_stroke(
-        gizmo.pivot,
-        4.5,
-        egui::Stroke::new(1.0_f32, Color32::BLACK),
-    );
+    painter.circle_stroke(gizmo.pivot, 4.5, egui::Stroke::new(1.0_f32, Color32::BLACK));
     let hovered_delete = hovered == Some(GizmoHandle::Delete);
     let color = if hovered_delete {
         Color32::from_rgb(255, 150, 155)
@@ -1419,17 +1637,12 @@ fn lighten(color: Color32) -> Color32 {
     )
 }
 
-fn paint_viewport_help(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    text: &str,
-    width: f32,
-) {
+fn paint_viewport_help(painter: &egui::Painter, rect: egui::Rect, text: &str, width: f32) {
     let help = egui::Rect::from_min_size(
         rect.left_bottom() + egui::vec2(12.0, -39.0),
         egui::vec2(width, 26.0),
     );
-    painter.rect_filled(help, 4.0, Color32::from_rgb(22, 31, 38));
+    painter.rect_filled(help, 4.0, GRAPHITE);
     painter.text(
         help.center(),
         egui::Align2::CENTER_CENTER,
@@ -1441,47 +1654,37 @@ fn paint_viewport_help(
 
 impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        egui::Panel::top("toolbar").show_inside(ui, |ui| self.toolbar(ui, frame));
+        let compact = ui.available_width() < COMPACT_WIDTH;
+        egui::Panel::top("toolbar")
+            .frame(workspace_frame(GRAPHITE).inner_margin(egui::Margin::symmetric(12, 8)))
+            .show_inside(ui, |ui| self.toolbar(ui, frame));
         self.track_open_dialog(ui.ctx(), frame.gl().map(Arc::as_ref));
-        egui::Panel::bottom("status").show_inside(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if let Some(document) = self.document.lock().expect("editor state").as_ref() {
-                    ui.label(RichText::new(document.track_id()).strong());
-                    ui.separator();
-                }
-                ui.label(RichText::new(&self.status).color(if self.error {
-                    Color32::LIGHT_RED
-                } else {
-                    MUTED
-                }));
-            });
-            if let Some(preview) = &self.preview
-                && !preview.missing_textures.is_empty()
-            {
-                ui.label(
-                    RichText::new(format!(
-                        "Unresolved track textures ({}). Affected surfaces use shading.",
-                        preview.missing_textures.len()
-                    ))
-                    .color(Color32::LIGHT_YELLOW),
-                )
-                .on_hover_ui(|ui| {
-                    let names = preview
-                        .missing_textures
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>();
-                    ui.label(format!("Missing textures: {}", names.join(", ")));
-                });
-            }
-        });
-        egui::Panel::left("inspector")
-            .exact_size(247.0)
+        egui::Panel::bottom("status")
+            .frame(workspace_frame(GRAPHITE).inner_margin(egui::Margin::symmetric(12, 5)))
+            .show_inside(ui, |ui| self.footer(ui));
+        egui::Panel::left("scene")
+            .exact_size(if compact { 190.0 } else { 224.0 })
             .resizable(false)
+            .frame(workspace_frame(GRAPHITE))
+            .show_inside(ui, |ui| self.scene_panel(ui));
+        if !compact {
+            egui::Panel::right("inspector")
+                .exact_size(260.0)
+                .resizable(false)
+                .frame(workspace_frame(GRAPHITE))
+                .show_inside(ui, |ui| self.inspector(ui, false));
+        }
+        egui::CentralPanel::default()
+            .frame(workspace_frame(RECESSED))
             .show_inside(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui))
+                self.viewport_toolbar(ui, compact);
+                let overlay = if compact && self.compact_inspector_open {
+                    Some(self.compact_inspector(ui, ui.available_rect_before_wrap()))
+                } else {
+                    None
+                };
+                self.viewport(ui, overlay);
             });
-        egui::CentralPanel::default().show_inside(ui, |ui| self.viewport(ui));
         self.delete_dialog(ui.ctx());
     }
 
@@ -1558,8 +1761,7 @@ mod tests {
         let matrix = view.matrix(rect);
         let start = viewport::project_unclipped([0.0; 3], matrix, rect).unwrap();
         let axis_length = GIZMO_AXIS_PIXELS * view.units_per_pixel([0.0; 3], rect);
-        let end =
-            viewport::project_unclipped([axis_length, 0.0, 0.0], matrix, rect).unwrap();
+        let end = viewport::project_unclipped([axis_length, 0.0, 0.0], matrix, rect).unwrap();
         let direction = (end - start).normalized();
         let original = Transform::new([0.0; 3]);
         let mut drag = ObjectDrag {
@@ -1568,6 +1770,7 @@ mod tests {
             mode: GizmoMode::Move,
             axis: GizmoAxis::X,
             start_pointer: start,
+            viewport: rect,
             start_transform: original,
             preview: original,
             active: true,
@@ -1593,6 +1796,7 @@ mod tests {
             mode: GizmoMode::Rotate,
             axis: GizmoAxis::Y,
             start_pointer: center + egui::vec2(80.0, 0.0),
+            viewport: rect,
             start_transform: original,
             preview: original,
             active: true,
@@ -1611,4 +1815,3 @@ mod tests {
         assert_eq!(drag.preview.rotation_degrees[2], 0.0);
     }
 }
-

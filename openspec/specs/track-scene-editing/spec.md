@@ -8,19 +8,26 @@ Track authors can inspect the cameras of a locally installed track, edit their p
 
 ### Requirement: Open a selected track from a local installation
 
-The editor SHALL discover tracks with matching CRP, FSH, ENV, MAP, and camera scene files in the selected PC game installation and allow the user to select and open one. The editor SHALL display the chosen track's geometry, installed surface textures, and cameras in a navigable 3D view. The editor SHALL shade surfaces without a usable texture and report unresolved texture references.
+The editor SHALL discover tracks with matching CRP, FSH, ENV, MAP, and camera scene files in the selected PC game installation and open a track when its list entry is activated, subject to replacement confirmation for applied edits. The editor SHALL display the chosen track's geometry, installed surface textures, and cameras in a navigable 3D view. The editor SHALL shade surfaces without a usable texture and report unresolved texture references.
 
 #### Scenario: Load the installed track
 
 - **WHEN** the user selects an installation with editable tracks
-- **THEN** the editor lists the available track IDs in sorted order and waits for the user to open a track
-- **AND** the chosen track opens with its road, terrain, and scenery textures, editable camera markers, and viewport controls
+- **THEN** the editor lists the available track IDs in sorted order and waits for a track entry to be activated
+- **AND** activating an entry opens the chosen track with its road, terrain, and scenery textures, editable camera markers, and viewport controls
 
 #### Scenario: Switch to another track
 
-- **WHEN** the user opens another track and confirms replacement if the current document has applied edits
-- **THEN** the editor displays a fresh document and history for the chosen track
+- **WHEN** the user activates another track entry while the active document has no applied edits
+- **THEN** the menu closes and the editor opens a fresh document and history for the chosen track
 - **AND** exports use the chosen track's resource filenames
+
+#### Scenario: Confirm replacement
+
+- **WHEN** the user activates a track entry while the active document has applied edits
+- **THEN** the editor identifies the requested track in the replacement confirmation and keeps the current document active until confirmation
+- **AND** confirming opens a fresh document and history for the requested track
+- **AND** exports use the requested track's resource filenames
 
 #### Scenario: Cancel replacement
 
@@ -235,3 +242,59 @@ The CLI SHALL accept an installation and an optional case-insensitive track ID i
 - **WHEN** the user supplies an installed track ID
 - **THEN** open mode opens that track and inspect mode reports its geometry and camera counts
 - **AND** an unknown ID produces a diagnostic
+
+### Requirement: Navigate the active track from a scene list
+
+The editor SHALL provide a scene list alongside the 3D viewport with explicit Cameras and Objects modes. The list SHALL use the available panel height and reflect the selection for the active mode. Object rows SHALL show the name as the primary label and identify the source and ID. The Objects mode SHALL retain filtering by name or ID.
+
+#### Scenario: Find and focus a track object
+
+- **WHEN** the user filters Objects by name or ID, selects a matching row, and invokes Focus
+- **THEN** the row is selected, the inspector identifies the same object, and the viewport focuses on its position
+- **AND** the document and edit history remain unchanged
+
+#### Scenario: Select from the viewport
+
+- **WHEN** the user selects a camera marker in Cameras mode or an object mesh in Objects mode
+- **THEN** the inspector displays the selected item and its row is marked selected if the row matches the active list filter
+- **AND** any active object filter stays in effect
+
+### Requirement: Edit selected properties alongside the viewport
+
+The editor SHALL provide a dedicated inspector for the active selection and place Focus and the applicable Move and Rotate controls near the viewport. The inspector SHALL identify position as game-space XYZ and object rotation as world-axis offsets in degrees from import. The editor SHALL support precise property editing at its minimum supported window size.
+
+#### Scenario: Edit an object in the wide workspace
+
+- **WHEN** the user selects an object and applies a valid changed coordinate in the inspector
+- **THEN** the scene list, viewport, and inspector remain visible together and reflect the same object
+- **AND** the change creates one entry in the shared undo history
+
+#### Scenario: Edit at the minimum window size
+
+- **WHEN** the user selects an item at the minimum supported window size and opens the compact inspector
+- **THEN** the user can read, edit, and apply the item's fields while part of the viewport remains visible
+- **AND** closing the inspector restores the viewport area without clearing selection or changing the document
+
+#### Scenario: Interact with a workspace control over the viewport
+
+- **WHEN** the user clicks an inspector or tool control that overlaps the viewport
+- **THEN** the click is handled by that control without selecting scene geometry or starting a gizmo drag
+
+### Requirement: Access track actions and diagnostics from the workspace
+
+The editor SHALL surface the active track and provide direct access to track opening, Undo, Redo, and staged export. The editor SHALL surface unresolved texture warnings with access to affected texture names and provide access to local MCP controls independently of the selected scene item.
+
+#### Scenario: Choose a different track
+
+- **WHEN** the user chooses a track candidate while another track is open
+- **THEN** the displayed active track remains the currently loaded track until the requested track opens successfully
+
+#### Scenario: Inspect workspace diagnostics
+
+- **WHEN** the open track has unresolved texture references
+- **THEN** the workspace displays a warning and the user can open the affected names without changing scene selection
+
+#### Scenario: Open the MCP controls
+
+- **WHEN** the user opens the MCP controls from the workspace
+- **THEN** the editor shows the current server state and the existing enable, disable, and applicable copy actions independently of the inspector

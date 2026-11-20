@@ -10,7 +10,7 @@ Use Rust 1.95 or later, a working Windows Rust linker toolchain, and a graphics 
 cargo run --locked
 ```
 
-Choose **Open installation…**, select the game folder containing `GameData`, then select a track and click **Open track**. Use the same picker to switch tracks. Export any changes you want to keep before confirming replacement of the current document.
+Choose **Track… → Open installation…** and select the game folder containing `GameData`. Reopen **Track…** and click a track name to open it. The header shows the loaded track. If the current track has applied edits, stage any changes you want to keep before confirming replacement.
 
 List track IDs or inspect a particular track from a terminal.
 
@@ -30,11 +30,11 @@ cargo test --locked installed_alps_object_exports_round_trip -- --ignored
 
 ## Edit and export
 
-1. Select a camera from the viewport or camera list. Use **Focus** to center the view. With the pointer over the viewport, hold **W/S** to move along the view direction or **A/D** to strafe. Hold the right mouse button and move the mouse to look around.
-2. Enter the X, Y, and Z coordinates in game space and select **Apply position**. Use **Undo** and **Redo** for both manual and MCP edits.
-3. Choose **Export… → Camera scene (.scn)** and then an existing folder outside the game installation. The editor writes the complete scene under `GameData/Track` with the active track's original filename, typically `<track-id>_cameras.scn`. Keep the export folder outside version control.
+1. Open **Cameras** in the **Scene** panel and select a camera from the list or viewport. Use **Focus** above the viewport to center the view. With the pointer over the viewport, hold **W/S** to move along the view direction or **A/D** to strafe. Hold the right mouse button and move the mouse to look around.
+2. Enter the X, Y, and Z coordinates in the **Inspector** and select **Apply position**. In a narrow window, use **Inspector** above the viewport to open the fields and **Close** to give the space back to the scene. Use **Undo** and **Redo** for both manual and MCP edits.
+3. Choose **Stage export… → Camera scene (.scn)** and then an existing folder outside the game installation. The editor writes the complete scene under `GameData/Track` with the active track's original filename, typically `<track-id>_cameras.scn`. Keep the export folder outside version control.
 
-The viewport uses the track's installed textures for the road, terrain, and scenery. Surfaces without a usable texture are shaded. If a texture reference cannot be resolved, hover over the viewport warning for the missing texture names.
+The viewport uses the track's installed textures for the road, terrain, and scenery. Surfaces without a usable texture are shaded. If a texture reference cannot be resolved, open **Texture warnings** in the status bar to see the affected names.
 
 The export changes only edited position tokens. Trigger data, camera orientation, and other scene bytes are preserved.
 
@@ -42,7 +42,7 @@ The export changes only edited position tokens. Trigger data, camera orientation
 
 Open **Objects** and click an object's mesh in the viewport or select an item from the list. The list labels forward scene placements as **SCN** and drawable track articles as **CRP**. Filter by name or ID and use **Focus** to center the view on the selected object. Clicking empty viewport space clears the selection.
 
-Use the **Viewport gizmo** switch to choose **Move** or **Rotate**, then drag the selected object's handles:
+Choose **Move** or **Rotate** above the viewport, then drag the selected object's handles:
 
 - **Move** shows red, green, and blue arrows for the world X, Y, and Z axes. Dragging an arrow moves the object only along that axis.
 - **Rotate** shows three matching rings. Dragging a ring rotates the object around that world axis.
@@ -54,11 +54,11 @@ An edit starts when you grab a visible handle. Move at least four pixels to acti
 - **Apply rotation** sets the offset from the imported orientation, in degrees around the world X, Y, and Z axes in that order. Enter zero for all three axes to restore the imported orientation.
 - **Delete object…** removes the placement or drawable track article after confirmation. **Undo** and **Redo** apply to UI and MCP edits.
 
-Use **Export… → Object scene (.scn)** to stage the active track's forward scene (`<track-id>_fstart.scn`), when present, or **Export… → Track geometry (.crp)** to stage its geometry (`<track-id>.crp`). Both exports keep the source filename under `GameData/Track`. Export both files when a change spans both sources. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid.
+Use **Stage export… → Object scene (.scn)** to stage the active track's forward scene (`<track-id>_fstart.scn`), when present, or **Stage export… → Track geometry (.crp)** to stage its geometry (`<track-id>.crp`). Both exports keep the source filename under `GameData/Track`. Export both files when a change spans both sources. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid.
 
 ## Connect an MCP client
 
-Enable the server in the editor's **MCP** panel. Copy the endpoint and bearer token into a trusted local client that supports Streamable HTTP and bearer authentication. The editor binds a new loopback port and issues a new token each time you enable the server.
+Open **MCP: Off** in the status bar and choose **Enable server**. Use **MCP: On** to copy the endpoint and bearer token into a trusted local client that supports Streamable HTTP and bearer authentication, or to disable the server. The editor binds a new loopback port and issues a new token each time you enable the server.
 
 For example, in a local MCP client that reads MCP server JSON, use this configuration with the values copied from the editor:
 
