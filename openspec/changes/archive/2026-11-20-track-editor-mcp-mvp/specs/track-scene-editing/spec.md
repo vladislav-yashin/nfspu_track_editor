@@ -1,0 +1,65 @@
+# Track Scene Editing
+
+## Purpose
+
+Track authors can inspect the cameras of a locally installed track, edit their positions, and export a scene for replay verification in OpenUnleashed.
+
+## ADDED Requirements
+
+### Requirement: Open Alps from a local installation
+
+The editor SHALL open Alps from a user-selected PC game installation and display the track geometry and its scene cameras in a navigable 3D view.
+
+#### Scenario: Load the installed track
+
+- **WHEN** the user selects an installation with the required Alps resources and opens the track
+- **THEN** the editor displays the track and lets the user select a camera marker and inspect its position
+
+#### Scenario: Required resource cannot be read
+
+- **WHEN** a required resource is missing or malformed
+- **THEN** the editor identifies the resource and reason and preserves any active document
+
+### Requirement: Edit camera positions with shared history
+
+The editor SHALL let the user change a selected camera's position and undo or redo committed camera edits from either the UI or MCP.
+
+#### Scenario: Move a camera manually
+
+- **WHEN** the user commits a valid position for the selected camera
+- **THEN** the marker and position display update and the change can be undone and redone
+
+#### Scenario: Undo an agent edit
+
+- **WHEN** the latest committed edit came from MCP and the user invokes Undo
+- **THEN** the previous position is restored in the viewport and inspector
+
+#### Scenario: Reject invalid coordinates
+
+- **WHEN** a requested position has a non-finite component or cannot be represented in the scene format
+- **THEN** the editor reports the validation error and leaves the position and undo history unchanged
+
+### Requirement: Export a staged camera scene
+
+The editor SHALL export a complete camera scene at its game-relative path in a staging folder outside the source installation. The exported scene SHALL preserve every source byte outside the coordinate tokens of camera positions that differ from the imported state.
+
+#### Scenario: Export a changed position
+
+- **WHEN** the user exports after moving a camera
+- **THEN** the staged scene reparses with the edited position and preserves all untouched camera data and triggers byte for byte
+- **AND** the source installation files retain their original hashes
+
+#### Scenario: Export an unchanged document
+
+- **WHEN** the user exports a document whose positions match the imported scene
+- **THEN** the staged scene matches the source byte for byte
+
+#### Scenario: Reject an unsafe destination
+
+- **WHEN** the resolved export destination falls inside the source installation
+- **THEN** the editor reports the invalid destination before writing any file
+
+#### Scenario: Export fails
+
+- **WHEN** an export cannot finish writing the staged scene
+- **THEN** the editor reports the failure and leaves any prior complete staged scene intact
