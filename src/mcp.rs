@@ -295,8 +295,13 @@ mod tests {
         use nfs_formats::scn::Scene;
         const SCENE: &str =
             "GEOM_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\n0 1213419078 0 0 -1 1 1 100\nProp";
-        let mut document =
-            Document::new(std::path::PathBuf::new(), Vec::new(), &Scene::default()).unwrap();
+        let mut document = Document::new(
+            std::path::PathBuf::new(),
+            crate::document::track_fixture(),
+            Vec::new(),
+            &Scene::default(),
+        )
+        .unwrap();
         let mut objects = Vec::new();
         crate::objects::read_scn(SCENE.as_bytes(), &mut objects).unwrap();
         document.load_objects(objects, Some(SCENE.as_bytes().to_vec()), Vec::new());
@@ -412,6 +417,11 @@ mod tests {
         };
         let before = tool(3, "list_objects", json!({}));
         let listing = &before["structuredContent"];
+        assert_eq!(listing["track_id"], "coastal");
+        assert_eq!(
+            tool(10, "get_editor_context", json!({}))["structuredContent"]["track_id"],
+            "coastal"
+        );
         assert_eq!(listing["objects"][0]["id"], 0);
         let target = |revision| json!({"document_id": listing["document_id"], "expected_revision": revision, "object_id": 0});
         let mut movement = target(0);

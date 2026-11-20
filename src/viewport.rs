@@ -115,7 +115,7 @@ impl Preview {
                 meshes.insert(key, batches);
             }
         }
-        ensure!(!indices.is_empty(), "Alps has no drawable triangles");
+        ensure!(!indices.is_empty(), "The track has no drawable triangles");
         // This runs on the UI thread with the eframe OpenGL context current.
         let mut pending = PendingUpload::new(gl);
         unsafe {
@@ -173,7 +173,7 @@ impl Preview {
             let buffer_error = gl.get_error();
             ensure!(
                 buffer_error == glow::NO_ERROR,
-                "Cannot upload Alps geometry (OpenGL error {buffer_error:#x})"
+                "Cannot upload track geometry (OpenGL error {buffer_error:#x})"
             );
 
             for image in meshes
@@ -459,7 +459,7 @@ fn upload_texture(gl: &glow::Context, image: &TextureImage) -> Result<glow::Text
         if error != glow::NO_ERROR {
             gl.delete_texture(texture);
             return Err(anyhow!(
-                "Cannot upload Alps texture {} (OpenGL error {error:#x})",
+                "Cannot upload track texture {} (OpenGL error {error:#x})",
                 image.name
             ));
         }

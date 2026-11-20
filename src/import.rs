@@ -6,18 +6,83 @@ use nfs_assets::{
 };
 use nfs_formats::{crp::Material, scn::Scene};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     path::{Path, PathBuf},
 };
 
-pub const TRACK_ID: &str = "alps";
-pub const SCENE_PATH: &str = "GameData/Track/alps_cameras.scn";
-pub const OBJECT_SCENE_PATH: &str = "GameData/Track/alps_fstart.scn";
-pub const TRACK_GEOMETRY_PATH: &str = "GameData/Track/alps.crp";
+#[derive(Clone)]
+pub struct TrackFiles {
+    pub id: String,
+    pub camera_scene: PathBuf,
+    pub object_scene: Option<PathBuf>,
+    pub geometry: PathBuf,
+}
 
-pub struct Alps {
+pub struct Installation {
     pub root: PathBuf,
+    pub tracks: Vec<TrackFiles>,
+}
+
+impl Installation {
+    pub fn discover(root: &Path) -> Result<Self> {
+        let root = root
+            .canonicalize()
+            .with_context(|| format!("Cannot open game installation {}", root.display()))?;
+        let track_dir = GamePaths { root: root.clone() }.track_dir();
+        let relative_dir = track_dir.strip_prefix(&root)?;
+        let mut files = BTreeMap::new();
+        for entry in fs::read_dir(&track_dir)
+            .with_context(|| format!("Cannot list tracks in {}", track_dir.display()))?
+        {
+            let entry = entry?;
+            if let Ok(name) = entry.file_name().into_string()
+                && entry.path().is_file()
+            {
+                files.insert(name.to_ascii_lowercase(), relative_dir.join(name));
+            }
+        }
+        let mut tracks: Vec<_> = files
+            .iter()
+            .filter_map(|(name, camera_scene)| {
+                let id = name.strip_suffix("_cameras.scn")?;
+                if id.is_empty()
+                    || !["fsh", "env", "map"]
+                        .iter()
+                        .all(|suffix| files.contains_key(&format!("{id}.{suffix}")))
+                {
+                    return None;
+                }
+                Some(TrackFiles {
+                    id: id.to_owned(),
+                    camera_scene: camera_scene.clone(),
+                    object_scene: files.get(&format!("{id}_fstart.scn")).cloned(),
+                    geometry: files.get(&format!("{id}.crp"))?.clone(),
+                })
+            })
+            .collect();
+        ensure!(
+            !tracks.is_empty(),
+            "No editable tracks found in {}",
+            track_dir.display()
+        );
+        tracks.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(Self { root, tracks })
+    }
+
+    pub fn load(&self, id: &str) -> Result<Track> {
+        let files = self
+            .tracks
+            .iter()
+            .find(|track| track.id.eq_ignore_ascii_case(id))
+            .with_context(|| format!("Track {id:?} is not available in {}", self.root.display()))?;
+        Track::load(&self.root, files)
+    }
+}
+
+pub struct Track {
+    pub root: PathBuf,
+    pub files: TrackFiles,
     pub camera_bytes: Vec<u8>,
     pub scene: Scene,
     pub geometry: TrackGeometry,
@@ -58,36 +123,36 @@ impl SurfaceMaterial {
     }
 }
 
-impl Alps {
-    pub fn load(root: &Path) -> Result<Self> {
-        let root = root
-            .canonicalize()
-            .with_context(|| format!("Cannot open game installation {}", root.display()))?;
-        let paths = GamePaths { root: root.clone() };
-        let camera_path = GamePaths::find_file(&paths.track_dir(), "alps_cameras.scn")
-            .with_context(|| format!("Missing required resource {SCENE_PATH}"))?;
+impl Track {
+    fn load(root: &Path, files: &TrackFiles) -> Result<Self> {
+        let paths = GamePaths {
+            root: root.to_owned(),
+        };
+        let camera_path = root.join(&files.camera_scene);
+        let camera_name = files.camera_scene.display();
+        let geometry_name = files.geometry.display();
         let camera_bytes = fs::read(&camera_path)
             .with_context(|| format!("Cannot read {}", camera_path.display()))?;
         let scene = Scene::parse(
             std::str::from_utf8(&camera_bytes)
-                .with_context(|| format!("{SCENE_PATH} is not UTF-8"))?,
+                .with_context(|| format!("{camera_name} is not UTF-8"))?,
         )
-        .with_context(|| format!("Invalid camera scene {SCENE_PATH}"))?;
+        .with_context(|| format!("Invalid camera scene {camera_name}"))?;
         ensure!(
             scene
                 .of_kind(&nfs_formats::scn::ElementKind::Camera)
                 .next()
                 .is_some(),
-            "{SCENE_PATH} contains no camera records"
+            "{camera_name} contains no camera records"
         );
-        let track =
-            TrackAssets::load(&paths, TRACK_ID).context("Cannot load the Alps resource bundle")?;
+        let track = TrackAssets::load(&paths, &files.id)
+            .with_context(|| format!("Cannot load the {} resource bundle", files.id))?;
         let geometry = track
             .build_geometry()
-            .context("Cannot decode Alps geometry from alps.crp")?;
+            .with_context(|| format!("Cannot decode geometry from {geometry_name}"))?;
         ensure!(
             !geometry.world.is_empty(),
-            "alps.crp contains no world geometry"
+            "{geometry_name} contains no world geometry"
         );
         let images: HashMap<_, _> = track
             .textures
@@ -101,7 +166,7 @@ impl Alps {
             .unwrap_or_default();
         let materials = track
             .materials()
-            .context("Cannot decode Alps materials from alps.crp")?
+            .with_context(|| format!("Cannot decode materials from {geometry_name}"))?
             .iter()
             .map(|material| {
                 let blend = render_states(&methods, material)
@@ -109,23 +174,25 @@ impl Alps {
                 SurfaceMaterial::resolve(material, blend, &images)
             })
             .collect();
-        let object_scene = GamePaths::find_file(&paths.track_dir(), "alps_fstart.scn")
-            .map(fs::read)
-            .transpose()
-            .context("Cannot read forward object scene")?;
-        let track_geometry = fs::read(
-            GamePaths::find_file(&paths.track_dir(), "alps.crp").context("Cannot find alps.crp")?,
-        )
-        .context("Cannot read alps.crp")?;
+        let object_scene = files
+            .object_scene
+            .as_ref()
+            .map(|path| {
+                fs::read(root.join(path)).with_context(|| format!("Cannot read {}", path.display()))
+            })
+            .transpose()?;
+        let track_geometry = fs::read(root.join(&files.geometry))
+            .with_context(|| format!("Cannot read {geometry_name}"))?;
         let mut objects = Vec::new();
-        if let Some(source) = &object_scene {
+        if let Some((path, source)) = files.object_scene.as_ref().zip(object_scene.as_ref()) {
             crate::objects::read_scn(source, &mut objects)
-                .context("Cannot import forward scene objects")?;
+                .with_context(|| format!("Cannot import {}", path.display()))?;
         }
         crate::objects::read_crp(&track.crp, &track.crp_data, &geometry, &mut objects)
             .context("Cannot import CRP articles")?;
         Ok(Self {
-            root,
+            root: paths.root,
+            files: files.clone(),
             camera_bytes,
             scene,
             geometry,
@@ -135,5 +202,44 @@ impl Alps {
             track_geometry,
             objects,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovers_complete_tracks_and_preserves_resource_case() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("GameData/Track");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(Installation::discover(root.path()).is_err());
+        for id in ["Coastal", "Castle", "Incomplete"] {
+            for suffix in [".CRP", ".fsh", ".ENV", ".map", "_Cameras.SCN"] {
+                if (id, suffix) != ("Incomplete", ".ENV") {
+                    fs::write(dir.join(format!("{id}{suffix}")), []).unwrap();
+                }
+            }
+        }
+        fs::write(dir.join("Coastal_FStart.SCN"), []).unwrap();
+        let installation = Installation::discover(root.path()).unwrap();
+        let ids: Vec<_> = installation
+            .tracks
+            .iter()
+            .map(|track| track.id.as_str())
+            .collect();
+        assert_eq!(ids, ["castle", "coastal"]);
+        assert!(installation.tracks[0].object_scene.is_none());
+        let coastal = &installation.tracks[1];
+        assert_eq!(
+            coastal.camera_scene.file_name().unwrap(),
+            "Coastal_Cameras.SCN"
+        );
+        assert_eq!(coastal.geometry.file_name().unwrap(), "Coastal.CRP");
+        assert_eq!(
+            coastal.object_scene.as_ref().unwrap().file_name().unwrap(),
+            "Coastal_FStart.SCN"
+        );
     }
 }

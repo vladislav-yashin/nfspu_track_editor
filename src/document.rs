@@ -10,7 +10,7 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
-    import::{OBJECT_SCENE_PATH, SCENE_PATH, TRACK_GEOMETRY_PATH, TRACK_ID},
+    import::TrackFiles,
     objects::{Object, Transform},
 };
 
@@ -64,6 +64,7 @@ pub struct Document {
     undo: Vec<Edit>,
     redo: Vec<Edit>,
     installation: PathBuf,
+    files: TrackFiles,
     original: Vec<u8>,
     objects: Vec<Object>,
     object_scene: Option<Vec<u8>>,
@@ -71,9 +72,9 @@ pub struct Document {
 }
 
 #[derive(Serialize)]
-pub struct EditorContext {
+pub struct EditorContext<'a> {
     pub document_id: Option<String>,
-    pub track_id: Option<&'static str>,
+    pub track_id: Option<&'a str>,
     pub revision: Option<u64>,
     selected_camera: Option<Camera>,
 }
@@ -108,7 +109,12 @@ pub struct MoveResult {
 }
 
 impl Document {
-    pub fn new(installation: PathBuf, original: Vec<u8>, scene: &Scene) -> Result<Self> {
+    pub fn new(
+        installation: PathBuf,
+        files: TrackFiles,
+        original: Vec<u8>,
+        scene: &Scene,
+    ) -> Result<Self> {
         let text = std::str::from_utf8(&original)?;
         let mut offsets = Vec::new();
         let mut start = 0;
@@ -161,6 +167,7 @@ impl Document {
             undo: Vec::new(),
             redo: Vec::new(),
             installation,
+            files,
             original,
             objects: Vec::new(),
             object_scene: None,
@@ -241,10 +248,14 @@ impl Document {
         })
     }
 
-    pub fn context(document: Option<&Self>) -> EditorContext {
+    pub fn track_id(&self) -> &str {
+        &self.files.id
+    }
+
+    pub fn context(document: Option<&Self>) -> EditorContext<'_> {
         EditorContext {
             document_id: document.map(|document| document.id.to_string()),
-            track_id: document.map(|_| TRACK_ID),
+            track_id: document.map(Self::track_id),
             revision: document.map(|document| document.revision),
             selected_camera: document.and_then(Self::selected_camera).cloned(),
         }
@@ -366,7 +377,7 @@ impl Document {
     }
 
     pub fn export(&self, staging: &Path) -> Result<PathBuf> {
-        self.stage(staging, SCENE_PATH, || self.exported_bytes())
+        self.stage(staging, &self.files.camera_scene, || self.exported_bytes())
     }
 
     pub fn has_object_scene(&self) -> bool {
@@ -374,17 +385,19 @@ impl Document {
     }
 
     pub fn export_object_scene(&self, staging: &Path) -> Result<PathBuf> {
-        self.stage(staging, OBJECT_SCENE_PATH, || {
-            let source = self
-                .object_scene
-                .as_ref()
-                .context("No forward object scene")?;
+        let (path, source) = self
+            .files
+            .object_scene
+            .as_ref()
+            .zip(self.object_scene.as_ref())
+            .context("No forward object scene")?;
+        self.stage(staging, path, || {
             crate::objects::write_scn(source, &self.objects)
         })
     }
 
     pub fn export_track_geometry(&self, staging: &Path) -> Result<PathBuf> {
-        self.stage(staging, TRACK_GEOMETRY_PATH, || {
+        self.stage(staging, &self.files.geometry, || {
             crate::crp_export::write(&self.track_geometry, &self.objects)
         })
     }
@@ -392,15 +405,14 @@ impl Document {
     fn stage(
         &self,
         staging: &Path,
-        path: &str,
+        path: &Path,
         bytes: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<PathBuf> {
         let staging = staging
             .canonicalize()
             .context("Cannot open the staging folder")?;
         let destination = staging.join(path);
-        for component in ["", "GameData", "GameData/Track", path] {
-            let candidate = staging.join(component);
+        for candidate in destination.ancestors() {
             match fs::symlink_metadata(&candidate) {
                 Ok(_) => {
                     let resolved = candidate.canonicalize()?;
@@ -415,6 +427,9 @@ impl Document {
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error).context("Cannot inspect the export destination"),
+            }
+            if candidate == staging {
+                break;
             }
         }
         let bytes = bytes()?;
@@ -445,6 +460,16 @@ fn validate_position(position: Position) -> Result<()> {
 }
 
 #[cfg(test)]
+pub fn track_fixture() -> TrackFiles {
+    TrackFiles {
+        id: "coastal".into(),
+        camera_scene: "GameData/Track/Coastal_Cameras.scn".into(),
+        object_scene: Some("GameData/Track/Coastal_FStart.scn".into()),
+        geometry: "GameData/Track/Coastal.crp".into(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -453,6 +478,7 @@ mod tests {
     fn document(root: &Path) -> Document {
         Document::new(
             root.canonicalize().unwrap(),
+            track_fixture(),
             SOURCE.as_bytes().to_vec(),
             &Scene::parse(SOURCE).unwrap(),
         )
@@ -513,11 +539,19 @@ mod tests {
     fn export_preserves_every_untouched_byte_and_protects_source() {
         let source = tempfile::tempdir().unwrap();
         let staging = tempfile::tempdir().unwrap();
-        let original = source.path().join(SCENE_PATH);
+        let original = source.path().join("GameData/Track/Coastal_Cameras.scn");
         fs::create_dir_all(original.parent().unwrap()).unwrap();
         fs::write(&original, SOURCE).unwrap();
         let mut document = document(source.path());
         let path = document.export(staging.path()).unwrap();
+        assert_eq!(
+            path,
+            staging
+                .path()
+                .canonicalize()
+                .unwrap()
+                .join("GameData/Track/Coastal_Cameras.scn")
+        );
         assert_eq!(fs::read(&path).unwrap(), SOURCE.as_bytes());
         document.select(0);
         document.move_selected([12.25, 2.0, 3.0]).unwrap();
@@ -594,6 +628,12 @@ mod tests {
         assert!((object.model().x_axis.truncate() + glam::Vec3::Z).length() < 1e-5);
         document.edit_object(1, ObjectEdit::Delete).unwrap();
         let staged = document.export_object_scene(stage.path()).unwrap();
+        let track_folder = stage.path().canonicalize().unwrap().join("GameData/Track");
+        assert_eq!(staged, track_folder.join("Coastal_FStart.scn"));
+        assert_eq!(
+            document.export_track_geometry(stage.path()).unwrap(),
+            track_folder.join("Coastal.crp")
+        );
         let expected = format!("{SOURCE}\r\n\r\n{}", FIRST.replace("1.000", "4"));
         assert_eq!(fs::read_to_string(&staged).unwrap(), expected);
         assert!(document.export_object_scene(source.path()).is_err());
@@ -615,22 +655,30 @@ mod tests {
     #[test]
     #[ignore = "requires an installed copy of Alps"]
     fn installed_alps_object_exports_round_trip() {
-        use crate::{import::Alps, objects::MeshKey};
+        use crate::{import::Installation, objects::MeshKey};
         use nfs_formats::{
             crp::{Crp, tags},
             refpack::maybe_decompress,
         };
 
         let installation = std::env::var_os("TRACK_EDITOR_TEST_INSTALLATION").unwrap();
-        let track = Alps::load(Path::new(&installation)).unwrap();
+        let track = Installation::discover(Path::new(&installation))
+            .unwrap()
+            .load("alps")
+            .unwrap();
         let stage = tempfile::tempdir().unwrap();
         let original_crp = track.track_geometry.clone();
         let original_scn = track.object_scene.clone().unwrap();
         let input = maybe_decompress(&original_crp).unwrap();
         let crp = Crp::parse(&input).unwrap();
         let articles = crp.articles(&input).unwrap();
-        let mut document =
-            Document::new(track.root.clone(), track.camera_bytes, &track.scene).unwrap();
+        let mut document = Document::new(
+            track.root.clone(),
+            track.files.clone(),
+            track.camera_bytes,
+            &track.scene,
+        )
+        .unwrap();
         document.load_objects(track.objects, track.object_scene, track.track_geometry);
         let mut placed = None;
         let mut baked = None;
@@ -716,11 +764,11 @@ mod tests {
             }
         }
         assert_eq!(
-            fs::read(track.root.join(TRACK_GEOMETRY_PATH)).unwrap(),
+            fs::read(track.root.join(&track.files.geometry)).unwrap(),
             original_crp
         );
         assert_eq!(
-            fs::read(track.root.join(OBJECT_SCENE_PATH)).unwrap(),
+            fs::read(track.root.join(track.files.object_scene.as_ref().unwrap())).unwrap(),
             original_scn
         );
         for _ in 0..7 {

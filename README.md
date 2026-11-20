@@ -1,6 +1,6 @@
 # Porsche Track Editor
 
-Porsche Track Editor opens the PC game's Alps track in a 3D viewport and edits replay cameras, scene placements, and track geometry. A local MCP client can edit the same document and use the editor's undo history.
+Porsche Track Editor opens installed PC tracks in a 3D viewport and edits replay cameras, scene placements, and track geometry. A local MCP client can edit the same document and use the editor's undo history.
 
 ## Run on Windows
 
@@ -10,13 +10,16 @@ Use Rust 1.95 or later, a working Windows Rust linker toolchain, and a graphics 
 cargo run --locked
 ```
 
-Choose **Open installation…** and select the game folder containing `GameData`. To check the installation from a terminal without opening the window, run:
+Choose **Open installation…**, select the game folder containing `GameData`, then select a track and click **Open track**. Use the same picker to switch tracks. Export any changes you want to keep before confirming replacement of the current document.
+
+List track IDs or inspect a particular track from a terminal.
 
 ```powershell
 cargo run --locked -- --inspect "<game-installation>"
+cargo run --locked -- --inspect "<game-installation>" "<track-id>"
 ```
 
-You can also launch the editor with `--open "<game-installation>"`.
+Launch with `--open "<game-installation>"` to show the picker, or add `"<track-id>"` to open that track directly.
 
 Run `cargo test --locked` for automated history, staged export, and MCP checks. To also verify both object export formats against installed Alps data, run the fixture test separately.
 
@@ -29,9 +32,9 @@ cargo test --locked installed_alps_object_exports_round_trip -- --ignored
 
 1. Select a camera from the viewport or camera list. Use **Focus** to center the view. With the pointer over the viewport, hold **W/S** to move along the view direction or **A/D** to strafe. Hold the right mouse button and move the mouse to look around.
 2. Enter the X, Y, and Z coordinates in game space and select **Apply position**. Use **Undo** and **Redo** for both manual and MCP edits.
-3. Choose **Export… → Camera scene (.scn)** and then an existing folder outside the game installation. The editor writes the complete scene at `GameData/Track/alps_cameras.scn` below that folder. Keep the export folder outside version control.
+3. Choose **Export… → Camera scene (.scn)** and then an existing folder outside the game installation. The editor writes the complete scene under `GameData/Track` with the active track's original filename, typically `<track-id>_cameras.scn`. Keep the export folder outside version control.
 
-The viewport uses installed Alps textures for the road, terrain, and scenery. Surfaces without a usable texture are shaded. If a texture reference cannot be resolved, hover over the viewport warning for the missing texture names.
+The viewport uses the track's installed textures for the road, terrain, and scenery. Surfaces without a usable texture are shaded. If a texture reference cannot be resolved, hover over the viewport warning for the missing texture names.
 
 The export changes only edited position tokens. Trigger data, camera orientation, and other scene bytes are preserved.
 
@@ -51,7 +54,7 @@ An edit starts when you grab a visible handle. Move at least four pixels to acti
 - **Apply rotation** sets the offset from the imported orientation, in degrees around the world X, Y, and Z axes in that order. Enter zero for all three axes to restore the imported orientation.
 - **Delete object…** removes the placement or drawable track article after confirmation. **Undo** and **Redo** apply to UI and MCP edits.
 
-Use **Export… → Object scene (.scn)** to stage `GameData/Track/alps_fstart.scn` and **Export… → Track geometry (.crp)** to stage `GameData/Track/alps.crp`. Export both files when a change spans both sources. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid. The editor works with the forward Alps scene and its track geometry.
+Use **Export… → Object scene (.scn)** to stage the active track's forward scene (`<track-id>_fstart.scn`), when present, or **Export… → Track geometry (.crp)** to stage its geometry (`<track-id>.crp`). Both exports keep the source filename under `GameData/Track`. Export both files when a change spans both sources. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid.
 
 ## Connect an MCP client
 
@@ -100,13 +103,13 @@ Object tools address the listed IDs directly. Use the returned revision for the 
 
 ## Verify a scene in OpenUnleashed
 
-Use a separate copy of the game data and an Alps replay that activates the edited camera. Point OpenUnleashed at that copy and isolate its saves. Keep the game data, replay, and rendered frames outside version control.
+Use a separate copy of the game data and a replay for the edited track that activates the edited camera. Point OpenUnleashed at that copy and isolate its saves. Keep the game data, replay, and rendered frames outside version control.
 
 ```powershell
 $env:NFS5_GAME_PATH = "<isolated-game-data>"
 $env:NFS5_SAVE_DIR = "<temporary-saves>"
 $env:NFS_VIEW = "12"
-& "<OpenUnleashed.exe>" --replay "<alps-replay.prpl>" --autotest 8 --screenshot "<baseline.png>"
+& "<OpenUnleashed.exe>" --replay "<track-replay.prpl>" --autotest 8 --screenshot "<baseline.png>"
 ```
 
 1. Record the baseline scene's hash with `Get-FileHash` and save a copy of the scene. Render the baseline at a time when the edited camera is active. Adjust the `--autotest` duration for your replay if necessary.

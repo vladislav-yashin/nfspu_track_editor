@@ -1,6 +1,6 @@
 use crate::{
     document::{Document, ObjectEdit, Position},
-    import::Alps,
+    import::Installation,
     mcp::{Endpoint, SharedDocument},
     objects::{MeshKey, Transform},
     viewport::{self, Preview, View},
@@ -107,7 +107,7 @@ struct ObjectDrag {
 }
 
 
-pub fn run(installation: Option<PathBuf>) -> Result<()> {
+pub fn run(installation: Option<PathBuf>, track_id: Option<String>) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1250.0, 800.0])
@@ -122,7 +122,20 @@ pub fn run(installation: Option<PathBuf>) -> Result<()> {
         Box::new(move |creation| {
             let mut editor = Editor::new(creation);
             if let Some(path) = installation {
-                editor.open(&path, creation.gl.as_deref());
+                editor.discover(&path);
+                if let Some(id) = track_id
+                    && let Some(installation) = &editor.installation
+                {
+                    editor.selected_track = installation
+                        .tracks
+                        .iter()
+                        .position(|track| track.id.eq_ignore_ascii_case(&id));
+                    if editor.selected_track.is_some() {
+                        editor.open_track(creation.gl.as_deref(), false);
+                    } else {
+                        editor.report(Err(anyhow::anyhow!("Track {id:?} is not available")));
+                    }
+                }
             }
             Ok(Box::new(editor))
         }),
@@ -160,6 +173,9 @@ impl ObjectDraft {
 }
 
 struct Editor {
+    installation: Option<Installation>,
+    selected_track: Option<usize>,
+    confirm_track_open: bool,
     document: SharedDocument,
     preview: Option<Arc<Preview>>,
     view: View,
@@ -186,6 +202,9 @@ impl Editor {
         visuals.hyperlink_color = ACCENT;
         creation.egui_ctx.set_visuals(visuals);
         Self {
+            installation: None,
+            selected_track: None,
+            confirm_track_open: false,
             document: Default::default(),
             preview: None,
             view: View::near([0.0; 3]),
@@ -208,11 +227,32 @@ impl Editor {
         self.status = result.unwrap_or_else(|error| format!("{error:#}"));
     }
 
-    fn open(&mut self, path: &Path, gl: Option<&glow::Context>) {
+    fn discover(&mut self, path: &Path) {
+        let result = Installation::discover(path).map(|installation| {
+            let status = format!("Found {} tracks", installation.tracks.len());
+            self.installation = Some(installation);
+            self.selected_track = None;
+            status
+        });
+        self.report(result);
+    }
+
+    fn open_track(&mut self, gl: Option<&glow::Context>, confirmed: bool) {
+        let (Some(installation), Some(index)) = (&self.installation, self.selected_track) else {
+            return;
+        };
+        let shared = self.document.clone();
+        let mut active = shared.lock().expect("editor state");
+        if !confirmed && active.as_ref().is_some_and(Document::can_undo) {
+            self.confirm_track_open = true;
+            return;
+        }
         let outcome = (|| {
             let gl = gl.context("OpenGL is required for the track viewport")?;
-            let track = Alps::load(path)?;
-            let mut document = Document::new(track.root, track.camera_bytes, &track.scene)?;
+            let id = &installation.tracks[index].id;
+            let track = installation.load(id)?;
+            let mut document =
+                Document::new(track.root, track.files, track.camera_bytes, &track.scene)?;
             document.load_objects(track.objects, track.object_scene, track.track_geometry);
             let preview = Arc::new(Preview::new(
                 gl,
@@ -226,14 +266,14 @@ impl Editor {
             if let Some(previous) = self.preview.replace(preview) {
                 previous.destroy(gl);
             }
-            *self.document.lock().expect("editor state") = Some(document);
+            *active = Some(document);
             self.draft = None;
             self.selected_object = None;
             self.object_draft = None;
             self.object_drag = None;
             self.delete_request = None;
             self.object_filter.clear();
-            Ok(format!("Opened Alps · {count} cameras · {objects} objects"))
+            Ok(format!("{count} cameras · {objects} objects"))
         })();
         self.report(outcome);
     }
@@ -247,7 +287,28 @@ impl Editor {
                     .set_title("Select the game installation")
                     .pick_folder()
             {
-                self.open(&path, frame.gl().map(Arc::as_ref));
+                self.discover(&path);
+            }
+            if let Some(installation) = &self.installation {
+                let selected = self.selected_track.map_or("Select track…", |index| {
+                    installation.tracks[index].id.as_str()
+                });
+                egui::ComboBox::from_id_salt("installed-tracks")
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for (index, track) in installation.tracks.iter().enumerate() {
+                            ui.selectable_value(&mut self.selected_track, Some(index), &track.id);
+                        }
+                    });
+                if ui
+                    .add_enabled(
+                        self.selected_track.is_some(),
+                        egui::Button::new("Open track"),
+                    )
+                    .clicked()
+                {
+                    self.open_track(frame.gl().map(Arc::as_ref), false);
+                }
             }
             let (open, undo, redo) = self
                 .document
@@ -327,6 +388,28 @@ impl Editor {
         });
     }
 
+    fn track_open_dialog(&mut self, ctx: &egui::Context, gl: Option<&glow::Context>) {
+        if !self.confirm_track_open {
+            return;
+        }
+        let mut confirm = false;
+        let mut cancel = false;
+        let dialog = egui::Modal::new(egui::Id::new("replace-track")).show(ctx, |ui| {
+            ui.heading("Replace the open track?");
+            ui.label("Opening a track discards the current edits and undo history.");
+            ui.horizontal(|ui| {
+                confirm = ui.button("Open track").clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if confirm || cancel || dialog.should_close() {
+            self.confirm_track_open = false;
+        }
+        if confirm {
+            self.open_track(gl, true);
+        }
+    }
+
     fn inspector(&mut self, ui: &mut egui::Ui) {
         let document = self.document.clone();
         let mut state = document.lock().expect("editor state");
@@ -352,8 +435,6 @@ impl Editor {
             } else {
                 self.camera_inspector(ui, document);
             }
-        } else {
-            ui.label(RichText::new("Open an installation to load Alps.").color(MUTED));
         }
         drop(state);
         ui.add_space(14.0);
@@ -698,10 +779,15 @@ impl Editor {
         let rect = response.rect;
         painter.rect_filled(rect, 4.0, Color32::from_rgb(13, 19, 25));
         let Some(preview) = self.preview.clone() else {
+            let hint = if self.installation.is_some() {
+                "Select a track, then click Open track"
+            } else {
+                "Open a game installation to find tracks"
+            };
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Open a game installation to get started",
+                hint,
                 egui::FontId::proportional(16.0),
                 MUTED,
             );
@@ -1356,18 +1442,25 @@ fn paint_viewport_help(
 impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         egui::Panel::top("toolbar").show_inside(ui, |ui| self.toolbar(ui, frame));
+        self.track_open_dialog(ui.ctx(), frame.gl().map(Arc::as_ref));
         egui::Panel::bottom("status").show_inside(ui, |ui| {
-            ui.label(RichText::new(&self.status).color(if self.error {
-                Color32::LIGHT_RED
-            } else {
-                MUTED
-            }));
+            ui.horizontal_wrapped(|ui| {
+                if let Some(document) = self.document.lock().expect("editor state").as_ref() {
+                    ui.label(RichText::new(document.track_id()).strong());
+                    ui.separator();
+                }
+                ui.label(RichText::new(&self.status).color(if self.error {
+                    Color32::LIGHT_RED
+                } else {
+                    MUTED
+                }));
+            });
             if let Some(preview) = &self.preview
                 && !preview.missing_textures.is_empty()
             {
                 ui.label(
                     RichText::new(format!(
-                        "Unresolved Alps textures ({}). Affected surfaces use shading.",
+                        "Unresolved track textures ({}). Affected surfaces use shading.",
                         preview.missing_textures.len()
                     ))
                     .color(Color32::LIGHT_YELLOW),
@@ -1378,7 +1471,7 @@ impl eframe::App for Editor {
                         .iter()
                         .map(String::as_str)
                         .collect::<Vec<_>>();
-                    ui.label(format!("Missing from alps.fsh: {}", names.join(", ")));
+                    ui.label(format!("Missing textures: {}", names.join(", ")));
                 });
             }
         });

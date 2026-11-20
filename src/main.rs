@@ -12,22 +12,37 @@ use std::{env, path::Path};
 fn main() -> Result<()> {
     let mut args = env::args_os().skip(1);
     let Some(mode) = args.next() else {
-        return app::run(None);
+        return app::run(None, None);
     };
     anyhow::ensure!(
         mode == "--inspect" || mode == "--open",
-        "Use --open <game-installation> or --inspect <game-installation>"
+        "Use --open <game-installation> [track-id] or --inspect <game-installation> [track-id]"
     );
     let root = args
         .next()
         .context("Expected the game installation directory")?;
+    let track_id = args
+        .next()
+        .map(|id| {
+            id.into_string()
+                .map_err(|_| anyhow::anyhow!("Track ID must be valid UTF-8"))
+        })
+        .transpose()?;
     anyhow::ensure!(args.next().is_none(), "Unexpected additional arguments");
     if mode == "--open" {
-        return app::run(Some(root.into()));
+        return app::run(Some(root.into()), track_id);
     }
-    let track = import::Alps::load(Path::new(&root))?;
+    let installation = import::Installation::discover(Path::new(&root))?;
+    let Some(track_id) = track_id else {
+        for track in installation.tracks {
+            println!("{}", track.id);
+        }
+        return Ok(());
+    };
+    let track = installation.load(&track_id)?;
     println!(
-        "Alps: {} world articles, {} camera records",
+        "{}: {} world articles, {} camera records",
+        track.files.id,
         track.geometry.world.len(),
         track
             .scene
