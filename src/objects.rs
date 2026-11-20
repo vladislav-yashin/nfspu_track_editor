@@ -66,29 +66,37 @@ struct ScnRecord {
 
 impl Object {
     pub fn world_edit(&self) -> Mat4 {
-        Mat4::from_translation(self.transform.position.into())
-            * Mat4::from_mat3(self.transform.rotation())
+        self.world_edit_with(self.transform)
+    }
+
+    fn world_edit_with(&self, transform: Transform) -> Mat4 {
+        Mat4::from_translation(transform.position.into())
+            * Mat4::from_mat3(transform.rotation())
             * Mat4::from_translation(-Vec3::from(self.original.position))
     }
 
     pub fn model(&self) -> Mat4 {
+        self.model_with(self.transform)
+    }
+
+    pub fn model_with(&self, transform: Transform) -> Mat4 {
         match self.source {
             MeshKey::Scn(_) => {
-                let mut model = Mat4::from_mat3(self.orientation());
-                model.w_axis = Vec3::from(self.transform.position).extend(1.0);
+                let mut model = Mat4::from_mat3(self.orientation(transform));
+                model.w_axis = Vec3::from(transform.position).extend(1.0);
                 model * Mat4::from_scale(self.scale)
             }
-            MeshKey::Crp(_) if self.transform == self.original => self.basis,
-            MeshKey::Crp(_) => self.world_edit() * self.basis,
+            MeshKey::Crp(_) if transform == self.original => self.basis,
+            MeshKey::Crp(_) => self.world_edit_with(transform) * self.basis,
         }
     }
 
-    fn orientation(&self) -> Mat3 {
+    fn orientation(&self, transform: Transform) -> Mat3 {
         let imported = Mat3::from_mat4(self.basis);
-        if self.transform.rotation_degrees == [0.0; 3] {
+        if transform.rotation_degrees == [0.0; 3] {
             imported
         } else {
-            self.transform.rotation() * imported
+            transform.rotation() * imported
         }
     }
 
@@ -235,7 +243,7 @@ pub fn write_scn(source: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
             cursor = record.bytes.end;
             continue;
         }
-        let orientation = object.orientation();
+        let orientation = object.orientation(object.transform);
         for (token, value) in record
             .position
             .iter()

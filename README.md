@@ -37,11 +37,19 @@ The export changes only edited position tokens. Trigger data, camera orientation
 
 ### Edit objects and track geometry
 
-Open **Objects** and select an item from the list or click near its pivot in the viewport. The list labels forward scene placements as **SCN** and drawable track articles as **CRP**. Filter by name or ID and use **Focus** to center the view on the selected object.
+Open **Objects** and click an object's mesh in the viewport or select an item from the list. The list labels forward scene placements as **SCN** and drawable track articles as **CRP**. Filter by name or ID and use **Focus** to center the view on the selected object. Clicking empty viewport space clears the selection.
+
+Use the **Viewport gizmo** switch to choose **Move** or **Rotate**, then drag the selected object's handles:
+
+- **Move** shows red, green, and blue arrows for the world X, Y, and Z axes. Dragging an arrow moves the object only along that axis.
+- **Rotate** shows three matching rings. Dragging a ring rotates the object around that world axis.
+- The red **×** handle above the pivot opens a confirmation dialog before deleting the object. The inspector's **Delete object…** button uses the same dialog.
+
+Mouse editing is deliberately guarded: an edit starts only when you grab a visible handle, a drag below four pixels does nothing, and the transform is committed once when you release the pointer. Press **Escape** to cancel an active drag. Right-drag orbit, middle-drag pan, wheel zoom, and clicks on the object body never change the transform.
 
 - **Apply position** sets the absolute XYZ game-space coordinates of the object's pivot.
 - **Apply rotation** sets the offset from the imported orientation, in degrees around the world X, Y, and Z axes in that order. Enter zero for all three axes to restore the imported orientation.
-- **Delete object** removes the placement or drawable track article. **Undo** and **Redo** apply to UI and MCP edits.
+- **Delete object…** removes the placement or drawable track article after confirmation. **Undo** and **Redo** apply to UI and MCP edits.
 
 Use **Export… → Object scene (.scn)** to stage `GameData/Track/alps_fstart.scn` and **Export… → Track geometry (.crp)** to stage `GameData/Track/alps.crp`. Export both files when a change spans both sources. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid. The editor works with the forward Alps scene and its track geometry.
 

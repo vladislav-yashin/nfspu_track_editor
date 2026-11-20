@@ -47,6 +47,7 @@ pub struct Preview {
     vertices: glow::Buffer,
     indices: glow::Buffer,
     meshes: HashMap<MeshKey, Vec<Batch>>,
+    triangles: HashMap<MeshKey, Vec<[Vec3; 3]>>,
     textures: HashMap<usize, glow::Texture>,
     view_projection: glow::UniformLocation,
     model: glow::UniformLocation,
@@ -65,6 +66,7 @@ impl Preview {
         let mut geometry = Geometry::default();
         let mut indices = Vec::new();
         let mut meshes = HashMap::new();
+        let mut triangles = HashMap::new();
         let articles = track
             .world
             .iter()
@@ -87,13 +89,27 @@ impl Preview {
             }
             geometry.append(article, materials)?;
             let mut batches = Vec::new();
+            let mut picked = Vec::new();
             for (surface, batch_indices) in std::mem::take(&mut geometry.indices) {
+                for triangle in batch_indices.chunks_exact(3) {
+                    let vertex = |index: u32| {
+                        Vec3::from(geometry.vertices[index as usize].position)
+                    };
+                    picked.push([
+                        vertex(triangle[0]),
+                        vertex(triangle[1]),
+                        vertex(triangle[2]),
+                    ]);
+                }
                 batches.push(Batch {
                     surface,
                     count: i32::try_from(batch_indices.len())?,
                     offset: i32::try_from(indices.len() * size_of::<u32>())?,
                 });
                 indices.extend(batch_indices);
+            }
+            if !picked.is_empty() {
+                triangles.insert(key, picked);
             }
             if !batches.is_empty() {
                 meshes.insert(key, batches);
@@ -180,6 +196,7 @@ impl Preview {
                 vertices: vertex_buffer,
                 indices: index_buffer,
                 meshes,
+                triangles,
                 textures: std::mem::take(&mut pending.textures),
                 view_projection,
                 model,
@@ -268,6 +285,27 @@ impl Preview {
                 }
             })),
         });
+    }
+
+    pub fn pick(
+        &self,
+        objects: impl IntoIterator<Item = (usize, MeshKey, Mat4)>,
+        origin: Vec3,
+        direction: Vec3,
+    ) -> Option<usize> {
+        let mut nearest: Option<(usize, f32)> = None;
+        for (id, key, model) in objects {
+            let Some(mesh) = self.triangles.get(&key) else {
+                continue;
+            };
+            let Some(distance) = ray_mesh_distance(mesh, model, origin, direction) else {
+                continue;
+            };
+            if nearest.is_none_or(|(_, best)| distance < best) {
+                nearest = Some((id, distance));
+            }
+        }
+        nearest.map(|(id, _)| id)
     }
 
     pub fn destroy(&self, gl: &glow::Context) {
@@ -509,6 +547,59 @@ unsafe fn create_program(gl: &glow::Context) -> Result<glow::Program> {
     }
 }
 
+pub fn ray_mesh_distance(
+    triangles: &[[Vec3; 3]],
+    model: Mat4,
+    origin: Vec3,
+    direction: Vec3,
+) -> Option<f32> {
+    let determinant = model.determinant();
+    if !determinant.is_finite() || determinant.abs() < 1e-8 {
+        return None;
+    }
+    let inverse = model.inverse();
+    let local_origin = inverse.transform_point3(origin);
+    let local_direction = inverse.transform_vector3(direction);
+    if local_direction.length_squared() < 1e-12 {
+        return None;
+    }
+    triangles
+        .iter()
+        .filter_map(|triangle| {
+            ray_triangle(
+                local_origin,
+                local_direction,
+                triangle[0],
+                triangle[1],
+                triangle[2],
+            )
+        })
+        .min_by(f32::total_cmp)
+}
+
+pub fn ray_triangle(origin: Vec3, direction: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    let edge1 = b - a;
+    let edge2 = c - a;
+    let h = direction.cross(edge2);
+    let determinant = edge1.dot(h);
+    if determinant.abs() < 1e-8 {
+        return None;
+    }
+    let inverse = 1.0 / determinant;
+    let offset = origin - a;
+    let u = offset.dot(h) * inverse;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = offset.cross(edge1);
+    let v = direction.dot(q) * inverse;
+    if v < 0.0 || u + v > 1.0 {
+        return None;
+    }
+    let distance = edge2.dot(q) * inverse;
+    (distance >= 0.0).then_some(distance)
+}
+
 pub struct View {
     target: Vec3,
     yaw: f32,
@@ -563,6 +654,32 @@ impl View {
         rh::proj::opengl::perspective(50_f32.to_radians(), aspect, 0.5, 35_000.0)
             * rh::view::look_at_mat4(self.target + self.offset(), self.target, Vec3::Y)
     }
+
+    pub fn ray(&self, rect: egui::Rect, pointer: egui::Pos2) -> Option<(Vec3, Vec3)> {
+        let inverse = self.matrix(rect).inverse();
+        if inverse
+            .to_cols_array()
+            .iter()
+            .any(|component| !component.is_finite())
+        {
+            return None;
+        }
+        let x = (pointer.x - rect.center().x) / (rect.width() * 0.5).max(1.0);
+        let y = -(pointer.y - rect.center().y) / (rect.height() * 0.5).max(1.0);
+        let unproject = |depth| inverse.project_point3(Vec3::new(x, y, depth));
+        let origin = unproject(-1.0);
+        let direction = (unproject(1.0) - origin).normalize_or_zero();
+        (direction.length_squared() > 0.5).then_some((origin, direction))
+    }
+
+    pub fn units_per_pixel(&self, position: [f32; 3], rect: egui::Rect) -> f32 {
+        let distance = (Vec3::from(position) - self.eye()).length();
+        2.0 * distance * (25_f32.to_radians()).tan() / rect.height().max(1.0)
+    }
+
+    pub fn eye(&self) -> Vec3 {
+        self.target + self.offset()
+    }
 }
 
 pub fn project(position: [f32; 3], matrix: Mat4, rect: egui::Rect) -> Option<egui::Pos2> {
@@ -578,4 +695,63 @@ pub fn project(position: [f32; 3], matrix: Mat4, rect: egui::Rect) -> Option<egu
         rect.center().x + ndc.x * rect.width() * 0.5,
         rect.center().y - ndc.y * rect.height() * 0.5,
     ))
+}
+
+pub fn project_unclipped(position: [f32; 3], matrix: Mat4, rect: egui::Rect) -> Option<egui::Pos2> {
+    let projected = matrix * Vec3::from(position).extend(1.0);
+    if projected.w <= 0.0 {
+        return None;
+    }
+    let ndc = projected.truncate() / projected.w;
+    if !ndc.is_finite() {
+        return None;
+    }
+    Some(egui::pos2(
+        rect.center().x + ndc.x * rect.width() * 0.5,
+        rect.center().y - ndc.y * rect.height() * 0.5,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screen_ray_passes_through_the_view_target() {
+        let view = View::near([4.0, 3.0, -2.0]);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let (origin, direction) = view.ray(rect, rect.center()).unwrap();
+        let expected = (Vec3::new(4.0, 3.0, -2.0) - origin).normalize();
+        assert!((direction - expected).length() < 1e-4);
+    }
+
+    #[test]
+    fn mesh_ray_reports_hits_misses_and_the_nearest_triangle() {
+        let triangle = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ];
+        let origin = Vec3::new(0.2, 0.2, 5.0);
+        let direction = Vec3::new(0.0, 0.0, -1.0);
+        let near = ray_mesh_distance(&[triangle], Mat4::IDENTITY, origin, direction).unwrap();
+        assert!((near - 5.0).abs() < 1e-5);
+        assert!(
+            ray_mesh_distance(
+                &[triangle],
+                Mat4::IDENTITY,
+                Vec3::new(2.0, 2.0, 5.0),
+                direction
+            )
+            .is_none()
+        );
+        let far = ray_mesh_distance(
+            &[triangle],
+            Mat4::from_translation(Vec3::new(0.0, 0.0, -5.0)),
+            origin,
+            direction,
+        )
+        .unwrap();
+        assert!(near < far);
+    }
 }

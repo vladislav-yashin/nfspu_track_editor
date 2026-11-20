@@ -10,13 +10,102 @@ use eframe::{
     egui::{self, Color32, RichText},
     glow,
 };
+use glam::{Mat4, Vec3};
 use std::{
+    f32::consts::{PI, TAU},
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 const ACCENT: Color32 = Color32::from_rgb(110, 224, 205);
 const MUTED: Color32 = Color32::from_rgb(151, 165, 174);
+const AXIS_X: Color32 = Color32::from_rgb(224, 108, 117);
+const AXIS_Y: Color32 = Color32::from_rgb(152, 195, 121);
+const AXIS_Z: Color32 = Color32::from_rgb(97, 175, 239);
+const DANGER: Color32 = Color32::from_rgb(224, 108, 117);
+const GIZMO_AXIS_PIXELS: f32 = 82.0;
+const GIZMO_RING_PIXELS: f32 = 66.0;
+const GIZMO_HIT_PIXELS: f32 = 9.0;
+const DRAG_THRESHOLD_PIXELS: f32 = 4.0;
+const DELETE_OFFSET_PIXELS: f32 = 108.0;
+const DELETE_HIT_PIXELS: f32 = 13.0;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GizmoMode {
+    Move,
+    Rotate,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GizmoAxis {
+    X,
+    Y,
+    Z,
+}
+
+impl GizmoAxis {
+    const ALL: [Self; 3] = [Self::X, Self::Y, Self::Z];
+
+    fn vector(self) -> Vec3 {
+        match self {
+            Self::X => Vec3::X,
+            Self::Y => Vec3::Y,
+            Self::Z => Vec3::Z,
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            Self::X => 0,
+            Self::Y => 1,
+            Self::Z => 2,
+        }
+    }
+
+    fn color(self) -> Color32 {
+        match self {
+            Self::X => AXIS_X,
+            Self::Y => AXIS_Y,
+            Self::Z => AXIS_Z,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::X => "X",
+            Self::Y => "Y",
+            Self::Z => "Z",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GizmoHandle {
+    Move(GizmoAxis),
+    Rotate(GizmoAxis),
+    Delete,
+}
+
+struct GizmoScreen {
+    pivot: egui::Pos2,
+    axes: [(GizmoAxis, Option<egui::Pos2>); 3],
+    rings: [(GizmoAxis, Vec<egui::Pos2>); 3],
+    delete: egui::Pos2,
+}
+
+struct ObjectDrag {
+    id: usize,
+    revision: u64,
+    mode: GizmoMode,
+    axis: GizmoAxis,
+    start_pointer: egui::Pos2,
+    start_transform: Transform,
+    preview: Transform,
+    active: bool,
+    last_angle: f32,
+    angle_delta: f32,
+}
+
 
 pub fn run(installation: Option<PathBuf>) -> Result<()> {
     let options = eframe::NativeOptions {
@@ -79,6 +168,9 @@ struct Editor {
     selected_object: Option<usize>,
     object_draft: Option<ObjectDraft>,
     object_filter: String,
+    gizmo_mode: GizmoMode,
+    object_drag: Option<ObjectDrag>,
+    delete_request: Option<usize>,
     mcp: Option<Endpoint>,
     status: String,
     error: bool,
@@ -102,6 +194,9 @@ impl Editor {
             selected_object: None,
             object_draft: None,
             object_filter: String::new(),
+            gizmo_mode: GizmoMode::Move,
+            object_drag: None,
+            delete_request: None,
             mcp: None,
             status: String::new(),
             error: false,
@@ -135,6 +230,8 @@ impl Editor {
             self.draft = None;
             self.selected_object = None;
             self.object_draft = None;
+            self.object_drag = None;
+            self.delete_request = None;
             self.object_filter.clear();
             Ok(format!("Opened Alps · {count} cameras · {objects} objects"))
         })();
@@ -173,6 +270,8 @@ impl Editor {
                 }
                 self.draft = None;
                 self.object_draft = None;
+                self.object_drag = None;
+                self.delete_request = None;
             }
             let mut export: Option<fn(&Document, &Path) -> Result<PathBuf>> = None;
             let has_object_scene = self
@@ -232,8 +331,19 @@ impl Editor {
         let document = self.document.clone();
         let mut state = document.lock().expect("editor state");
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.objects_tab, false, "Cameras");
-            ui.selectable_value(&mut self.objects_tab, true, "Objects");
+            if ui
+                .selectable_value(&mut self.objects_tab, false, "Cameras")
+                .changed()
+            {
+                self.object_drag = None;
+                self.delete_request = None;
+            }
+            if ui
+                .selectable_value(&mut self.objects_tab, true, "Objects")
+                .changed()
+            {
+                self.draft = None;
+            }
         });
         ui.add_space(8.0);
         if let Some(document) = state.as_mut() {
@@ -275,6 +385,9 @@ impl Editor {
         if self.selected_object != Some(id) {
             self.selected_object = Some(id);
             self.object_draft = None;
+            if self.object_drag.as_ref().is_some_and(|drag| drag.id != id) {
+                self.object_drag = None;
+            }
         }
     }
 
@@ -326,7 +439,7 @@ impl Editor {
         let Some(object) = self.selected_object.and_then(|id| document.object(id)) else {
             self.object_draft = None;
             ui.label(
-                RichText::new("Select an object in the list or near its pivot in the viewport.")
+                RichText::new("Select an object in the list or click its mesh in the viewport.")
                     .color(MUTED),
             );
             return;
@@ -338,6 +451,30 @@ impl Editor {
                 self.view.focus(object.transform.position);
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Viewport gizmo").color(MUTED));
+            if ui
+                .selectable_label(self.gizmo_mode == GizmoMode::Move, "Move")
+                .clicked()
+            {
+                self.gizmo_mode = GizmoMode::Move;
+                self.object_drag = None;
+            }
+            if ui
+                .selectable_label(self.gizmo_mode == GizmoMode::Rotate, "Rotate")
+                .clicked()
+            {
+                self.gizmo_mode = GizmoMode::Rotate;
+                self.object_drag = None;
+            }
+        });
+        ui.label(
+            RichText::new(
+                "Click a mesh to select. Drag a handle to edit; Escape cancels a drag.",
+            )
+            .color(MUTED)
+            .small(),
+        );
         let revision = document.revision();
         let draft = self
             .object_draft
@@ -357,7 +494,7 @@ impl Editor {
             .add_enabled(current, egui::Button::new("Apply rotation"))
             .clicked();
         let delete_clicked = ui
-            .add_enabled(current, egui::Button::new("Delete object"))
+            .add_enabled(current, egui::Button::new("Delete object…"))
             .clicked();
         if !current {
             ui.label(
@@ -369,12 +506,14 @@ impl Editor {
             }
             return;
         }
+        if delete_clicked {
+            self.delete_request = Some(id);
+            return;
+        }
         let edit = if move_clicked {
             parse_fields(&draft.position).map(ObjectEdit::Move)
         } else if rotate_clicked {
             parse_fields(&draft.rotation).map(ObjectEdit::Rotate)
-        } else if delete_clicked {
-            Ok(ObjectEdit::Delete)
         } else {
             return;
         };
@@ -487,12 +626,78 @@ impl Editor {
         }
     }
 
+    fn delete_dialog(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.delete_request else {
+            return;
+        };
+        let name = self
+            .document
+            .lock()
+            .expect("editor state")
+            .as_ref()
+            .and_then(|document| document.object(id))
+            .map(|object| object.name.clone());
+        let Some(name) = name else {
+            self.delete_request = None;
+            return;
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("delete-object")).show(ctx, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Delete object?");
+            ui.add_space(8.0);
+            ui.label(RichText::new(&name).strong());
+            ui.label(
+                RichText::new("The object is removed from the scene. Undo can restore it.")
+                    .color(MUTED),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                confirm = ui
+                    .add(
+                        egui::Button::new(RichText::new("Delete").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(150, 50, 55)),
+                    )
+                    .clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if confirm {
+            let result = {
+                let mut guard = self.document.lock().expect("editor state");
+                guard
+                    .as_mut()
+                    .context("Open a track first")
+                    .and_then(|document| {
+                        document.edit_object(id, ObjectEdit::Delete).map(|result| {
+                            if result.changed {
+                                "Object deleted"
+                            } else {
+                                "Object is unchanged"
+                            }
+                            .to_owned()
+                        })
+                    })
+            };
+            self.object_draft = None;
+            self.object_drag = None;
+            self.delete_request = None;
+            self.report(result);
+        } else if cancel {
+            self.delete_request = None;
+        }
+    }
+
     fn viewport(&mut self, ui: &mut egui::Ui) {
         let (response, painter) =
             ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
         let rect = response.rect;
         painter.rect_filled(rect, 4.0, Color32::from_rgb(13, 19, 25));
-        let Some(preview) = &self.preview else {
+        let Some(preview) = self.preview.clone() else {
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
@@ -502,119 +707,322 @@ impl Editor {
             );
             return;
         };
-        self.view.navigate(&response);
+        if self.object_drag.is_none() {
+            self.view.navigate(&response);
+        }
         let matrix = self.view.matrix(rect);
+        let pointer = response
+            .hover_pos()
+            .or_else(|| ui.input(|input| input.pointer.latest_pos()));
+        let primary_pressed =
+            ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary));
+        let primary_down = ui.input(|input| input.pointer.primary_down());
+        let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+
         let shared = self.document.clone();
-        let mut document = shared.lock().expect("editor state");
-        let Some(document) = document.as_mut() else {
+        let mut guard = shared.lock().expect("editor state");
+        let Some(document) = guard.as_mut() else {
             return;
         };
+
+        if let Some(drag) = &self.object_drag
+            && (drag.revision != document.revision()
+                || !self.objects_tab
+                || self.selected_object != Some(drag.id))
+        {
+            self.object_drag = None;
+        }
+
+        // Finish or cancel a drag before painting so the viewport shows the current preview.
+        let mut consumed = false;
+        if let Some(mut drag) = self.object_drag.take() {
+            consumed = true;
+            let mut keep = true;
+            if escape {
+                keep = false;
+            } else if let Some(pointer) = pointer {
+                if !drag.active && pointer.distance(drag.start_pointer) >= DRAG_THRESHOLD_PIXELS {
+                    drag.active = true;
+                }
+                if drag.active {
+                    match drag.mode {
+                        GizmoMode::Move => {
+                            update_move_preview(&mut drag, &self.view, matrix, rect, pointer)
+                        }
+                        GizmoMode::Rotate => {
+                            update_rotate_preview(&mut drag, &self.view, matrix, rect, pointer)
+                        }
+                    }
+                }
+                if !primary_down {
+                    if drag.active
+                        && rect.contains(pointer)
+                        && drag.preview != drag.start_transform
+                    {
+                        let id = drag.id;
+                        let edit = match drag.mode {
+                            GizmoMode::Move => ObjectEdit::Move(drag.preview.position),
+                            GizmoMode::Rotate => {
+                                ObjectEdit::Rotate(drag.preview.rotation_degrees)
+                            }
+                        };
+                        let result = document.edit_object(id, edit).map(|result| {
+                            if !result.changed {
+                                "Object is unchanged"
+                            } else if drag.mode == GizmoMode::Move {
+                                "Object moved"
+                            } else {
+                                "Object rotated"
+                            }
+                            .to_owned()
+                        });
+                        if result.is_ok() {
+                            self.object_draft = None;
+                        }
+                        self.report(result);
+                    }
+                    keep = false;
+                }
+            } else if !primary_down {
+                keep = false;
+            }
+            if keep {
+                self.object_drag = Some(drag);
+            }
+        }
+
+        let selection = self.selected_object.and_then(|id| {
+            document.object(id).map(|object| {
+                let transform = self
+                    .object_drag
+                    .as_ref()
+                    .filter(|drag| drag.active && drag.id == id)
+                    .map_or(object.transform, |drag| drag.preview);
+                (id, transform)
+            })
+        });
+        if self.selected_object.is_some() && selection.is_none() {
+            self.selected_object = None;
+            self.object_draft = None;
+        }
+        let gizmo = selection.as_ref().and_then(|(_, transform)| {
+            gizmo_screen(&self.view, matrix, rect, transform.position, self.gizmo_mode)
+        });
+        let hovered = match (&gizmo, pointer) {
+            (Some(gizmo), Some(pointer)) if self.object_drag.is_none() => {
+                hit_gizmo(gizmo, pointer, self.gizmo_mode)
+            }
+            _ => None,
+        };
+
+        let active_drag = self.object_drag.as_ref().filter(|drag| drag.active);
         preview.paint(
             &painter,
             rect,
             matrix,
             document
                 .objects()
-                .map(|object| (object.source, object.model()))
+                .map(|object| {
+                    let model = active_drag
+                        .filter(|drag| drag.id == object.id)
+                        .map_or_else(|| object.model(), |drag| object.model_with(drag.preview));
+                    (object.source, model)
+                })
                 .collect(),
         );
-        if self.objects_tab {
-            let pointer = response.hover_pos();
+
+        if !self.objects_tab {
+            let pointer = response
+                .interact_pointer_pos()
+                .filter(|_| response.clicked());
             let mut nearest = None;
             let mut distance = 14.0;
-            for object in document.objects() {
-                let Some(point) = viewport::project(object.transform.position, matrix, rect) else {
+            for camera in &document.cameras {
+                let Some(point) = viewport::project(camera.position, matrix, rect) else {
                     continue;
                 };
-                if self.selected_object == Some(object.id) {
-                    painter.circle_stroke(point, 8.0, (2.0, ACCENT));
+                let selected = Some(camera.id) == document.selected;
+                painter.circle_filled(
+                    point,
+                    if selected { 8.0 } else { 5.0 },
+                    if selected {
+                        ACCENT
+                    } else {
+                        Color32::from_rgb(111, 180, 211)
+                    },
+                );
+                painter.circle_stroke(
+                    point,
+                    if selected { 8.0 } else { 5.0 },
+                    (1.5, Color32::from_rgb(22, 32, 41)),
+                );
+                if selected {
+                    let label = egui::Rect::from_min_size(
+                        point + egui::vec2(12.0, -12.0),
+                        egui::vec2(75.0, 24.0),
+                    );
+                    painter.rect_filled(label, 4.0, Color32::from_rgb(22, 31, 38));
+                    painter.text(
+                        label.center(),
+                        egui::Align2::CENTER_CENTER,
+                        &camera.name,
+                        egui::FontId::monospace(12.0),
+                        ACCENT,
+                    );
                 }
                 if let Some(pointer) = pointer {
                     let candidate = point.distance(pointer);
                     if candidate < distance {
                         distance = candidate;
-                        nearest = Some((object.id, point, &object.name));
+                        nearest = Some(camera.id);
                     }
                 }
             }
-            if let Some((id, point, name)) = nearest {
-                painter.circle_filled(point, 4.0, ACCENT);
-                painter.text(
-                    point + egui::vec2(10.0, 0.0),
-                    egui::Align2::LEFT_CENTER,
-                    name,
-                    egui::FontId::proportional(13.0),
-                    Color32::WHITE,
-                );
-                if response.clicked() {
-                    self.select_object(id);
-                    ui.ctx().request_repaint();
-                }
+            if let Some(id) = nearest {
+                document.select(id);
+                self.draft = None;
+                ui.ctx().request_repaint();
             }
+            paint_viewport_help(
+                &painter,
+                rect,
+                "Right drag orbit   Middle drag pan   Wheel zoom",
+                317.0,
+            );
             return;
         }
-        let pointer = response
-            .interact_pointer_pos()
-            .filter(|_| response.clicked());
-        let mut nearest = None;
-        let mut distance = 14.0;
-        for camera in &document.cameras {
-            let Some(point) = viewport::project(camera.position, matrix, rect) else {
+
+        let mut pivot_nearest = None;
+        let mut pivot_distance = 14.0;
+        for object in document.objects() {
+            let position = selection
+                .as_ref()
+                .filter(|(id, _)| *id == object.id)
+                .map_or(object.transform.position, |(_, transform)| {
+                    transform.position
+                });
+            let Some(point) = viewport::project(position, matrix, rect) else {
                 continue;
             };
-            let selected = Some(camera.id) == document.selected;
-            painter.circle_filled(
-                point,
-                if selected { 8.0 } else { 5.0 },
-                if selected {
-                    ACCENT
-                } else {
-                    Color32::from_rgb(111, 180, 211)
-                },
-            );
-            painter.circle_stroke(
-                point,
-                if selected { 8.0 } else { 5.0 },
-                (1.5, Color32::from_rgb(22, 32, 41)),
-            );
-            if selected {
-                let label = egui::Rect::from_min_size(
-                    point + egui::vec2(12.0, -12.0),
-                    egui::vec2(75.0, 24.0),
-                );
-                painter.rect_filled(label, 4.0, Color32::from_rgb(22, 31, 38));
-                painter.text(
-                    label.center(),
-                    egui::Align2::CENTER_CENTER,
-                    &camera.name,
-                    egui::FontId::monospace(12.0),
-                    ACCENT,
-                );
+            if selection.as_ref().is_some_and(|(id, _)| *id == object.id) {
+                painter.circle_stroke(point, 8.0, (2.0, ACCENT));
             }
             if let Some(pointer) = pointer {
                 let candidate = point.distance(pointer);
-                if candidate < distance {
-                    distance = candidate;
-                    nearest = Some(camera.id);
+                if candidate < pivot_distance {
+                    pivot_distance = candidate;
+                    pivot_nearest = Some((object.id, point));
                 }
             }
         }
-        if let Some(id) = nearest {
-            document.select(id);
-            self.draft = None;
+        if let Some((id, point)) = pivot_nearest
+            && hovered.is_none()
+            && self.object_drag.is_none()
+            && let Some(name) = document.object(id).map(|object| object.name.as_str())
+        {
+            painter.circle_filled(point, 4.0, ACCENT);
+            painter.text(
+                point + egui::vec2(10.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                name,
+                egui::FontId::proportional(13.0),
+                Color32::WHITE,
+            );
+        }
+        if let Some(gizmo) = &gizmo {
+            paint_gizmo(
+                &painter,
+                gizmo,
+                self.gizmo_mode,
+                hovered,
+                active_drag.map(|drag| (drag.mode, drag.axis)),
+            );
+        }
+        if self.object_drag.as_ref().is_some_and(|drag| drag.active) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if hovered.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+
+        if self.object_drag.is_none()
+            && self.delete_request.is_none()
+            && !consumed
+            && primary_pressed
+            && response.hovered()
+            && let (Some(gizmo), Some(pointer), Some((id, transform))) =
+                (&gizmo, pointer, &selection)
+        {
+            let handle = hit_gizmo(gizmo, pointer, self.gizmo_mode);
+            match handle {
+                Some(GizmoHandle::Delete) => {
+                    self.delete_request = Some(*id);
+                    consumed = true;
+                }
+                Some(GizmoHandle::Move(axis)) => {
+                    let angle = (pointer - gizmo.pivot).angle();
+                    self.object_drag = Some(ObjectDrag {
+                        id: *id,
+                        revision: document.revision(),
+                        mode: GizmoMode::Move,
+                        axis,
+                        start_pointer: pointer,
+                        start_transform: *transform,
+                        preview: *transform,
+                        active: false,
+                        last_angle: angle,
+                        angle_delta: 0.0,
+                    });
+                    consumed = true;
+                }
+                Some(GizmoHandle::Rotate(axis)) => {
+                    let angle = (pointer - gizmo.pivot).angle();
+                    self.object_drag = Some(ObjectDrag {
+                        id: *id,
+                        revision: document.revision(),
+                        mode: GizmoMode::Rotate,
+                        axis,
+                        start_pointer: pointer,
+                        start_transform: *transform,
+                        preview: *transform,
+                        active: false,
+                        last_angle: angle,
+                        angle_delta: 0.0,
+                    });
+                    consumed = true;
+                }
+                None => {}
+            }
+        }
+
+        if !consumed
+            && self.delete_request.is_none()
+            && response.clicked_by(egui::PointerButton::Primary)
+        {
+            let picked = response.interact_pointer_pos().and_then(|pointer| {
+                let (origin, direction) = self.view.ray(rect, pointer)?;
+                preview.pick(
+                    document
+                        .objects()
+                        .map(|object| (object.id, object.source, object.model())),
+                    origin,
+                    direction,
+                )
+            });
+            let target = picked.or_else(|| pivot_nearest.map(|(id, _)| id));
+            match target {
+                Some(id) => self.select_object(id),
+                None => {
+                    self.selected_object = None;
+                    self.object_draft = None;
+                }
+            }
             ui.ctx().request_repaint();
         }
-        let help = egui::Rect::from_min_size(
-            rect.left_bottom() + egui::vec2(12.0, -39.0),
-            egui::vec2(317.0, 26.0),
-        );
-        painter.rect_filled(help, 4.0, Color32::from_rgb(22, 31, 38));
-        painter.text(
-            help.center(),
-            egui::Align2::CENTER_CENTER,
-            "Right drag orbit   Middle drag pan   Wheel zoom",
-            egui::FontId::proportional(12.0),
-            MUTED,
+        paint_viewport_help(
+            &painter,
+            rect,
+            "Left click select   Drag handle edit   Esc cancel   Right orbit   Middle pan",
+            468.0,
         );
     }
 }
@@ -630,6 +1038,324 @@ fn object_fields(ui: &mut egui::Ui, id: &str, fields: &mut [String; 3]) {
             ui.end_row();
         }
     });
+}
+
+fn update_move_preview(
+    drag: &mut ObjectDrag,
+    view: &View,
+    matrix: Mat4,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+) {
+    let Some(start) = viewport::project_unclipped(drag.start_transform.position, matrix, rect)
+    else {
+        return;
+    };
+    let units_per_pixel = view.units_per_pixel(drag.start_transform.position, rect);
+    let axis_world_length = GIZMO_AXIS_PIXELS * units_per_pixel;
+    let axis_end = Vec3::from(drag.start_transform.position) + drag.axis.vector() * axis_world_length;
+    let Some(end) = viewport::project_unclipped(axis_end.to_array(), matrix, rect) else {
+        return;
+    };
+    let screen_axis = end - start;
+    let screen_length = screen_axis.length();
+    if !screen_length.is_finite() || screen_length < 0.5 {
+        return;
+    }
+    let pixels = (pointer - drag.start_pointer).dot(screen_axis / screen_length);
+    let world_per_pixel = (axis_world_length / screen_length).min(units_per_pixel * 12.0);
+    let delta = pixels * world_per_pixel;
+    if !delta.is_finite() {
+        return;
+    }
+    let mut position = drag.start_transform.position;
+    position[drag.axis.index()] += delta;
+    if position.iter().all(|component| component.is_finite()) {
+        drag.preview = Transform {
+            position,
+            ..drag.start_transform
+        };
+    }
+}
+
+fn update_rotate_preview(
+    drag: &mut ObjectDrag,
+    view: &View,
+    matrix: Mat4,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+) {
+    let Some(center) = viewport::project_unclipped(drag.start_transform.position, matrix, rect)
+    else {
+        return;
+    };
+    let angle = (pointer - center).angle();
+    let mut delta = angle - drag.last_angle;
+    while delta > PI {
+        delta -= TAU;
+    }
+    while delta < -PI {
+        delta += TAU;
+    }
+    drag.last_angle = angle;
+    let pivot = Vec3::from(drag.start_transform.position);
+    let toward_eye = drag
+        .axis
+        .vector()
+        .dot((view.eye() - pivot).normalize_or_zero())
+        > 0.0;
+    drag.angle_delta += world_rotation_delta(delta, toward_eye);
+    let mut rotation = drag.start_transform.rotation_degrees;
+    rotation[drag.axis.index()] += drag.angle_delta.to_degrees();
+    if rotation.iter().all(|component| component.is_finite()) {
+        drag.preview = Transform {
+            rotation_degrees: rotation,
+            ..drag.start_transform
+        };
+    }
+}
+
+fn world_rotation_delta(screen_delta: f32, axis_toward_eye: bool) -> f32 {
+    if axis_toward_eye {
+        -screen_delta
+    } else {
+        screen_delta
+    }
+}
+
+fn gizmo_screen(
+    view: &View,
+    matrix: Mat4,
+    rect: egui::Rect,
+    position: [f32; 3],
+    mode: GizmoMode,
+) -> Option<GizmoScreen> {
+    let pivot = viewport::project(position, matrix, rect)?;
+    let center = Vec3::from(position);
+    let units_per_pixel = view.units_per_pixel(position, rect);
+    let axis_length = GIZMO_AXIS_PIXELS * units_per_pixel;
+    let ring_radius = GIZMO_RING_PIXELS * units_per_pixel;
+    let axes = GizmoAxis::ALL.map(|axis| {
+        let end = if mode == GizmoMode::Move {
+            viewport::project_unclipped(
+                (center + axis.vector() * axis_length).to_array(),
+                matrix,
+                rect,
+            )
+        } else {
+            None
+        };
+        (axis, end)
+    });
+    let rings = GizmoAxis::ALL.map(|axis| {
+        let points = if mode == GizmoMode::Rotate {
+            ring_screen_points(center, axis.vector(), ring_radius, matrix, rect)
+        } else {
+            Vec::new()
+        };
+        (axis, points)
+    });
+    Some(GizmoScreen {
+        pivot,
+        axes,
+        rings,
+        delete: pivot + egui::vec2(0.0, -DELETE_OFFSET_PIXELS),
+    })
+}
+
+fn ring_screen_points(
+    center: Vec3,
+    axis: Vec3,
+    radius: f32,
+    matrix: Mat4,
+    rect: egui::Rect,
+) -> Vec<egui::Pos2> {
+    const SEGMENTS: usize = 72;
+    let helper = if axis.x.abs() < 0.9 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+    let u = axis.cross(helper).normalize();
+    let v = axis.cross(u).normalize();
+    (0..=SEGMENTS)
+        .map(|step| {
+            let angle = step as f32 / SEGMENTS as f32 * TAU;
+            let point = center + (u * angle.cos() + v * angle.sin()) * radius;
+            viewport::project_unclipped(point.to_array(), matrix, rect)
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap_or_default()
+}
+
+fn hit_gizmo(
+    gizmo: &GizmoScreen,
+    pointer: egui::Pos2,
+    mode: GizmoMode,
+) -> Option<GizmoHandle> {
+    if pointer.distance(gizmo.delete) <= DELETE_HIT_PIXELS {
+        return Some(GizmoHandle::Delete);
+    }
+    let mut best: Option<(f32, GizmoHandle)> = None;
+    match mode {
+        GizmoMode::Move => {
+            for (axis, end) in &gizmo.axes {
+                let Some(end) = end else {
+                    continue;
+                };
+                let start = gizmo.pivot.lerp(*end, 0.16);
+                let distance = distance_to_segment(pointer, start, *end);
+                if distance <= GIZMO_HIT_PIXELS && best.is_none_or(|(best, _)| distance < best) {
+                    best = Some((distance, GizmoHandle::Move(*axis)));
+                }
+            }
+        }
+        GizmoMode::Rotate => {
+            for (axis, points) in &gizmo.rings {
+                for segment in points.windows(2) {
+                    let distance = distance_to_segment(pointer, segment[0], segment[1]);
+                    if distance <= GIZMO_HIT_PIXELS && best.is_none_or(|(best, _)| distance < best)
+                    {
+                        best = Some((distance, GizmoHandle::Rotate(*axis)));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, handle)| handle)
+}
+
+fn distance_to_segment(point: egui::Pos2, start: egui::Pos2, end: egui::Pos2) -> f32 {
+    let segment = end - start;
+    let length = segment.length_sq();
+    if length <= f32::EPSILON {
+        return point.distance(start);
+    }
+    let t = ((point - start).dot(segment) / length).clamp(0.0, 1.0);
+    point.distance(start + segment * t)
+}
+
+fn paint_gizmo(
+    painter: &egui::Painter,
+    gizmo: &GizmoScreen,
+    mode: GizmoMode,
+    hovered: Option<GizmoHandle>,
+    active: Option<(GizmoMode, GizmoAxis)>,
+) {
+    match mode {
+        GizmoMode::Move => {
+            for (axis, end) in &gizmo.axes {
+                let Some(end) = end else {
+                    continue;
+                };
+                let highlighted = active == Some((GizmoMode::Move, *axis))
+                    || hovered == Some(GizmoHandle::Move(*axis));
+                let color = if highlighted {
+                    lighten(axis.color())
+                } else {
+                    axis.color()
+                };
+                let width = if highlighted { 3.5_f32 } else { 2.0_f32 };
+                painter.line_segment([gizmo.pivot, *end], egui::Stroke::new(width, color));
+                let direction = (*end - gizmo.pivot).normalized();
+                let normal = egui::vec2(-direction.y, direction.x);
+                let base = *end - direction * 12.0;
+                painter.add(egui::Shape::convex_polygon(
+                    vec![*end, base + normal * 5.5, base - normal * 5.5],
+                    color,
+                    egui::Stroke::NONE,
+                ));
+                painter.text(
+                    *end + direction * 14.0,
+                    egui::Align2::CENTER_CENTER,
+                    axis.label(),
+                    egui::FontId::monospace(11.0),
+                    color,
+                );
+            }
+        }
+        GizmoMode::Rotate => {
+            for (axis, points) in &gizmo.rings {
+                if points.len() < 2 {
+                    continue;
+                }
+                let highlighted = active == Some((GizmoMode::Rotate, *axis))
+                    || hovered == Some(GizmoHandle::Rotate(*axis));
+                let color = if highlighted {
+                    lighten(axis.color())
+                } else {
+                    axis.color()
+                };
+                let width = if highlighted { 3.5_f32 } else { 2.0_f32 };
+                painter.add(egui::Shape::line(
+                    points.clone(),
+                    egui::Stroke::new(width, color),
+                ));
+            }
+        }
+    }
+    painter.circle_filled(gizmo.pivot, 3.5, Color32::WHITE);
+    painter.circle_stroke(
+        gizmo.pivot,
+        4.5,
+        egui::Stroke::new(1.0_f32, Color32::BLACK),
+    );
+    let hovered_delete = hovered == Some(GizmoHandle::Delete);
+    let color = if hovered_delete {
+        Color32::from_rgb(255, 150, 155)
+    } else {
+        DANGER
+    };
+    painter.circle_filled(gizmo.delete, 10.0, Color32::from_rgb(62, 27, 31));
+    painter.circle_stroke(
+        gizmo.delete,
+        10.0,
+        egui::Stroke::new(if hovered_delete { 2.0_f32 } else { 1.5_f32 }, color),
+    );
+    painter.text(
+        gizmo.delete,
+        egui::Align2::CENTER_CENTER,
+        "×",
+        egui::FontId::proportional(15.0),
+        color,
+    );
+    if hovered_delete {
+        painter.text(
+            gizmo.delete + egui::vec2(14.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            "Delete",
+            egui::FontId::proportional(12.0),
+            color,
+        );
+    }
+}
+
+fn lighten(color: Color32) -> Color32 {
+    Color32::from_rgb(
+        color.r().saturating_add(50),
+        color.g().saturating_add(50),
+        color.b().saturating_add(50),
+    )
+}
+
+fn paint_viewport_help(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    text: &str,
+    width: f32,
+) {
+    let help = egui::Rect::from_min_size(
+        rect.left_bottom() + egui::vec2(12.0, -39.0),
+        egui::vec2(width, 26.0),
+    );
+    painter.rect_filled(help, 4.0, Color32::from_rgb(22, 31, 38));
+    painter.text(
+        help.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::proportional(12.0),
+        MUTED,
+    );
 }
 
 impl eframe::App for Editor {
@@ -668,6 +1394,7 @@ impl eframe::App for Editor {
                 egui::ScrollArea::vertical().show(ui, |ui| self.inspector(ui))
             });
         egui::CentralPanel::default().show_inside(ui, |ui| self.viewport(ui));
+        self.delete_dialog(ui.ctx());
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
@@ -687,3 +1414,113 @@ fn parse_fields(fields: &[String; 3]) -> Result<Position> {
     }
     Ok(position)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_delta_follows_the_visible_ring_direction() {
+        assert!(world_rotation_delta(0.25, false) > 0.0);
+        assert!(world_rotation_delta(0.25, true) < 0.0);
+    }
+
+    #[test]
+    fn gizmo_hit_testing_uses_explicit_handles() {
+        let gizmo = GizmoScreen {
+            pivot: egui::pos2(100.0, 100.0),
+            axes: [
+                (GizmoAxis::X, Some(egui::pos2(182.0, 100.0))),
+                (GizmoAxis::Y, None),
+                (GizmoAxis::Z, None),
+            ],
+            rings: [
+                (GizmoAxis::X, Vec::new()),
+                (GizmoAxis::Y, Vec::new()),
+                (GizmoAxis::Z, Vec::new()),
+            ],
+            delete: egui::pos2(100.0, -8.0),
+        };
+        assert_eq!(
+            hit_gizmo(&gizmo, egui::pos2(150.0, 101.0), GizmoMode::Move),
+            Some(GizmoHandle::Move(GizmoAxis::X))
+        );
+        assert_eq!(
+            hit_gizmo(&gizmo, egui::pos2(104.0, 100.0), GizmoMode::Move),
+            None
+        );
+        assert_eq!(
+            hit_gizmo(&gizmo, egui::pos2(100.0, -8.0), GizmoMode::Move),
+            Some(GizmoHandle::Delete)
+        );
+    }
+
+    #[test]
+    fn segment_distance_clamps_to_the_endpoints() {
+        let start = egui::pos2(0.0, 0.0);
+        let end = egui::pos2(10.0, 0.0);
+        assert!((distance_to_segment(egui::pos2(5.0, 3.0), start, end) - 3.0).abs() < 1e-5);
+        assert!((distance_to_segment(egui::pos2(-4.0, 0.0), start, end) - 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn move_preview_changes_only_the_active_axis() {
+        let view = View::near([0.0; 3]);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let matrix = view.matrix(rect);
+        let start = viewport::project_unclipped([0.0; 3], matrix, rect).unwrap();
+        let axis_length = GIZMO_AXIS_PIXELS * view.units_per_pixel([0.0; 3], rect);
+        let end =
+            viewport::project_unclipped([axis_length, 0.0, 0.0], matrix, rect).unwrap();
+        let direction = (end - start).normalized();
+        let original = Transform::new([0.0; 3]);
+        let mut drag = ObjectDrag {
+            id: 0,
+            revision: 0,
+            mode: GizmoMode::Move,
+            axis: GizmoAxis::X,
+            start_pointer: start,
+            start_transform: original,
+            preview: original,
+            active: true,
+            last_angle: 0.0,
+            angle_delta: 0.0,
+        };
+        update_move_preview(&mut drag, &view, matrix, rect, start + direction * 40.0);
+        assert!(drag.preview.position[0] > 0.0);
+        assert_eq!(drag.preview.position[1], 0.0);
+        assert_eq!(drag.preview.position[2], 0.0);
+    }
+
+    #[test]
+    fn rotate_preview_changes_only_the_active_axis() {
+        let view = View::near([0.0; 3]);
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let matrix = view.matrix(rect);
+        let center = viewport::project_unclipped([0.0; 3], matrix, rect).unwrap();
+        let original = Transform::new([0.0; 3]);
+        let mut drag = ObjectDrag {
+            id: 0,
+            revision: 0,
+            mode: GizmoMode::Rotate,
+            axis: GizmoAxis::Y,
+            start_pointer: center + egui::vec2(80.0, 0.0),
+            start_transform: original,
+            preview: original,
+            active: true,
+            last_angle: 0.0,
+            angle_delta: 0.0,
+        };
+        update_rotate_preview(
+            &mut drag,
+            &view,
+            matrix,
+            rect,
+            center + egui::vec2(0.0, 80.0),
+        );
+        assert!(drag.preview.rotation_degrees[1].abs() > 1.0);
+        assert_eq!(drag.preview.rotation_degrees[0], 0.0);
+        assert_eq!(drag.preview.rotation_degrees[2], 0.0);
+    }
+}
+
