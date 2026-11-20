@@ -26,7 +26,9 @@ Run `cargo test --locked` for the automated history, staged export, and MCP endp
 2. Enter the X, Y, and Z coordinates in game space and select **Apply position**. Use **Undo** and **Redo** for both manual and MCP edits.
 3. Select **Export scene…** and choose an existing folder outside the game installation. The editor writes the complete scene at `GameData/Track/alps_cameras.scn` below that folder. Keep the export folder outside version control.
 
-The viewport uses shaded geometry. The export changes only edited position tokens. Trigger data, camera orientation, and other scene bytes are preserved.
+The viewport uses installed Alps textures for the road, terrain, and scenery. Surfaces without a usable texture are shaded. If a texture reference cannot be resolved, hover over the viewport warning for the missing texture names.
+
+The export changes only edited position tokens. Trigger data, camera orientation, and other scene bytes are preserved.
 
 ## Connect an MCP client
 
@@ -80,6 +82,6 @@ $env:NFS_VIEW = "12"
 
 ## Dependencies and distribution
 
-The editor uses the Open-Unleashed Rust asset loader and scene parser pinned in `Cargo.toml`. The upstream viewer was evaluated as a rendering reference. The editor uses its own shaded viewport and combines it with a camera inspector and MCP controls in one window.
+The editor uses the Open-Unleashed Rust asset loader and scene parser pinned in `Cargo.toml`. Its OpenGL viewport uses the decoded track meshes and textures alongside the camera inspector and MCP controls.
 
 The editor is available under GPL-3.0-or-later. Distribute compiled builds with the corresponding source under that license. Game assets come from a user's own installation. See the [license](LICENSE) and [Open-Unleashed source](https://github.com/Second-Boot/Open-Unleashed).

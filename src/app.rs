@@ -86,7 +86,12 @@ impl Editor {
             let gl = gl.context("OpenGL is required for the track viewport")?;
             let track = Alps::load(path)?;
             let document = Document::new(track.root, track.camera_bytes, &track.scene)?;
-            let preview = Arc::new(Preview::new(gl, &track.geometry)?);
+            let preview = Arc::new(Preview::new(
+                gl,
+                &track.geometry,
+                &track.materials,
+                &track.textures,
+            )?);
             self.view = View::near(document.cameras[0].position);
             let count = document.cameras.len();
             if let Some(previous) = self.preview.replace(preview) {
@@ -375,6 +380,25 @@ impl eframe::App for Editor {
             } else {
                 MUTED
             }));
+            if let Some(preview) = &self.preview
+                && !preview.missing_textures.is_empty()
+            {
+                ui.label(
+                    RichText::new(format!(
+                        "Unresolved Alps textures ({}). Affected surfaces use shading.",
+                        preview.missing_textures.len()
+                    ))
+                    .color(Color32::LIGHT_YELLOW),
+                )
+                .on_hover_ui(|ui| {
+                    let names = preview
+                        .missing_textures
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>();
+                    ui.label(format!("Missing from alps.fsh: {}", names.join(", ")));
+                });
+            }
         });
         egui::Panel::left("inspector")
             .exact_size(247.0)

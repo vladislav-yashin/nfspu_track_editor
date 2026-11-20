@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use nfs_assets::{
     GamePaths,
-    track::{TrackAssets, TrackGeometry},
+    texture::TextureImage,
+    track::{TrackAssets, TrackGeometry, render_states},
 };
-use nfs_formats::scn::Scene;
+use nfs_formats::{crp::Material, scn::Scene};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -17,6 +19,38 @@ pub struct Alps {
     pub camera_bytes: Vec<u8>,
     pub scene: Scene,
     pub geometry: TrackGeometry,
+    pub materials: Vec<SurfaceMaterial>,
+    pub textures: Vec<TextureImage>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct SurfaceTexture {
+    pub image: usize,
+    pub address: [u32; 2],
+    pub cutout: bool,
+}
+
+pub enum SurfaceMaterial {
+    Untextured,
+    Textured(SurfaceTexture),
+    MissingTexture(String),
+}
+
+impl SurfaceMaterial {
+    fn resolve(material: &Material, blend: bool, images: &HashMap<&str, (usize, bool)>) -> Self {
+        let name = material.texture_name();
+        if let Some(&(image, has_alpha)) = images.get(name.as_str()) {
+            Self::Textured(SurfaceTexture {
+                image,
+                address: material.address,
+                cutout: has_alpha && blend,
+            })
+        } else if material.texture.iter().all(u8::is_ascii_graphic) {
+            Self::MissingTexture(name)
+        } else {
+            Self::Untextured
+        }
+    }
 }
 
 impl Alps {
@@ -50,11 +84,33 @@ impl Alps {
             !geometry.world.is_empty(),
             "alps.crp contains no world geometry"
         );
+        let images: HashMap<_, _> = track
+            .textures
+            .iter()
+            .enumerate()
+            .map(|(index, image)| (image.name.as_str(), (index, image.has_alpha)))
+            .collect();
+        let methods = track
+            .crp
+            .render_methods(&track.crp_data)
+            .unwrap_or_default();
+        let materials = track
+            .materials()
+            .context("Cannot decode Alps materials from alps.crp")?
+            .iter()
+            .map(|material| {
+                let blend = render_states(&methods, material)
+                    .map_or(material.render_method != "Opaque", |states| states[1] == 2);
+                SurfaceMaterial::resolve(material, blend, &images)
+            })
+            .collect();
         Ok(Self {
             root,
             camera_bytes,
             scene,
             geometry,
+            materials,
+            textures: track.textures,
         })
     }
 }
