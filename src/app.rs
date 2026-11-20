@@ -707,7 +707,8 @@ impl Editor {
             );
             return;
         };
-        if self.object_drag.is_none() {
+        let primary_down = ui.input(|input| input.pointer.primary_down());
+        if self.object_drag.is_none() && self.delete_request.is_none() && !primary_down {
             self.view.navigate(&response);
         }
         let matrix = self.view.matrix(rect);
@@ -716,7 +717,6 @@ impl Editor {
             .or_else(|| ui.input(|input| input.pointer.latest_pos()));
         let primary_pressed =
             ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary));
-        let primary_down = ui.input(|input| input.pointer.primary_down());
         let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
 
         let shared = self.document.clone();
@@ -883,12 +883,7 @@ impl Editor {
                 self.draft = None;
                 ui.ctx().request_repaint();
             }
-            paint_viewport_help(
-                &painter,
-                rect,
-                "Right drag orbit   Middle drag pan   Wheel zoom",
-                317.0,
-            );
+            paint_viewport_help(&painter, rect, "WASD move   Right drag look", 200.0);
             return;
         }
 
@@ -1021,8 +1016,8 @@ impl Editor {
         paint_viewport_help(
             &painter,
             rect,
-            "Left click select   Drag handle edit   Esc cancel   Right orbit   Middle pan",
-            468.0,
+            "Left click select   Drag handle edit   Esc cancel   WASD move   Right drag look",
+            440.0,
         );
     }
 }

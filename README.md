@@ -27,7 +27,7 @@ cargo test --locked installed_alps_object_exports_round_trip -- --ignored
 
 ## Edit and export
 
-1. Select a camera from the viewport or camera list. Use **Focus** to center the view. Right-drag to orbit, middle-drag to pan, and scroll to zoom.
+1. Select a camera from the viewport or camera list. Use **Focus** to center the view. With the pointer over the viewport, hold **W/S** to move along the view direction or **A/D** to strafe. Hold the right mouse button and move the mouse to look around.
 2. Enter the X, Y, and Z coordinates in game space and select **Apply position**. Use **Undo** and **Redo** for both manual and MCP edits.
 3. Choose **Export… → Camera scene (.scn)** and then an existing folder outside the game installation. The editor writes the complete scene at `GameData/Track/alps_cameras.scn` below that folder. Keep the export folder outside version control.
 
@@ -45,7 +45,7 @@ Use the **Viewport gizmo** switch to choose **Move** or **Rotate**, then drag th
 - **Rotate** shows three matching rings. Dragging a ring rotates the object around that world axis.
 - The red **×** handle above the pivot opens a confirmation dialog before deleting the object. The inspector's **Delete object…** button uses the same dialog.
 
-Mouse editing is deliberately guarded: an edit starts only when you grab a visible handle, a drag below four pixels does nothing, and the transform is committed once when you release the pointer. Press **Escape** to cancel an active drag. Right-drag orbit, middle-drag pan, wheel zoom, and clicks on the object body never change the transform.
+An edit starts when you grab a visible handle. Move at least four pixels to activate the drag and release to commit one transform. Press **Escape** to cancel an active drag. WASD and right-drag navigate the view, and clicking the object body selects the object.
 
 - **Apply position** sets the absolute XYZ game-space coordinates of the object's pivot.
 - **Apply rotation** sets the offset from the imported orientation, in degrees around the world X, Y, and Z axes in that order. Enter zero for all three axes to restore the imported orientation.

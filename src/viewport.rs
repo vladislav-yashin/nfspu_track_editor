@@ -601,58 +601,74 @@ pub fn ray_triangle(origin: Vec3, direction: Vec3, a: Vec3, b: Vec3, c: Vec3) ->
 }
 
 pub struct View {
-    target: Vec3,
+    eye: Vec3,
     yaw: f32,
     pitch: f32,
-    distance: f32,
 }
 
 impl View {
     pub fn near(position: [f32; 3]) -> Self {
-        Self {
-            target: Vec3::from(position),
+        let mut view = Self {
+            eye: Vec3::from(position),
             yaw: 0.75,
             pitch: 0.62,
-            distance: 160.0,
-        }
+        };
+        view.eye -= view.forward() * 160.0;
+        view
     }
 
     pub fn focus(&mut self, position: [f32; 3]) {
-        self.target = Vec3::from(position);
-        self.distance = 70.0;
+        self.eye = Vec3::from(position) - self.forward() * 70.0;
     }
 
     pub fn navigate(&mut self, response: &egui::Response) {
-        let (pointer_delta, scroll) = response
-            .ctx
-            .input(|input| (input.pointer.delta(), input.smooth_scroll_delta.y));
-        if response.dragged_by(egui::PointerButton::Secondary) {
-            self.yaw -= pointer_delta.x * 0.008;
-            self.pitch = (self.pitch + pointer_delta.y * 0.008).clamp(-1.45, 1.45);
+        let ctx = &response.ctx;
+        if !ctx.input(|input| input.focused) {
+            return;
         }
-        if response.dragged_by(egui::PointerButton::Middle) {
-            let direction = self.offset().normalize();
-            let right = Vec3::Y.cross(direction).normalize();
-            let up = direction.cross(right);
-            self.target += (up * pointer_delta.y - right * pointer_delta.x) * self.distance * 0.002;
+        let looking = response.dragged_by(egui::PointerButton::Secondary);
+        if looking {
+            const LOOK_SENSITIVITY: f32 = 0.004;
+            let pointer_delta = ctx.input(|input| input.pointer.delta());
+            self.yaw -= pointer_delta.x * LOOK_SENSITIVITY;
+            self.pitch = (self.pitch + pointer_delta.y * LOOK_SENSITIVITY).clamp(-1.45, 1.45);
         }
-        if response.hovered() && scroll != 0.0 {
-            self.distance = (self.distance * (-scroll * 0.004).exp()).clamp(2.0, 18_000.0);
+
+        if (response.hovered() || looking) && !ctx.text_edit_focused() {
+            let (strafe, advance, dt) = ctx.input(|input| {
+                let active = |key| input.key_down(key) || input.key_pressed(key);
+                let axis = |positive, negative| {
+                    f32::from(i8::from(active(positive)) - i8::from(active(negative)))
+                };
+                (
+                    axis(egui::Key::D, egui::Key::A),
+                    axis(egui::Key::W, egui::Key::S),
+                    input.stable_dt.min(0.1),
+                )
+            });
+            if strafe != 0.0 || advance != 0.0 {
+                const MOVE_SPEED: f32 = 160.0;
+                let forward = self.forward();
+                let right = forward.cross(Vec3::Y).normalize();
+                let direction = (forward * advance + right * strafe).normalize();
+                self.eye += direction * MOVE_SPEED * dt;
+                ctx.request_repaint();
+            }
         }
     }
 
-    fn offset(&self) -> Vec3 {
-        Vec3::new(
+    fn forward(&self) -> Vec3 {
+        -Vec3::new(
             self.yaw.sin() * self.pitch.cos(),
             self.pitch.sin(),
             self.yaw.cos() * self.pitch.cos(),
-        ) * self.distance
+        )
     }
 
     pub fn matrix(&self, rect: egui::Rect) -> Mat4 {
         let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
         rh::proj::opengl::perspective(50_f32.to_radians(), aspect, 0.5, 35_000.0)
-            * rh::view::look_at_mat4(self.target + self.offset(), self.target, Vec3::Y)
+            * rh::view::look_to_mat4(self.eye, self.forward(), Vec3::Y)
     }
 
     pub fn ray(&self, rect: egui::Rect, pointer: egui::Pos2) -> Option<(Vec3, Vec3)> {
@@ -678,7 +694,7 @@ impl View {
     }
 
     pub fn eye(&self) -> Vec3 {
-        self.target + self.offset()
+        self.eye
     }
 }
 
@@ -723,6 +739,84 @@ mod tests {
         let (origin, direction) = view.ray(rect, rect.center()).unwrap();
         let expected = (Vec3::new(4.0, 3.0, -2.0) - origin).normalize();
         assert!((direction - expected).length() < 1e-4);
+    }
+
+    #[test]
+    fn viewport_navigation_moves_with_held_keys_and_turns_in_place() {
+        let ctx = egui::Context::default();
+        let mut view = View::near([0.0; 3]);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut frame = |events| {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = ui.allocate_response(rect.size(), egui::Sense::click_and_drag());
+                    view.navigate(&response);
+                },
+            );
+            (view.eye(), view.forward())
+        };
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let button = |button, pressed, pos| egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let center = rect.center();
+        let (start, forward) = frame(vec![egui::Event::PointerMoved(center)]);
+        let (eye, _) = frame(vec![key(egui::Key::W, true)]);
+        let step = eye - start;
+        assert!(step.dot(forward) > 0.0);
+        assert!((step.normalize() - forward).length() < 1e-5);
+
+        let (held_eye, _) = frame(vec![]);
+        assert!((held_eye - eye - step).length() < 1e-4);
+        let (diagonal_eye, _) = frame(vec![key(egui::Key::D, true)]);
+        let diagonal = diagonal_eye - held_eye;
+        assert!((diagonal.length() - step.length()).abs() < 1e-4);
+        assert!(diagonal.dot(forward.cross(Vec3::Y)) > 0.0);
+        let (stopped_eye, _) = frame(vec![key(egui::Key::W, false), key(egui::Key::D, false)]);
+        assert_eq!(stopped_eye, diagonal_eye);
+        let (stopped_eye, _) = frame(vec![key(egui::Key::S, true), key(egui::Key::S, false)]);
+        assert!((stopped_eye - diagonal_eye + step).length() < 1e-4);
+
+        frame(vec![button(egui::PointerButton::Middle, true, center)]);
+        let drag_end = center + egui::vec2(60.0, 25.0);
+        assert_eq!(
+            frame(vec![egui::Event::PointerMoved(drag_end)]),
+            (stopped_eye, forward)
+        );
+        frame(vec![button(egui::PointerButton::Middle, false, drag_end)]);
+        assert_eq!(
+            frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 100.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }]),
+            (stopped_eye, forward)
+        );
+
+        frame(vec![button(egui::PointerButton::Secondary, true, drag_end)]);
+        let (turned_eye, turned_forward) = frame(vec![egui::Event::PointerMoved(
+            drag_end + egui::vec2(60.0, 25.0),
+        )]);
+        assert_eq!(turned_eye, stopped_eye);
+        assert!(turned_forward.dot(forward.cross(Vec3::Y)) > 0.0);
+        assert!(turned_forward.y < forward.y);
+        view.focus([0.0; 3]);
+        assert!((view.eye() + turned_forward * 70.0).length() < 1e-5);
     }
 
     #[test]
