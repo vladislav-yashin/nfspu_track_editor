@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
     import::TrackFiles,
-    objects::{Object, Transform},
+    objects::{MeshKey, Object, Transform},
 };
 
 pub type Position = [f32; 3];
@@ -69,6 +69,32 @@ pub struct Document {
     objects: Vec<Object>,
     object_scene: Option<Vec<u8>>,
     track_geometry: Vec<u8>,
+    saved_cameras: Option<Saved<Position>>,
+    saved_scene: Option<Saved<Option<Transform>>>,
+    saved_geometry: Option<Saved<Option<Transform>>>,
+}
+
+struct Saved<T> {
+    state: Vec<T>,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+pub struct SaveReport {
+    pub saved: Vec<PathBuf>,
+    pub failed: Vec<String>,
+}
+
+impl SaveReport {
+    fn record<T>(&mut self, path: &Path, saved: &mut Option<Saved<T>>, result: Result<Saved<T>>) {
+        match result {
+            Ok(snapshot) => {
+                *saved = Some(snapshot);
+                self.saved.push(path.to_owned());
+            }
+            Err(error) => self.failed.push(format!("{}: {error:#}", path.display())),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -172,6 +198,9 @@ impl Document {
             objects: Vec::new(),
             object_scene: None,
             track_geometry: Vec::new(),
+            saved_cameras: None,
+            saved_scene: None,
+            saved_geometry: None,
         })
     }
 
@@ -350,7 +379,7 @@ impl Document {
         }
     }
 
-    fn exported_bytes(&self) -> Result<Vec<u8>> {
+    fn camera_bytes(&self) -> Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(self.original.len());
         let mut cursor = 0;
         for camera in &self.cameras {
@@ -365,90 +394,150 @@ impl Document {
         }
         bytes.extend_from_slice(&self.original[cursor..]);
         let parsed =
-            Scene::parse(std::str::from_utf8(&bytes)?).context("Cannot reparse staged scene")?;
+            Scene::parse(std::str::from_utf8(&bytes)?).context("Cannot reparse camera scene")?;
         ensure!(
             parsed
                 .of_kind(&ElementKind::Camera)
                 .map(|camera| camera.position)
                 .eq(self.cameras.iter().map(|camera| camera.position)),
-            "Staged camera coordinates did not round-trip"
+            "Camera coordinates did not round-trip"
         );
         Ok(bytes)
     }
 
-    pub fn export(&self, staging: &Path) -> Result<PathBuf> {
-        self.stage(staging, &self.files.camera_scene, || self.exported_bytes())
+    fn camera_positions(&self) -> impl Iterator<Item = Position> + '_ {
+        self.cameras.iter().map(|camera| camera.position)
     }
 
-    pub fn has_object_scene(&self) -> bool {
-        self.object_scene.is_some()
+    fn cameras_changed(&self) -> bool {
+        match &self.saved_cameras {
+            Some(saved) => self.camera_positions().ne(saved.state.iter().copied()),
+            None => self
+                .cameras
+                .iter()
+                .any(|camera| camera.position != camera.original),
+        }
     }
 
-    pub fn export_object_scene(&self, staging: &Path) -> Result<PathBuf> {
-        let (path, source) = self
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.cameras_changed()
+            || objects_changed(self.scene_objects(), &self.saved_scene)
+            || objects_changed(self.geometry_objects(), &self.saved_geometry)
+    }
+
+    fn scene_objects(&self) -> impl Iterator<Item = &Object> {
+        self.objects
+            .iter()
+            .filter(|object| matches!(object.source, MeshKey::Scn(_)))
+    }
+
+    fn geometry_objects(&self) -> impl Iterator<Item = &Object> {
+        self.objects
+            .iter()
+            .filter(|object| matches!(object.source, MeshKey::Crp(_)))
+    }
+
+    pub fn save_changes(&mut self) -> SaveReport {
+        let mut report = SaveReport::default();
+        if self.cameras_changed() {
+            let path = self.installation.join(&self.files.camera_scene);
+            let result = save_resource(
+                &self.installation,
+                &path,
+                self.saved_cameras.as_ref(),
+                &self.original,
+                self.camera_positions(),
+                self.camera_bytes(),
+            );
+            report.record(&path, &mut self.saved_cameras, result);
+        }
+        if let Some((relative, source)) = self
             .files
             .object_scene
             .as_ref()
             .zip(self.object_scene.as_ref())
-            .context("No forward object scene")?;
-        self.stage(staging, path, || {
-            crate::objects::write_scn(source, &self.objects)
-        })
-    }
-
-    pub fn export_track_geometry(&self, staging: &Path) -> Result<PathBuf> {
-        self.stage(staging, &self.files.geometry, || {
-            crate::crp_export::write(&self.track_geometry, &self.objects)
-        })
-    }
-
-    fn stage(
-        &self,
-        staging: &Path,
-        path: &Path,
-        bytes: impl FnOnce() -> Result<Vec<u8>>,
-    ) -> Result<PathBuf> {
-        let staging = staging
-            .canonicalize()
-            .context("Cannot open the staging folder")?;
-        let destination = staging.join(path);
-        for candidate in destination.ancestors() {
-            match fs::symlink_metadata(&candidate) {
-                Ok(_) => {
-                    let resolved = candidate.canonicalize()?;
-                    ensure!(
-                        !resolved.starts_with(&self.installation),
-                        "Export destination is inside the source installation"
-                    );
-                    ensure!(
-                        resolved.starts_with(&staging),
-                        "Export destination resolves outside the staging folder"
-                    );
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error).context("Cannot inspect the export destination"),
-            }
-            if candidate == staging {
-                break;
-            }
+            && objects_changed(self.scene_objects(), &self.saved_scene)
+        {
+            let path = self.installation.join(relative);
+            let result = save_resource(
+                &self.installation,
+                &path,
+                self.saved_scene.as_ref(),
+                source,
+                self.scene_objects().map(object_state),
+                crate::objects::write_scn(source, &self.objects),
+            );
+            report.record(&path, &mut self.saved_scene, result);
         }
-        let bytes = bytes()?;
-        let parent = destination.parent().context("Invalid export path")?;
-        fs::create_dir_all(parent).context("Cannot create the staged track folder")?;
-        let mut temporary =
-            tempfile::NamedTempFile::new_in(parent).context("Cannot create the temporary scene")?;
-        temporary
-            .write_all(&bytes)
-            .context("Cannot write the staged scene")?;
-        temporary
-            .as_file()
-            .sync_all()
-            .context("Cannot flush the staged scene")?;
-        temporary
-            .persist(&destination)
-            .context("Cannot publish the staged scene")?;
-        Ok(destination)
+        if objects_changed(self.geometry_objects(), &self.saved_geometry) {
+            let path = self.installation.join(&self.files.geometry);
+            let result = save_resource(
+                &self.installation,
+                &path,
+                self.saved_geometry.as_ref(),
+                &self.track_geometry,
+                self.geometry_objects().map(object_state),
+                crate::crp_export::write(&self.track_geometry, &self.objects),
+            );
+            report.record(&path, &mut self.saved_geometry, result);
+        }
+        report
     }
+}
+
+fn object_state(object: &Object) -> Option<Transform> {
+    (!object.deleted).then_some(object.transform)
+}
+
+fn objects_changed<'a>(
+    mut objects: impl Iterator<Item = &'a Object>,
+    saved: &Option<Saved<Option<Transform>>>,
+) -> bool {
+    match saved {
+        Some(saved) => objects.map(object_state).ne(saved.state.iter().copied()),
+        None => objects.any(Object::changed),
+    }
+}
+
+fn save_resource<T>(
+    installation: &Path,
+    path: &Path,
+    saved: Option<&Saved<T>>,
+    original: &[u8],
+    state: impl Iterator<Item = T>,
+    bytes: Result<Vec<u8>>,
+) -> Result<Saved<T>> {
+    let bytes = bytes.context("Cannot serialize resource")?;
+    let destination = path
+        .canonicalize()
+        .context("Cannot open the existing resource")?;
+    ensure!(
+        destination.starts_with(installation),
+        "Resource resolves outside the active installation"
+    );
+    let parent = destination.parent().context("Invalid resource path")?;
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(parent).context("Cannot create a temporary resource")?;
+    temporary
+        .write_all(&bytes)
+        .context("Cannot write the temporary resource")?;
+    temporary
+        .as_file()
+        .sync_all()
+        .context("Cannot flush the temporary resource")?;
+    let expected = saved.map_or(original, |saved| saved.bytes.as_slice());
+    let on_disk = fs::read(&destination).context("Cannot read the existing resource")?;
+    ensure!(
+        on_disk == expected,
+        "Resource changed on disk since it was opened or saved"
+    );
+    temporary
+        .persist(&destination)
+        .context("Cannot replace the existing resource")?;
+    Ok(Saved {
+        state: state.collect(),
+        bytes,
+    })
 }
 
 fn validate_position(position: Position) -> Result<()> {
@@ -483,6 +572,13 @@ mod tests {
             &Scene::parse(SOURCE).unwrap(),
         )
         .unwrap()
+    }
+
+    fn write_resource(root: &Path, relative: &Path, bytes: &[u8]) -> PathBuf {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
     }
 
     #[test]
@@ -536,33 +632,40 @@ mod tests {
     }
 
     #[test]
-    fn export_preserves_every_untouched_byte_and_protects_source() {
+    fn save_preserves_untouched_bytes_and_undo_restores_the_original() {
         let source = tempfile::tempdir().unwrap();
-        let staging = tempfile::tempdir().unwrap();
-        let original = source.path().join("GameData/Track/Coastal_Cameras.scn");
-        fs::create_dir_all(original.parent().unwrap()).unwrap();
-        fs::write(&original, SOURCE).unwrap();
         let mut document = document(source.path());
-        let path = document.export(staging.path()).unwrap();
-        assert_eq!(
-            path,
-            staging
-                .path()
-                .canonicalize()
-                .unwrap()
-                .join("GameData/Track/Coastal_Cameras.scn")
+        document.files.object_scene = None;
+        let path = write_resource(
+            &document.installation,
+            &document.files.camera_scene,
+            SOURCE.as_bytes(),
         );
-        assert_eq!(fs::read(&path).unwrap(), SOURCE.as_bytes());
+        let geometry = write_resource(
+            &document.installation,
+            &document.files.geometry,
+            b"untouched",
+        );
+        assert!(!document.has_unsaved_changes());
+        assert!(document.save_changes().saved.is_empty());
         document.select(0);
         document.move_selected([12.25, 2.0, 3.0]).unwrap();
+        assert!(document.has_unsaved_changes());
         let changed = SOURCE.replacen("1.000", "12.25", 1);
-        document.export(staging.path()).unwrap();
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [path.as_path()]);
         assert_eq!(fs::read(&path).unwrap(), changed.as_bytes());
-        assert!(document.export(source.path()).is_err());
-        assert_eq!(fs::read(original).unwrap(), SOURCE.as_bytes());
+        assert_eq!(fs::read(geometry).unwrap(), b"untouched");
+        assert!(!document.has_unsaved_changes());
+        assert!(document.can_undo());
         document.undo();
-        document.export(staging.path()).unwrap();
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.save_changes().saved, [path.as_path()]);
         assert_eq!(fs::read(&path).unwrap(), SOURCE.as_bytes());
+        document.redo();
+        assert_eq!(document.save_changes().saved, [path.as_path()]);
+        assert_eq!(fs::read(&path).unwrap(), changed.as_bytes());
     }
 
     #[cfg(windows)]
@@ -571,36 +674,46 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
 
         let source = tempfile::tempdir().unwrap();
-        let staging = tempfile::tempdir().unwrap();
         let mut document = document(source.path());
-        let staged = document.export(staging.path()).unwrap();
+        let path = write_resource(
+            &document.installation,
+            &document.files.camera_scene,
+            SOURCE.as_bytes(),
+        );
         let locked = fs::OpenOptions::new()
             .read(true)
             .share_mode(1)
-            .open(&staged)
+            .open(&path)
             .unwrap();
         document.select(0);
         document.move_selected([12.25, 2.0, 3.0]).unwrap();
-        assert!(
-            document
-                .export(staging.path())
-                .unwrap_err()
-                .to_string()
-                .contains("publish")
-        );
+        let report = document.save_changes();
+        assert!(report.saved.is_empty());
+        assert!(report.failed[0].contains("Cannot replace"));
+        assert!(document.has_unsaved_changes());
         drop(locked);
-        assert_eq!(fs::read(staged).unwrap(), SOURCE.as_bytes());
+        assert_eq!(fs::read(&path).unwrap(), SOURCE.as_bytes());
+        assert_eq!(document.save_changes().saved, [path.as_path()]);
     }
 
     #[test]
-    fn placed_objects_share_history_and_export_without_touching_other_records() {
+    fn placed_objects_share_history_and_save_without_touching_other_records() {
         const FIRST: &str = "GEOM_ELEMENT 5\r\n1.000 2 3\r\n1 0 0\t0 1 0\t0 0 1\r\n0 1213419078 0 0 -1 1 1 61.5 61.5 61.5\r\nFirst\r\n";
         const SECOND: &str =
             "GEOM_ELEMENT 4\r\n7 8 9\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nSecond";
         let source = tempfile::tempdir().unwrap();
-        let stage = tempfile::tempdir().unwrap();
         let mut document = document(source.path());
         let original = format!("{SOURCE}\r\n\r\n{FIRST}{SECOND}").into_bytes();
+        let camera = write_resource(
+            &document.installation,
+            &document.files.camera_scene,
+            SOURCE.as_bytes(),
+        );
+        let scene = write_resource(
+            &document.installation,
+            document.files.object_scene.as_deref().unwrap(),
+            &original,
+        );
         let mut objects = Vec::new();
         crate::objects::read_scn(&original, &mut objects).unwrap();
         document.load_objects(objects, Some(original.clone()), Vec::new());
@@ -627,16 +740,20 @@ mod tests {
         let object = change.object.unwrap();
         assert!((object.model().x_axis.truncate() + glam::Vec3::Z).length() < 1e-5);
         document.edit_object(1, ObjectEdit::Delete).unwrap();
-        let staged = document.export_object_scene(stage.path()).unwrap();
-        let track_folder = stage.path().canonicalize().unwrap().join("GameData/Track");
-        assert_eq!(staged, track_folder.join("Coastal_FStart.scn"));
-        assert_eq!(
-            document.export_track_geometry(stage.path()).unwrap(),
-            track_folder.join("Coastal.crp")
-        );
         let expected = format!("{SOURCE}\r\n\r\n{}", FIRST.replace("1.000", "4"));
-        assert_eq!(fs::read_to_string(&staged).unwrap(), expected);
-        assert!(document.export_object_scene(source.path()).is_err());
+        fs::write(&scene, b"external change").unwrap();
+        let report = document.save_changes();
+        assert_eq!(report.saved, [camera.as_path()]);
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].contains("changed on disk"));
+        assert_eq!(fs::read(&scene).unwrap(), b"external change");
+        assert!(document.has_unsaved_changes());
+        fs::write(&scene, &original).unwrap();
+        let report = document.save_changes();
+        assert_eq!(report.saved, [scene.as_path()]);
+        assert!(report.failed.is_empty());
+        assert_eq!(fs::read_to_string(&scene).unwrap(), expected);
+        assert!(!document.has_unsaved_changes());
         document.undo();
         assert_eq!(
             document.object(1).unwrap().transform.rotation_degrees,
@@ -648,13 +765,16 @@ mod tests {
             document.undo();
         }
         assert_eq!(document.cameras[0].position, [1.0, 2.0, 3.0]);
-        document.export_object_scene(stage.path()).unwrap();
-        assert_eq!(fs::read(staged).unwrap(), original);
+        assert_eq!(
+            document.save_changes().saved,
+            [camera.as_path(), scene.as_path()]
+        );
+        assert_eq!(fs::read(scene).unwrap(), original);
     }
 
     #[test]
     #[ignore = "requires an installed copy of Alps"]
-    fn installed_alps_object_exports_round_trip() {
+    fn installed_alps_resources_save_round_trip() {
         use crate::{import::Installation, objects::MeshKey};
         use nfs_formats::{
             crp::{Crp, tags},
@@ -666,19 +786,22 @@ mod tests {
             .unwrap()
             .load("alps")
             .unwrap();
-        let stage = tempfile::tempdir().unwrap();
+        let copy = tempfile::tempdir().unwrap();
+        let root = copy.path().canonicalize().unwrap();
         let original_crp = track.track_geometry.clone();
         let original_scn = track.object_scene.clone().unwrap();
+        let geometry_path = write_resource(&root, &track.files.geometry, &original_crp);
+        let scene_path = write_resource(
+            &root,
+            track.files.object_scene.as_deref().unwrap(),
+            &original_scn,
+        );
+        let camera_path = write_resource(&root, &track.files.camera_scene, &track.camera_bytes);
         let input = maybe_decompress(&original_crp).unwrap();
         let crp = Crp::parse(&input).unwrap();
         let articles = crp.articles(&input).unwrap();
-        let mut document = Document::new(
-            track.root.clone(),
-            track.files.clone(),
-            track.camera_bytes,
-            &track.scene,
-        )
-        .unwrap();
+        let mut document =
+            Document::new(root, track.files, track.camera_bytes, &track.scene).unwrap();
         document.load_objects(track.objects, track.object_scene, track.track_geometry);
         let mut placed = None;
         let mut baked = None;
@@ -722,9 +845,21 @@ mod tests {
             .edit_object(0, ObjectEdit::Rotate([0.0, 90.0, 0.0]))
             .unwrap();
         document.edit_object(1, ObjectEdit::Delete).unwrap();
-        let staged = document.export_track_geometry(stage.path()).unwrap();
-        document.export_object_scene(stage.path()).unwrap();
-        let output = fs::read(&staged).unwrap();
+        document.select(0);
+        let [x, y, z] = document.cameras[0].position;
+        document.move_selected([x, y + 20.0, z]).unwrap();
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(
+            report.saved,
+            [
+                camera_path.as_path(),
+                scene_path.as_path(),
+                geometry_path.as_path()
+            ]
+        );
+        assert!(!document.has_unsaved_changes());
+        let output = fs::read(&geometry_path).unwrap();
         let exported = Crp::parse(&output).unwrap();
         let staged_articles = exported.articles(&output).unwrap();
         assert_eq!(staged_articles.len(), articles.len());
@@ -763,18 +898,18 @@ mod tests {
                 );
             }
         }
-        assert_eq!(
-            fs::read(track.root.join(&track.files.geometry)).unwrap(),
-            original_crp
-        );
-        assert_eq!(
-            fs::read(track.root.join(track.files.object_scene.as_ref().unwrap())).unwrap(),
-            original_scn
-        );
-        for _ in 0..7 {
+        for _ in 0..8 {
             document.undo();
         }
-        document.export_track_geometry(stage.path()).unwrap();
-        assert_eq!(fs::read(staged).unwrap(), original_crp);
+        assert_eq!(
+            document.save_changes().saved,
+            [
+                camera_path.as_path(),
+                scene_path.as_path(),
+                geometry_path.as_path()
+            ]
+        );
+        assert_eq!(fs::read(geometry_path).unwrap(), original_crp);
+        assert_eq!(fs::read(scene_path).unwrap(), original_scn);
     }
 }

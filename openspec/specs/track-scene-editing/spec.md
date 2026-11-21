@@ -8,7 +8,7 @@ Track authors can inspect the cameras of a locally installed track, edit their p
 
 ### Requirement: Open a selected track from a local installation
 
-The editor SHALL discover tracks with matching CRP, FSH, ENV, MAP, and camera scene files in the selected PC game installation and open a track when its list entry is activated, subject to replacement confirmation for applied edits. The editor SHALL display the chosen track's geometry, installed surface textures, and cameras in a navigable 3D view. The editor SHALL shade surfaces without a usable texture and report unresolved texture references.
+The editor SHALL discover tracks with matching CRP, FSH, ENV, MAP, and camera scene files in the selected PC game installation and open a track when its list entry is activated, subject to replacement confirmation for unsaved edits. The editor SHALL display the chosen track's geometry, installed surface textures, and cameras in a navigable 3D view. The editor SHALL shade surfaces without a usable texture and report unresolved texture references.
 
 #### Scenario: Load the installed track
 
@@ -18,16 +18,16 @@ The editor SHALL discover tracks with matching CRP, FSH, ENV, MAP, and camera sc
 
 #### Scenario: Switch to another track
 
-- **WHEN** the user activates another track entry while the active document has no applied edits
+- **WHEN** the user activates another track entry while the active document has no unsaved edits
 - **THEN** the menu closes and the editor opens a fresh document and history for the chosen track
-- **AND** exports use the chosen track's resource filenames
+- **AND** saves use the chosen track's resource filenames
 
 #### Scenario: Confirm replacement
 
-- **WHEN** the user activates a track entry while the active document has applied edits
+- **WHEN** the user activates a track entry while the active document has unsaved edits
 - **THEN** the editor identifies the requested track in the replacement confirmation and keeps the current document active until confirmation
 - **AND** confirming opens a fresh document and history for the requested track
-- **AND** exports use the requested track's resource filenames
+- **AND** saves use the requested track's resource filenames
 
 #### Scenario: Cancel replacement
 
@@ -69,31 +69,6 @@ The editor SHALL let the user change a selected camera's position and undo or re
 - **WHEN** a requested position has a non-finite component or cannot be represented in the scene format
 - **THEN** the editor reports the validation error and leaves the position and undo history unchanged
 
-### Requirement: Export a staged camera scene
-
-The editor SHALL export a complete camera scene at its game-relative path in a staging folder outside the source installation. The exported scene SHALL preserve every source byte outside the coordinate tokens of camera positions that differ from the imported state.
-
-#### Scenario: Export a changed position
-
-- **WHEN** the user exports after moving a camera
-- **THEN** the staged scene reparses with the edited position and preserves all untouched camera data and triggers byte for byte
-- **AND** the source installation files retain their original hashes
-
-#### Scenario: Export an unchanged document
-
-- **WHEN** the user exports a document whose positions match the imported scene
-- **THEN** the staged scene matches the source byte for byte
-
-#### Scenario: Reject an unsafe destination
-
-- **WHEN** the resolved export destination falls inside the source installation
-- **THEN** the editor reports the invalid destination before writing any file
-
-#### Scenario: Export fails
-
-- **WHEN** an export cannot finish writing the staged scene
-- **THEN** the editor reports the failure and leaves any prior complete staged scene intact
-
 ### Requirement: Edit existing scene objects
 
 The editor SHALL list the GEOM placements from the optional forward scene and drawable CRP articles in the loaded track and allow users to select, focus, move, rotate, and delete them. Object edits SHALL share the camera edit history and update the viewport and inspector.
@@ -112,19 +87,6 @@ The editor SHALL list the GEOM placements from the optional forward scene and dr
 
 - **WHEN** an edit contains a non-finite value or leaves the placement unchanged
 - **THEN** the document revision and edit history are unchanged
-
-### Requirement: Stage object scene and track geometry exports
-The editor SHALL export the complete forward object scene and track CRP at their game-relative paths in a staging folder outside the source installation.
-
-#### Scenario: Export transformed or deleted objects
-- **WHEN** the user exports a modified object scene or track CRP
-- **THEN** the exported file reparses with the edited transforms and without drawable geometry for deleted objects
-- **AND** the SCN preserves all bytes outside the changed transform tokens and removed records, and the CRP preserves unrelated articles and their table indices
-- **AND** the source installation is unchanged
-
-#### Scenario: Export after undoing edits
-- **WHEN** all objects in the selected resource match the imported state and the user exports it
-- **THEN** the staged file matches the source byte for byte
 
 ### Requirement: Select an object by its rendered geometry
 
@@ -282,12 +244,17 @@ The editor SHALL provide a dedicated inspector for the active selection and plac
 
 ### Requirement: Access track actions and diagnostics from the workspace
 
-The editor SHALL surface the active track and provide direct access to track opening, Undo, Redo, and staged export. The editor SHALL surface unresolved texture warnings with access to affected texture names and provide access to local MCP controls independently of the selected scene item.
+The editor SHALL surface the active track and provide direct access to track opening, Undo, Redo, and Save changes. The editor SHALL surface unresolved texture warnings with access to affected texture names and provide access to local MCP controls independently of the selected scene item.
 
 #### Scenario: Choose a different track
 
 - **WHEN** the user chooses a track candidate while another track is open
 - **THEN** the displayed active track remains the currently loaded track until the requested track opens successfully
+
+#### Scenario: No changes to save
+
+- **WHEN** no active track has unsaved changes
+- **THEN** the Save changes button is disabled
 
 #### Scenario: Inspect workspace diagnostics
 
@@ -298,3 +265,51 @@ The editor SHALL surface the active track and provide direct access to track ope
 
 - **WHEN** the user opens the MCP controls from the workspace
 - **THEN** the editor shows the current server state and the existing enable, disable, and applicable copy actions independently of the inspector
+
+### Requirement: Save changed track resources in place
+
+The editor SHALL save all changed resources of the active track in one action at their existing paths in the installation from which the track was opened. The editor SHALL compare the current state with each resource's last successfully saved state, using the loaded state until the first save.
+
+#### Scenario: Save edits across resource types
+
+- **WHEN** the user invokes Save changes after committing camera, forward scene, or track geometry edits through the UI or MCP
+- **THEN** the editor writes each changed resource under its existing filename in the active track's installation without asking for a destination
+- **AND** the editor reports the saved files and leaves unchanged resources untouched
+- **AND** a track without a forward scene can save its camera scene and geometry
+
+#### Scenario: Browse another installation with a track open
+
+- **WHEN** the user chooses another installation in the track picker and invokes Save changes before opening a track from it
+- **THEN** the save targets the installation from which the active track was opened
+
+#### Scenario: Save camera positions
+
+- **WHEN** the editor saves a camera scene with moved cameras
+- **THEN** the saved scene reparses with the edited positions and preserves source bytes outside the changed position tokens, including trigger data
+
+#### Scenario: Save transformed or deleted objects
+
+- **WHEN** the editor saves a changed forward scene or track CRP
+- **THEN** the saved file reparses with the edited transforms and without drawable geometry for deleted objects
+- **AND** the SCN preserves bytes outside changed transform tokens and removed records, and the CRP preserves unrelated articles and their table indices
+
+#### Scenario: Undo after saving
+
+- **WHEN** the user undoes or redoes an edit after saving
+- **THEN** the save action reflects any resulting differences from the files last saved
+- **AND** invoking Save changes persists those differences, including restoration of the originally loaded state
+
+### Requirement: Preserve track resources on save failure
+
+The editor SHALL replace each changed file only after preparing its complete replacement. The editor SHALL report failures and keep unsuccessful changes available for retry.
+
+#### Scenario: A resource cannot be replaced
+
+- **WHEN** preparation or replacement of a track resource fails
+- **THEN** the editor reports the affected file and leaves its previous complete contents intact
+- **AND** if another file was already saved, the editor reports that result and excludes that file from a retry while its contents still match the document
+
+#### Scenario: The file on disk changed outside the editor
+
+- **WHEN** a changed resource on disk differs from the version the editor loaded or last saved
+- **THEN** the editor reports the conflict and preserves the file on disk

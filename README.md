@@ -10,7 +10,7 @@ Use Rust 1.95 or later, a working Windows Rust linker toolchain, and a graphics 
 cargo run --locked
 ```
 
-Choose **Track… → Open installation…** and select the game folder containing `GameData`. Reopen **Track…** and click a track name to open it. The header shows the loaded track. If the current track has applied edits, stage any changes you want to keep before confirming replacement.
+Choose **Track… → Open installation…** and select the game folder containing `GameData`. Reopen **Track…** and click a track name to open it. The header shows the loaded track. Use **Save changes** before switching tracks to keep your edits.
 
 List track IDs or inspect a particular track from a terminal.
 
@@ -21,22 +21,22 @@ cargo run --locked -- --inspect "<game-installation>" "<track-id>"
 
 Launch with `--open "<game-installation>"` to show the picker, or add `"<track-id>"` to open that track directly.
 
-Run `cargo test --locked` for automated history, staged export, and MCP checks. To also verify both object export formats against installed Alps data, run the fixture test separately.
+Run `cargo test --locked` for automated history, saving, and MCP checks. To verify that all three resource types save together using installed Alps data, run the fixture test separately. The test writes to temporary copies.
 
 ```powershell
 $env:TRACK_EDITOR_TEST_INSTALLATION = "<game-installation>"
-cargo test --locked installed_alps_object_exports_round_trip -- --ignored
+cargo test --locked installed_alps_resources_save_round_trip -- --ignored
 ```
 
-## Edit and export
+## Edit and save
 
 1. Open **Cameras** in the **Scene** panel and select a camera from the list or viewport. Use **Focus** above the viewport to center the view. With the pointer over the viewport, hold **W/S** to move along the view direction or **A/D** to strafe. Hold the right mouse button and move the mouse to look around.
 2. Enter the X, Y, and Z coordinates in the **Inspector** and select **Apply position**. In a narrow window, use **Inspector** above the viewport to open the fields and **Close** to give the space back to the scene. Use **Undo** and **Redo** for both manual and MCP edits.
-3. Choose **Stage export… → Camera scene (.scn)** and then an existing folder outside the game installation. The editor writes the complete scene under `GameData/Track` with the active track's original filename, typically `<track-id>_cameras.scn`. Keep the export folder outside version control.
+3. Choose **Save changes** to overwrite the edited files under `GameData/Track` in the installation from which you opened the active track. The editor keeps the original filenames and skips unchanged files. The status bar lists saved files and any failures. Undo and Redo remain available after saving, and you can save a reverted edit.
 
 The viewport uses the track's installed textures for the road, terrain, and scenery. Surfaces without a usable texture are shaded. If a texture reference cannot be resolved, open **Texture warnings** in the status bar to see the affected names.
 
-The export changes only edited position tokens. Trigger data, camera orientation, and other scene bytes are preserved.
+Saving a camera scene changes only edited position tokens. Trigger data, camera orientation, and other scene bytes are preserved.
 
 ### Edit objects and track geometry
 
@@ -54,7 +54,7 @@ An edit starts when you grab a visible handle. Move at least four pixels to acti
 - **Apply rotation** sets the offset from the imported orientation, in degrees around the world X, Y, and Z axes in that order. Enter zero for all three axes to restore the imported orientation.
 - **Delete object…** removes the placement or drawable track article after confirmation. **Undo** and **Redo** apply to UI and MCP edits.
 
-Use **Stage export… → Object scene (.scn)** to stage the active track's forward scene (`<track-id>_fstart.scn`), when present, or **Stage export… → Track geometry (.crp)** to stage its geometry (`<track-id>.crp`). Both exports keep the source filename under `GameData/Track`. Export both files when a change spans both sources. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid.
+The same **Save changes** button saves edits to the forward scene (`<track-id>_fstart.scn`) and track geometry (`<track-id>.crp`) along with camera edits. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid.
 
 ## Connect an MCP client
 
@@ -113,7 +113,7 @@ $env:NFS_VIEW = "12"
 ```
 
 1. Record the baseline scene's hash with `Get-FileHash` and save a copy of the scene. Render the baseline at a time when the edited camera is active. Adjust the `--autotest` duration for your replay if necessary.
-2. Place the exported scene at the same game-relative path in the isolated data. Render `<candidate.png>` using the same replay, duration, and camera mode. Check that the framing reflects the edit.
+2. Open the track from the isolated copy in the editor, edit the camera, and click **Save changes**. Render `<candidate.png>` using the same replay, duration, and camera mode. Check that the framing reflects the edit.
 3. Restore the baseline scene and verify its original hash. Render once more and compare that frame with the baseline.
 
 ## Dependencies and distribution

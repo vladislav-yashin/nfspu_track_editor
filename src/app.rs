@@ -254,7 +254,7 @@ impl Editor {
         };
         let shared = self.document.clone();
         let mut active = shared.lock().expect("editor state");
-        if !confirmed && active.as_ref().is_some_and(Document::can_undo) {
+        if !confirmed && active.as_ref().is_some_and(Document::has_unsaved_changes) {
             self.pending_track_open = Some(id.to_owned());
             return;
         }
@@ -291,15 +291,14 @@ impl Editor {
 
     fn toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         ui.horizontal(|ui| {
-            let (track_id, undo, redo, has_object_scene) =
+            let (track_id, undo, redo) =
                 self.document.lock().expect("editor state").as_ref().map_or(
-                    (None, false, false, false),
+                    (None, false, false),
                     |document| {
                         (
                             Some(document.track_id().to_owned()),
                             document.can_undo(),
                             document.can_redo(),
-                            document.has_object_scene(),
                         )
                     },
                 );
@@ -365,55 +364,55 @@ impl Editor {
                 };
                 self.report(Ok(status.to_owned()));
             }
-            let mut export: Option<fn(&Document, &Path) -> Result<PathBuf>> = None;
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_enabled_ui(track_id.is_some(), |ui| {
-                    ui.menu_button(RichText::new("Stage export…").strong(), |ui| {
-                        for (label, available, action) in [
-                            (
-                                "Camera scene (.scn)",
-                                true,
-                                Document::export as fn(&Document, &Path) -> Result<PathBuf>,
-                            ),
-                            (
-                                "Object scene (.scn)",
-                                has_object_scene,
-                                Document::export_object_scene,
-                            ),
-                            (
-                                "Track geometry (.crp)",
-                                true,
-                                Document::export_track_geometry,
-                            ),
-                        ] {
-                            if ui
-                                .add_enabled(available, egui::Button::new(label))
-                                .clicked()
-                            {
-                                export = Some(action);
-                                ui.close();
-                            }
-                        }
-                    });
-                });
-            });
-            if let Some(export) = export
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Select the export staging folder")
-                    .pick_folder()
-            {
-                let result = self
+            let can_save = self
+                .document
+                .lock()
+                .expect("editor state")
+                .as_ref()
+                .is_some_and(Document::has_unsaved_changes);
+            let save_clicked = ui
+                .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_enabled(
+                        can_save,
+                        egui::Button::new(RichText::new("Save changes").strong()),
+                    )
+                    .on_hover_text("Save edited files to the active track's game installation")
+                    .clicked()
+                })
+                .inner;
+            if save_clicked {
+                let report = self
                     .document
                     .lock()
                     .expect("editor state")
-                    .as_ref()
-                    .context("Open a track first")
-                    .and_then(|document| export(document, &path))
-                    .map(|path| {
-                        let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        format!("Exported {name} · {}", path.display())
+                    .as_mut()
+                    .map(Document::save_changes);
+                if let Some(report) = report {
+                    let mut messages = Vec::new();
+                    if !report.saved.is_empty() {
+                        let files = report
+                            .saved
+                            .iter()
+                            .map(|path| path.file_name().unwrap_or_default().to_string_lossy())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        messages.push(format!("Saved {files}"));
+                    }
+                    messages.extend(
+                        report
+                            .failed
+                            .iter()
+                            .map(|error| format!("Save failed · {error}")),
+                    );
+                    let status = messages.join(" · ");
+                    self.report(if !report.failed.is_empty() {
+                        Err(anyhow::anyhow!("{status}"))
+                    } else if status.is_empty() {
+                        Ok("No changes to save".into())
+                    } else {
+                        Ok(status)
                     });
-                self.report(result);
+                }
             }
         });
     }
@@ -426,7 +425,7 @@ impl Editor {
         let mut cancel = false;
         let dialog = egui::Modal::new(egui::Id::new("replace-track")).show(ctx, |ui| {
             ui.heading(format!("Open {id}?"));
-            ui.label("Opening a track discards the current edits and undo history.");
+            ui.label("Opening a track discards unsaved changes and undo history.");
             ui.horizontal(|ui| {
                 confirm = ui.button("Replace track").clicked();
                 cancel = ui.button("Cancel").clicked();
