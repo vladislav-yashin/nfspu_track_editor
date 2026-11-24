@@ -1,11 +1,40 @@
 use anyhow::{Context, Result, ensure};
 use nfs_formats::{
-    fsh::{Fsh, FshEntry, block_code},
+    fsh::{Fsh, FshBlock, FshEntry, block_code},
     refpack::maybe_decompress,
 };
 use std::{collections::BTreeMap, ops::Range};
 
 use crate::textures::{Replacements, TexturePixels};
+
+const MAX_BLOCK_SIZE: u64 = 0xFF_FFFF;
+
+pub fn attachments(entry: &FshEntry) -> impl Iterator<Item = &FshBlock> {
+    entry.blocks.iter().skip(1).filter(|block| {
+        // Indexed palettes belong to the original encoding.
+        !matches!(
+            block.code,
+            block_code::PALETTE_ARGB8888
+                | block_code::PALETTE_RGB565
+                | block_code::PALETTE_ARGB1555
+                | block_code::PALETTE_RGB888
+        )
+    })
+}
+
+pub fn check_image_block_size(mut width: u32, mut height: u32, levels: u32) -> Result<()> {
+    let mut size = 16;
+    for _ in 0..levels {
+        size += u64::from(width) * u64::from(height) * 4;
+        width = (width / 2).max(1);
+        height = (height / 2).max(1);
+    }
+    ensure!(
+        size <= MAX_BLOCK_SIZE,
+        "FSH image block is too large to retain its attachments"
+    );
+    Ok(())
+}
 
 pub fn write(original: &[u8], replacements: &Replacements) -> Result<Vec<u8>> {
     if replacements.is_empty() {
@@ -79,12 +108,7 @@ fn write_entry(
 ) -> Result<()> {
     let header = &entry.blocks[0];
     ensure!(
-        (image.width, image.height, image.mips.len() as u32)
-            == (
-                u32::from(header.width),
-                u32::from(header.height),
-                header.mip_levels()
-            ),
+        image.mips.len() as u32 == header.mip_levels(),
         "Replacement layout differs for {}",
         entry.name
     );
@@ -92,6 +116,8 @@ fn write_entry(
     output.extend_from_slice(&source[header.offset..header.offset + 16]);
     output[offset] = block_code::ARGB8888;
     output[offset + 1..offset + 4].fill(0);
+    output[offset + 4..offset + 6].copy_from_slice(&u16::try_from(image.width)?.to_le_bytes());
+    output[offset + 6..offset + 8].copy_from_slice(&u16::try_from(image.height)?.to_le_bytes());
     for mip in &image.mips {
         for pixel in mip.chunks_exact(4) {
             output.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
@@ -99,17 +125,7 @@ fn write_entry(
     }
 
     let mut previous = offset;
-    for block in &entry.blocks[1..] {
-        // Indexed palettes belong to the original encoding. Other attachments keep their bytes.
-        if matches!(
-            block.code,
-            block_code::PALETTE_ARGB8888
-                | block_code::PALETTE_RGB565
-                | block_code::PALETTE_ARGB1555
-                | block_code::PALETTE_RGB888
-        ) {
-            continue;
-        }
+    for block in attachments(entry) {
         let block_end = if block.size == 0 {
             end
         } else {
@@ -122,7 +138,7 @@ fn write_entry(
         );
         let start = output.len();
         let distance = start - previous;
-        ensure!(distance <= 0xFF_FFFF, "FSH image block is too large");
+        ensure!(distance as u64 <= MAX_BLOCK_SIZE, "FSH block is too large");
         output[previous + 1..previous + 4].copy_from_slice(&(distance as u32).to_le_bytes()[..3]);
         output.extend_from_slice(&source[block.offset..block_end]);
         output[start + 1..start + 4].fill(0);
@@ -155,7 +171,9 @@ fn verify(
                 .decode_levels(output, index, image.mips.len() as u32)
                 .with_context(|| format!("Cannot decode staged texture {}", before.name))?;
             ensure!(
-                levels.iter().map(|level| &level.rgba).eq(&image.mips),
+                levels.first().is_some_and(|base| {
+                    (base.width, base.height) == (image.width, image.height)
+                }) && levels.iter().map(|level| &level.rgba).eq(&image.mips),
                 "Staged texture {} did not round-trip",
                 before.name
             );
@@ -182,7 +200,7 @@ mod tests {
     fn export_preserves_untouched_payload_aliases_and_round_trips_mips() {
         let source = archive();
         let mut document = document(std::path::Path::new(""));
-        let png = encode_png(2, 2, [150, 60, 20, 129]);
+        let png = encode_png(4, 4, [150, 60, 20, 129]);
         document.replace_texture("othr", &png).unwrap();
         let output = write(&source, document.replacements()).unwrap();
         let old = Fsh::parse(&source).unwrap();
@@ -198,8 +216,10 @@ mod tests {
             );
         }
         let levels = new.decode_levels(&output, 1, 2).unwrap();
-        assert_eq!(levels[0].rgba, [150, 60, 20, 129].repeat(4));
-        assert_eq!(levels[1].rgba, [150, 60, 20, 129]);
+        assert_eq!((levels[0].width, levels[0].height), (4, 4));
+        assert_eq!(levels[0].rgba, [150, 60, 20, 129].repeat(16));
+        assert_eq!((levels[1].width, levels[1].height), (2, 2));
+        assert_eq!(levels[1].rgba, [150, 60, 20, 129].repeat(4));
     }
 
     #[test]

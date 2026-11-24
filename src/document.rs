@@ -255,9 +255,9 @@ impl Document {
             .textures
             .iter()
             .flat_map(|catalog| {
-                catalog
-                    .for_mesh(object.source)
-                    .map(|index| catalog.state(index, self.replacements.contains_key(&index)))
+                catalog.for_mesh(object.source).map(|index| {
+                    catalog.state(index, self.replacements.get(&index).map(Arc::as_ref))
+                })
             })
             .collect())
     }
@@ -294,7 +294,7 @@ impl Document {
                 .textures
                 .as_ref()
                 .unwrap()
-                .state(index, self.replacements.contains_key(&index)),
+                .state(index, self.replacements.get(&index).map(Arc::as_ref)),
             changed,
         })
     }
@@ -841,7 +841,7 @@ mod tests {
         document.load_textures(catalog());
         let original = archive();
         let path = write_resource(&document.installation, &document.files.fsh, &original);
-        let png = encode_png(2, 2, [150, 60, 20, 129]);
+        let png = encode_png(4, 4, [150, 60, 20, 129]);
 
         document.replace_texture("base", &png).unwrap();
         assert!(document.has_unsaved_changes());
@@ -850,6 +850,9 @@ mod tests {
         assert_eq!(report.saved, [path.as_path()]);
         let saved = fs::read(&path).unwrap();
         assert_ne!(saved, original);
+        let fsh = nfs_formats::fsh::Fsh::parse(&saved).unwrap();
+        let image = fsh.decode(&saved, 0).unwrap();
+        assert_eq!((image.width, image.height), (4, 4));
         assert!(!document.has_unsaved_changes());
         assert!(document.has_pending_textures());
         assert!(document.save_changes().saved.is_empty());

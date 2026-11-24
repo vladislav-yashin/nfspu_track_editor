@@ -181,7 +181,7 @@ impl EditorTools {
     }
 
     #[tool(
-        description = "Replace a shared track FSH texture on every surface that uses it. Use the exact name and current revision from list_object_textures. The PNG must match the original dimensions."
+        description = "Replace a shared track FSH texture on every surface that uses it. Use the exact name and current revision from list_object_textures. The PNG must be at least the original size and have the same aspect ratio."
     )]
     fn replace_track_texture(
         &self,
@@ -557,9 +557,10 @@ mod tests {
             listing["textures"][0],
             json!({
                 "name": "base", "width": 2, "height": 2, "replaced": false,
+                "original_width": 2, "original_height": 2,
             })
         );
-        let png = crate::textures::test_support::encode_png(2, 2, [20, 40, 80, 120]);
+        let png = crate::textures::test_support::encode_png(4, 4, [20, 40, 80, 120]);
         let mut replacement = json!({
             "document_id": listing["document_id"],
             "expected_revision": 4,
@@ -569,6 +570,13 @@ mod tests {
         let changed = tool(12, "replace_track_texture", replacement.clone());
         assert_eq!(changed["structuredContent"]["revision"], 5);
         assert_eq!(changed["structuredContent"]["texture"]["replaced"], true);
+        assert_eq!(changed["structuredContent"]["texture"]["width"], 4);
+        assert_eq!(changed["structuredContent"]["texture"]["height"], 4);
+        assert_eq!(changed["structuredContent"]["texture"]["original_width"], 2);
+        assert_eq!(
+            changed["structuredContent"]["texture"]["original_height"],
+            2
+        );
         assert_eq!(
             tool(13, "replace_track_texture", replacement.clone())["structuredContent"]["code"],
             "conflict"
@@ -581,6 +589,15 @@ mod tests {
         assert_eq!(
             tool(15, "replace_track_texture", replacement)["structuredContent"]["code"],
             "invalid_texture_edit"
+        );
+        let listing = tool(
+            16,
+            "list_object_textures",
+            json!({ "document_id": listing["document_id"], "object_id": 0 }),
+        );
+        assert_eq!(
+            listing["structuredContent"]["textures"][0],
+            changed["structuredContent"]["texture"]
         );
         let mut state = shared.lock().unwrap();
         let document = state.as_mut().unwrap();
@@ -674,7 +691,7 @@ mod tests {
             (Some(128), Some(128))
         );
         let pixels = [10, 240, 180, 155];
-        let png = crate::textures::test_support::encode_png(128, 128, pixels);
+        let png = crate::textures::test_support::encode_png(256, 256, pixels);
         let result = tool(
             4,
             "replace_track_texture",
@@ -696,7 +713,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|entry| { entry["name"] == "rda1" && entry["replaced"] == true })
+                .any(|entry| entry == &result["texture"])
         );
         let staging = tempfile::tempdir().unwrap();
         let staged = shared
@@ -715,6 +732,8 @@ mod tests {
             .unwrap();
         for level in 0..fsh.entries[index].blocks[0].mip_levels() {
             let image = fsh.decode_mip(&bytes, index, level).unwrap();
+            let dimension = (256_u32 >> level).max(1);
+            assert_eq!((image.width, image.height), (dimension, dimension));
             assert!(image.rgba.chunks_exact(4).all(|pixel| pixel == pixels));
         }
         assert_eq!(fs::read(&path).unwrap(), original);
@@ -728,6 +747,13 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), bytes);
         assert!(!document.has_unsaved_changes());
         let reopened = copy.load("alps").unwrap();
+        assert_eq!(
+            (
+                reopened.textures[index].width,
+                reopened.textures[index].height
+            ),
+            (256, 256)
+        );
         assert!(
             reopened.textures[index].mips[0]
                 .chunks_exact(4)

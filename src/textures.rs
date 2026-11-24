@@ -16,6 +16,7 @@ use crate::{
 };
 
 pub const MAX_PNG_BYTES: usize = 1024 * 1024;
+const MAX_REPLACEMENT_DIMENSION: u32 = 2048;
 
 pub type Replacements = BTreeMap<usize, Arc<TexturePixels>>;
 
@@ -32,6 +33,7 @@ struct TextureEntry {
     width: u32,
     height: u32,
     mip_count: u32,
+    has_attachments: bool,
     original: Box<[u8]>,
 }
 
@@ -40,6 +42,8 @@ pub struct TextureState<'a> {
     pub name: &'a str,
     pub width: u32,
     pub height: u32,
+    pub original_width: u32,
+    pub original_height: u32,
     pub replaced: bool,
 }
 
@@ -110,6 +114,7 @@ impl TextureCatalog {
                     width: image.width,
                     height: image.height,
                     mip_count: entry.blocks[0].mip_levels(),
+                    has_attachments: crate::fsh_export::attachments(entry).next().is_some(),
                     original: image.mips[0].clone().into_boxed_slice(),
                 },
             );
@@ -129,13 +134,15 @@ impl TextureCatalog {
         self.meshes.get(&key).into_iter().flatten().copied()
     }
 
-    pub fn state(&self, index: usize, replaced: bool) -> TextureState<'_> {
+    pub fn state(&self, index: usize, replacement: Option<&TexturePixels>) -> TextureState<'_> {
         let entry = &self.entries[&index];
         TextureState {
             name: &entry.name,
-            width: entry.width,
-            height: entry.height,
-            replaced,
+            width: replacement.map_or(entry.width, |image| image.width),
+            height: replacement.map_or(entry.height, |image| image.height),
+            original_width: entry.width,
+            original_height: entry.height,
+            replaced: replacement.is_some(),
         }
     }
 
@@ -152,7 +159,7 @@ impl TextureCatalog {
         replacement: Option<&'a Arc<TexturePixels>>,
     ) -> TexturePreview<'a> {
         TexturePreview {
-            state: self.state(index, replacement.is_some()),
+            state: self.state(index, replacement.map(Arc::as_ref)),
             rgba: replacement.map_or(&self.entries[&index].original, |image| &image.mips[0]),
             replacement,
         }
@@ -165,17 +172,19 @@ impl TextureCatalog {
         current: Option<&Arc<TexturePixels>>,
     ) -> Result<Option<Arc<TexturePixels>>> {
         let entry = &self.entries[&index];
-        let rgba = decode_png(png, entry.width, entry.height)?;
-        let current_rgba = current.map_or(&*entry.original, |image| image.mips[0].as_slice());
-        if rgba == current_rgba {
-            return Ok(current.cloned());
+        let ([width, height], rgba) = decode_png(png, entry)?;
+        if let Some(image) = current
+            && (width, height) == (image.width, image.height)
+            && rgba == image.mips[0]
+        {
+            return Ok(Some(Arc::clone(image)));
         }
-        if rgba.as_slice() == &*entry.original {
+        if (width, height) == (entry.width, entry.height) && rgba.as_slice() == &*entry.original {
             return Ok(None);
         }
         Ok(Some(Arc::new(TexturePixels::new(
-            entry.width,
-            entry.height,
+            width,
+            height,
             rgba,
             entry.mip_count,
         ))))
@@ -215,19 +224,34 @@ pub fn read_png(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn decode_png(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+fn decode_png(bytes: &[u8], entry: &TextureEntry) -> Result<([u32; 2], Vec<u8>)> {
     ensure!(bytes.len() <= MAX_PNG_BYTES, "PNG exceeds 1 MiB");
-    let pixel_count = usize::try_from(u64::from(width) * u64::from(height))?;
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    let header = decoder.read_header_info().context("Invalid PNG header")?;
+    let (width, height) = (header.width, header.height);
+    ensure!(
+        width >= entry.width
+            && height >= entry.height
+            && u64::from(width) * u64::from(entry.height)
+                == u64::from(height) * u64::from(entry.width),
+        "PNG must be at least {} × {} pixels with the same aspect ratio",
+        entry.width,
+        entry.height
+    );
+    let max_width = MAX_REPLACEMENT_DIMENSION.max(entry.width);
+    let max_height = MAX_REPLACEMENT_DIMENSION.max(entry.height);
+    ensure!(
+        width <= max_width && height <= max_height,
+        "PNG exceeds the maximum dimensions of {max_width} × {max_height} pixels"
+    );
+    if entry.has_attachments {
+        crate::fsh_export::check_image_block_size(width, height, entry.mip_count)?;
+    }
+    let pixel_count = usize::try_from(u64::from(width) * u64::from(height))?;
     decoder.set_limits(png::Limits {
         bytes: MAX_PNG_BYTES.saturating_add(pixel_count.saturating_mul(8)),
     });
     decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let header = decoder.read_header_info().context("Invalid PNG header")?;
-    ensure!(
-        (header.width, header.height) == (width, height),
-        "PNG must be {width} × {height} pixels"
-    );
     let mut reader = decoder.read_info().context("Invalid PNG")?;
     ensure!(
         reader.info().animation_control.is_none(),
@@ -245,7 +269,7 @@ fn decode_png(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
     reader.finish().context("Invalid PNG data")?;
     output.truncate(frame.buffer_size());
     if frame.color_type == png::ColorType::Rgba {
-        return Ok(output);
+        return Ok(([width, height], output));
     }
     let mut rgba = Vec::with_capacity(pixel_count * 4);
     for pixel in output.chunks_exact(frame.color_type.samples()) {
@@ -257,7 +281,7 @@ fn decode_png(bytes: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
         };
         rgba.extend(color);
     }
-    Ok(rgba)
+    Ok(([width, height], rgba))
 }
 
 fn downsample(source: &[u8], width: usize, height: usize) -> Vec<u8> {
@@ -432,13 +456,14 @@ mod tests {
     #[test]
     fn texture_replacements_share_history_with_object_edits() {
         let mut document = document(Path::new(""));
-        let first = encode_png(2, 2, [255, 0, 50, 120]);
+        let first = encode_png(3, 3, [255, 0, 50, 120]);
         let second = encode_png(2, 2, [90, 240, 70, 255]);
         let original_first = encode_png(2, 2, [0, 0, 0, 255]);
         for invalid in [
             vec![0],
             vec![0; MAX_PNG_BYTES + 1],
             encode_png(1, 1, [0; 4]),
+            encode_png(4, 3, [0; 4]),
         ] {
             assert!(document.replace_texture("base", &invalid).is_err());
         }
@@ -453,10 +478,9 @@ mod tests {
         assert_eq!(document.revision(), 1);
         let image = &document.replacements()[&0];
         assert!(image.has_alpha);
-        assert_eq!(
-            document.texture_preview("base").unwrap().rgba,
-            [255, 0, 50, 120].repeat(4)
-        );
+        let preview = document.texture_preview("base").unwrap();
+        assert_eq!((preview.state.width, preview.state.height), (3, 3));
+        assert_eq!(preview.rgba, [255, 0, 50, 120].repeat(9));
         assert_eq!(image.mips[1], [255, 0, 50, 120]);
         document
             .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
@@ -469,15 +493,17 @@ mod tests {
                 .changed
         );
         assert!(!document.object_textures(0).unwrap()[0].replaced);
+        assert_eq!(document.object_textures(0).unwrap()[0].width, 2);
         assert_eq!(
             document.texture_preview("base").unwrap().rgba,
             [0, 0, 0, 255].repeat(4)
         );
         document.undo();
         assert!(document.object_textures(0).unwrap()[0].replaced);
+        assert_eq!(document.object_textures(0).unwrap()[0].width, 3);
         assert_eq!(
             document.texture_preview("base").unwrap().rgba,
-            [255, 0, 50, 120].repeat(4)
+            [255, 0, 50, 120].repeat(9)
         );
         document.undo();
         assert!(!document.object_textures(0).unwrap()[1].replaced);

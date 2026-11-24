@@ -79,7 +79,7 @@ The MCP endpoint SHALL expose typed operations to move, rotate, and delete an ex
 
 ### Requirement: Discover the track textures used by an object
 
-The local MCP endpoint SHALL expose a read-only operation to list an existing object's replaceable FSH texture names, original dimensions, and replacement state alongside the active document ID and revision.
+The local MCP endpoint SHALL expose a read-only operation to list an existing object's replaceable FSH texture names, current dimensions (`width` and `height`), original dimensions (`original_width` and `original_height`), and replacement state alongside the active document ID and revision.
 
 #### Scenario: List textures for an object
 
@@ -94,12 +94,12 @@ The local MCP endpoint SHALL expose a read-only operation to list an existing ob
 
 ### Requirement: Replace a shared track texture through MCP
 
-The MCP endpoint SHALL accept the active document ID, expected revision, FSH texture name, and Base64-encoded PNG data for a shared texture replacement. The operation SHALL use the same PNG validation and shared edit history as the editor.
+The MCP endpoint SHALL accept the active document ID, expected revision, FSH texture name, and Base64-encoded PNG data for a shared texture replacement. The operation SHALL accept PNGs at the original dimensions or larger with the same aspect ratio and use the same PNG validation and shared edit history as the editor.
 
 #### Scenario: Commit a replacement
 
 - **WHEN** the document and revision match, the texture is replaceable, and the PNG is valid and changes the current image
-- **THEN** the tool returns the resulting revision and texture state
+- **THEN** the tool returns the resulting revision and texture state, including the current and original dimensions
 - **AND** the viewport refreshes every surface using the entry and the edit adds one Undo step
 
 #### Scenario: Reject stale or invalid input
@@ -110,5 +110,5 @@ The MCP endpoint SHALL accept the active document ID, expected revision, FSH tex
 
 #### Scenario: Repeat the current image
 
-- **WHEN** the request uses the current revision and the PNG decodes to the currently displayed pixels
+- **WHEN** the request uses the current revision and the PNG decodes to the currently displayed dimensions and pixels
 - **THEN** the tool returns the current texture state and revision and records no edit

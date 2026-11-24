@@ -60,7 +60,9 @@ The same **Save changes** button saves edits to the forward scene (`<track-id>_f
 
 Select a CRP or SCN object and scroll to **Textures** in the inspector. Click a thumbnail to enlarge it. The checkerboard shows transparent areas, and **Close** or **Esc** returns to the inspector.
 
-Choose **Replace PNG…** for an entry in the track's FSH. The PNG must have the listed width and height and fit within 1 MiB. The replacement appears on every surface that uses the entry and in the inspector preview. **Undo** and **Redo** work for replacements made in the editor or through MCP.
+Choose **Replace PNG…** for an entry in the track's FSH. Use a single-image PNG up to 1 MiB at the original dimensions or larger with exactly the same aspect ratio. For example, a 128 × 64 texture accepts a 256 × 128 replacement. Each side is limited to 2048 pixels or its original size if larger. FSH entries with attachments can have a lower limit due to the archive format.
+
+The inspector shows the current dimensions, and the replacement appears on every surface that uses the entry. **Undo** and **Redo** work for replacements made in the editor or through MCP.
 
 Choose **Save changes** to write the edited FSH to `GameData/Track` in the installation from which you opened the track. If the FSH changed on disk since it was opened or last saved, the editor reports the conflict and keeps the edit in memory. To restore a previous texture on disk, use **Undo** and then **Save changes**.
 
@@ -111,7 +113,7 @@ Call `list_objects` to get the current `document_id`, `revision`, and list of vi
 
 Object tools address the listed IDs directly. Use the returned revision for the next edit. A successful deletion returns `object: null`. If a call returns `conflict`, refresh the list and check that the intended object still exists before retrying.
 
-Use `list_object_textures` with the `document_id` and `object_id` from `list_objects`. The result includes the current revision and the object's replaceable FSH names, dimensions, and replacement state. To apply a shared replacement, call `replace_track_texture` with the exact entry name and the PNG's standard Base64-encoded bytes.
+Use `list_object_textures` with the `document_id` and `object_id` from `list_objects`. The result includes the current revision and the object's replaceable FSH names and replacement state. The fields `width` and `height` give the current size, and `original_width` and `original_height` give the size loaded with the track. To apply a shared replacement, call `replace_track_texture` with the exact entry name and the PNG's standard Base64-encoded bytes. The same PNG limits apply in the editor and through MCP.
 
 ```json
 {

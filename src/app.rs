@@ -2005,6 +2005,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn texture_preview_cache_follows_replacement_dimensions() {
+        use crate::textures::test_support::{document, encode_png};
+
+        let mut document = document(std::path::Path::new(""));
+        let ctx = egui::Context::default();
+        let mut previews = TexturePreviews::default();
+        let mut check_preview = |document: &Document, size| {
+            let preview = document.texture_preview("base").unwrap();
+            previews.image(&ctx, &preview);
+            assert_eq!(previews.images["base"].handle.size(), [size, size]);
+        };
+
+        check_preview(&document, 2);
+        document
+            .replace_texture("base", &encode_png(4, 4, [20, 40, 80, 120]))
+            .unwrap();
+        check_preview(&document, 4);
+        document.undo();
+        check_preview(&document, 2);
+        document.redo();
+        check_preview(&document, 4);
+    }
+
+    #[test]
     fn rotation_delta_follows_the_visible_ring_direction() {
         assert!(world_rotation_delta(0.25, false) > 0.0);
         assert!(world_rotation_delta(0.25, true) < 0.0);
