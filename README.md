@@ -10,7 +10,7 @@ Use Rust 1.95 or later, a working Windows Rust linker toolchain, and a graphics 
 cargo run --locked
 ```
 
-Choose **Track… → Open installation…** and select the game folder containing `GameData`. Reopen **Track…** and click a track name to open it. The header shows the loaded track. Use **Save changes** before switching tracks to keep your edits.
+Choose **Track… → Open installation…** and select the game folder containing `GameData`. The editor opens the first track in sorted order; use **Track…** to switch to another track. The header shows the loaded track. Use **Save changes** before switching tracks to keep your edits.
 
 List track IDs or inspect a particular track from a terminal.
 
@@ -19,7 +19,7 @@ cargo run --locked -- --inspect "<game-installation>"
 cargo run --locked -- --inspect "<game-installation>" "<track-id>"
 ```
 
-Launch with `--open "<game-installation>"` to show the picker, or add `"<track-id>"` to open that track directly.
+Launch with `--open "<game-installation>"` to open the first available track, or add `"<track-id>"` to open that track directly.
 
 Run `cargo test --locked` for automated history, saving, and MCP checks. To verify that all three resource types save together using installed Alps data, run the fixture test separately. The test writes to temporary copies.
 

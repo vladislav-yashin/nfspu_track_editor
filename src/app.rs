@@ -131,8 +131,8 @@ pub fn run(installation: Option<PathBuf>, track_id: Option<String>) -> Result<()
         Box::new(move |creation| {
             let mut editor = Editor::new(creation);
             if let Some(path) = installation {
-                editor.discover(&path);
-                if let Some(id) = track_id {
+                let first = editor.discover(&path);
+                if let Some(id) = track_id.or(first) {
                     editor.open_track(&id, creation.gl.as_deref(), false);
                 }
             }
@@ -241,14 +241,17 @@ impl Editor {
         self.status = result.unwrap_or_else(|error| format!("{error:#}"));
     }
 
-    fn discover(&mut self, path: &Path) {
+    fn discover(&mut self, path: &Path) -> Option<String> {
         let result = Installation::discover(path).map(|installation| {
+            let first = installation.tracks.first().map(|track| track.id.clone());
             let status = format!("Found {} tracks", installation.tracks.len());
             self.installation = Some(installation);
             self.pending_track_open = None;
-            status
+            (status, first)
         });
-        self.report(result);
+        let first = result.as_ref().ok().and_then(|(_, first)| first.clone());
+        self.report(result.map(|(status, _)| status));
+        first
     }
 
     fn open_track(&mut self, id: &str, gl: Option<&glow::Context>, confirmed: bool) {
@@ -340,7 +343,10 @@ impl Editor {
                     .set_title("Select the game installation")
                     .pick_folder()
             {
-                self.discover(&path);
+                if let Some(id) = self.discover(&path) {
+                    self.open_track(&id, frame.gl().map(Arc::as_ref), false);
+                    ui.ctx().request_repaint();
+                }
             }
             if let Some(id) = requested_track {
                 self.open_track(&id, frame.gl().map(Arc::as_ref), false);

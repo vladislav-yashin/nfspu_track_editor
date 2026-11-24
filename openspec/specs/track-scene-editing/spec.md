@@ -8,13 +8,13 @@ Track authors can inspect the cameras of a locally installed track, edit their p
 
 ### Requirement: Open a selected track from a local installation
 
-The editor SHALL discover tracks with matching CRP, FSH, ENV, MAP, and camera scene files in the selected PC game installation and open a track when its list entry is activated, subject to replacement confirmation for unsaved edits. The editor SHALL display the chosen track's geometry, installed surface textures, and cameras in a navigable 3D view. The editor SHALL shade surfaces without a usable texture and report unresolved texture references.
+The editor SHALL discover tracks with matching CRP, FSH, ENV, MAP, and camera scene files in the selected PC game installation. It SHALL open the first available track after discovery or any track whose list entry is activated, subject to replacement confirmation for unsaved edits. It SHALL display the track's geometry, installed surface textures, and cameras in a navigable 3D view, shading surfaces without a usable texture and reporting unresolved texture references.
 
 #### Scenario: Load the installed track
 
 - **WHEN** the user selects an installation with editable tracks
-- **THEN** the editor lists the available track IDs in sorted order and waits for a track entry to be activated
-- **AND** activating an entry opens the chosen track with its road, terrain, and scenery textures, editable camera markers, and viewport controls
+- **THEN** the editor lists the available track IDs in sorted order and opens the first track in that order
+- **AND** the opened track shows its road, terrain, and scenery textures, editable camera markers, and viewport controls
 
 #### Scenario: Switch to another track
 
@@ -28,6 +28,13 @@ The editor SHALL discover tracks with matching CRP, FSH, ENV, MAP, and camera sc
 - **THEN** the editor identifies the requested track in the replacement confirmation and keeps the current document active until confirmation
 - **AND** confirming opens a fresh document and history for the requested track
 - **AND** saves use the requested track's resource filenames
+
+#### Scenario: Confirm replacement after discovery
+
+- **WHEN** the user selects another installation while the active document has unsaved edits
+- **THEN** the editor identifies the first available track of that installation in the replacement confirmation and keeps the current document active until confirmation
+- **AND** confirming opens the first available track
+- **AND** cancelling preserves the active document and the previously selected installation
 
 #### Scenario: Cancel replacement
 
@@ -196,7 +203,7 @@ The CLI SHALL accept an installation and an optional case-insensitive track ID i
 #### Scenario: Launch with only an installation
 
 - **WHEN** the user runs open mode with an installation alone
-- **THEN** the desktop track picker shows the available tracks
+- **THEN** the editor opens the first available track and the track picker shows the available tracks
 - **AND** inspect mode with the same argument lists their IDs without opening the editor
 
 #### Scenario: Launch with a track ID
