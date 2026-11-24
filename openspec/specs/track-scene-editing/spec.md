@@ -205,6 +205,20 @@ The CLI SHALL accept an installation and an optional case-insensitive track ID i
 - **THEN** open mode opens that track and inspect mode reports its geometry and camera counts
 - **AND** an unknown ID produces a diagnostic
 
+### Requirement: Launch the Windows editor without creating a console
+
+The Windows executable SHALL open the graphical editor without creating a console window and SHALL support standard output and error when inspection runs from the terminal.
+
+#### Scenario: Open the executable in Windows
+
+- **WHEN** the user opens the editor executable without arguments from Windows Explorer
+- **THEN** the editor window opens without a separate console window
+
+#### Scenario: Inspect a track from a terminal
+
+- **WHEN** the user runs the documented inspection command from a Windows terminal
+- **THEN** inspection results go to standard output and diagnostics go to standard error
+
 ### Requirement: Navigate the active track from a scene list
 
 The editor SHALL provide a scene list alongside the 3D viewport with explicit Cameras and Objects modes. The list SHALL use the available panel height and reflect the selection for the active mode. Object rows SHALL show the name as the primary label and identify the source and ID. The Objects mode SHALL retain filtering by name or ID.

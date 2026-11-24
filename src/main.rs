@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod app;
 mod crp_export;
 mod document;
@@ -10,6 +12,18 @@ use anyhow::{Context, Result};
 use std::{env, path::Path};
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+        }
+
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        // SAFETY: This takes a scalar process ID. Desktop launches can have no parent console.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
+
     let mut args = env::args_os().skip(1);
     let Some(mode) = args.next() else {
         return app::run(None, None);
