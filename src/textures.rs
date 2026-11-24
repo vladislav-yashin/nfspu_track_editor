@@ -43,6 +43,12 @@ pub struct TextureState<'a> {
     pub replaced: bool,
 }
 
+pub struct TexturePreview<'a> {
+    pub state: TextureState<'a>,
+    pub rgba: &'a [u8],
+    pub replacement: Option<&'a Arc<TexturePixels>>,
+}
+
 pub struct TextureCatalog {
     source: Vec<u8>,
     entries: BTreeMap<usize, TextureEntry>,
@@ -138,6 +144,18 @@ impl TextureCatalog {
             .get(name)
             .copied()
             .with_context(|| format!("Texture {name:?} cannot be replaced"))
+    }
+
+    pub fn preview<'a>(
+        &'a self,
+        index: usize,
+        replacement: Option<&'a Arc<TexturePixels>>,
+    ) -> TexturePreview<'a> {
+        TexturePreview {
+            state: self.state(index, replacement.is_some()),
+            rgba: replacement.map_or(&self.entries[&index].original, |image| &image.mips[0]),
+            replacement,
+        }
     }
 
     pub fn decode_replacement(
@@ -426,11 +444,19 @@ mod tests {
         }
         assert_eq!(document.revision(), 0);
         assert!(!document.can_undo());
+        assert_eq!(
+            document.texture_preview("base").unwrap().rgba,
+            [0, 0, 0, 255].repeat(4)
+        );
         assert!(document.replace_texture("base", &first).unwrap().changed);
         assert!(!document.replace_texture("base", &first).unwrap().changed);
         assert_eq!(document.revision(), 1);
         let image = &document.replacements()[&0];
         assert!(image.has_alpha);
+        assert_eq!(
+            document.texture_preview("base").unwrap().rgba,
+            [255, 0, 50, 120].repeat(4)
+        );
         assert_eq!(image.mips[1], [255, 0, 50, 120]);
         document
             .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
@@ -443,8 +469,16 @@ mod tests {
                 .changed
         );
         assert!(!document.object_textures(0).unwrap()[0].replaced);
+        assert_eq!(
+            document.texture_preview("base").unwrap().rgba,
+            [0, 0, 0, 255].repeat(4)
+        );
         document.undo();
         assert!(document.object_textures(0).unwrap()[0].replaced);
+        assert_eq!(
+            document.texture_preview("base").unwrap().rgba,
+            [255, 0, 50, 120].repeat(4)
+        );
         document.undo();
         assert!(!document.object_textures(0).unwrap()[1].replaced);
         document.undo();
@@ -455,6 +489,10 @@ mod tests {
         document.redo();
         document.redo();
         assert!(document.object_textures(0).unwrap()[1].replaced);
+        assert_eq!(
+            document.texture_preview("othr").unwrap().rgba,
+            [90, 240, 70, 255].repeat(4)
+        );
         assert_eq!(
             document.object(0).unwrap().transform.position,
             [4.0, 5.0, 6.0]

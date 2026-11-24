@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::{
     import::TrackFiles,
     objects::{MeshKey, Object, Transform},
-    textures::{Replacements, TextureCatalog, TexturePixels, TextureState},
+    textures::{Replacements, TextureCatalog, TexturePixels, TexturePreview, TextureState},
 };
 
 pub type Position = [f32; 3];
@@ -264,6 +264,12 @@ impl Document {
 
     pub fn replacements(&self) -> &Replacements {
         &self.replacements
+    }
+
+    pub fn texture_preview(&self, name: &str) -> Option<TexturePreview<'_>> {
+        let catalog = self.textures.as_ref()?;
+        let index = catalog.index(name).ok()?;
+        Some(catalog.preview(index, self.replacements.get(&index)))
     }
 
     pub fn replace_texture(&mut self, name: &str, png: &[u8]) -> Result<TextureEditResult<'_>> {

@@ -58,7 +58,9 @@ The same **Save changes** button saves edits to the forward scene (`<track-id>_f
 
 ### Replace shared track textures
 
-Select a CRP or SCN object and open **Textures** in the inspector. Choose **Replace PNG…** for an entry in the track's FSH. The PNG must have the listed width and height and fit within 1 MiB. The replacement appears on every surface that uses the entry. **Undo** and **Redo** work for replacements made in the editor or through MCP.
+Select a CRP or SCN object and scroll to **Textures** in the inspector. Click a thumbnail to enlarge it. The checkerboard shows transparent areas, and **Close** or **Esc** returns to the inspector.
+
+Choose **Replace PNG…** for an entry in the track's FSH. The PNG must have the listed width and height and fit within 1 MiB. The replacement appears on every surface that uses the entry and in the inspector preview. **Undo** and **Redo** work for replacements made in the editor or through MCP.
 
 Choose **Save changes** to write the edited FSH to `GameData/Track` in the installation from which you opened the track. If the FSH changed on disk since it was opened or last saved, the editor reports the conflict and keeps the edit in memory. To restore a previous texture on disk, use **Undo** and then **Save changes**.
 

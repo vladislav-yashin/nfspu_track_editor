@@ -3,7 +3,7 @@ use crate::{
     import::Installation,
     mcp::{Endpoint, SharedDocument},
     objects::{MeshKey, Transform},
-    textures::read_png,
+    textures::{TexturePixels, TexturePreview, read_png},
     viewport::{self, Preview, View},
 };
 use anyhow::{Context as _, Result};
@@ -13,6 +13,7 @@ use eframe::{
 };
 use glam::{Mat4, Vec3};
 use std::{
+    collections::HashMap,
     f32::consts::{PI, TAU},
     path::{Path, PathBuf},
     sync::Arc,
@@ -171,6 +172,61 @@ impl ObjectDraft {
     }
 }
 
+#[derive(Default)]
+struct TexturePreviews {
+    object: Option<usize>,
+    open: Option<String>,
+    images: HashMap<String, CachedTexturePreview>,
+}
+
+struct CachedTexturePreview {
+    handle: egui::TextureHandle,
+    replacement: Option<Arc<TexturePixels>>,
+}
+
+impl TexturePreviews {
+    fn select(&mut self, object: Option<usize>) {
+        if self.object != object {
+            self.object = object;
+            self.open = None;
+            self.images.clear();
+        }
+    }
+
+    fn image(&mut self, ctx: &egui::Context, preview: &TexturePreview<'_>) -> egui::TextureId {
+        let state = &preview.state;
+        let color_image = || {
+            egui::ColorImage::from_rgba_unmultiplied(
+                [state.width as usize, state.height as usize],
+                preview.rgba,
+            )
+        };
+        let cached =
+            self.images
+                .entry(state.name.to_owned())
+                .or_insert_with(|| CachedTexturePreview {
+                    handle: ctx.load_texture(
+                        state.name,
+                        color_image(),
+                        egui::TextureOptions::LINEAR,
+                    ),
+                    replacement: preview.replacement.cloned(),
+                });
+        let is_current = match (&cached.replacement, preview.replacement) {
+            (Some(cached), Some(current)) => Arc::ptr_eq(cached, current),
+            (None, None) => true,
+            _ => false,
+        };
+        if !is_current {
+            cached
+                .handle
+                .set(color_image(), egui::TextureOptions::LINEAR);
+            cached.replacement = preview.replacement.cloned();
+        }
+        cached.handle.id()
+    }
+}
+
 struct Editor {
     installation: Option<Installation>,
     pending_track_open: Option<String>,
@@ -188,6 +244,7 @@ struct Editor {
     object_drag: Option<ObjectDrag>,
     delete_request: Option<usize>,
     texture_import: Option<(String, u64, String)>,
+    texture_previews: TexturePreviews,
     mcp: Option<Endpoint>,
     status: String,
     error: bool,
@@ -230,6 +287,7 @@ impl Editor {
             object_drag: None,
             delete_request: None,
             texture_import: None,
+            texture_previews: TexturePreviews::default(),
             mcp: None,
             status: String::new(),
             error: false,
@@ -286,6 +344,7 @@ impl Editor {
             *active = Some(document);
             self.draft = None;
             self.selected_object = None;
+            self.texture_previews.select(None);
             self.object_draft = None;
             self.object_drag = None;
             self.delete_request = None;
@@ -699,43 +758,15 @@ impl Editor {
         let delete_clicked = ui
             .add_enabled(current, egui::Button::new("Delete object…"))
             .clicked();
+        let edit = if move_clicked {
+            Some(parse_fields(&draft.position).map(ObjectEdit::Move))
+        } else if rotate_clicked {
+            Some(parse_fields(&draft.rotation).map(ObjectEdit::Rotate))
+        } else {
+            None
+        };
         ui.separator();
-        ui.label(RichText::new("Textures").strong());
-        if let Ok(textures) = document.object_textures(id) {
-            if textures.is_empty() {
-                ui.label(RichText::new("No replaceable track textures").color(MUTED));
-            } else {
-                ui.label(
-                    RichText::new("Replacement affects every surface using the texture.")
-                        .small()
-                        .color(MUTED),
-                );
-                for texture in textures {
-                    let label =
-                        format!("{} · {} × {}", texture.name, texture.width, texture.height);
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(label);
-                            if texture.replaced {
-                                ui.label(RichText::new("Replaced").small().color(ACCENT));
-                            }
-                        });
-                        if ui
-                            .push_id(texture.name, |ui| ui.button("Replace PNG…"))
-                            .inner
-                            .clicked()
-                        {
-                            let context = Document::context(Some(document));
-                            self.texture_import = Some((
-                                context.document_id.unwrap(),
-                                revision,
-                                texture.name.to_owned(),
-                            ));
-                        }
-                    });
-                }
-            }
-        }
+        self.object_texture_list(ui, document, id);
         if !current {
             ui.label(
                 RichText::new("The scene changed. Refresh the object before applying.")
@@ -750,11 +781,7 @@ impl Editor {
             self.delete_request = Some(id);
             return;
         }
-        let edit = if move_clicked {
-            parse_fields(&draft.position).map(ObjectEdit::Move)
-        } else if rotate_clicked {
-            parse_fields(&draft.rotation).map(ObjectEdit::Rotate)
-        } else {
+        let Some(edit) = edit else {
             return;
         };
         let result = edit
@@ -773,6 +800,133 @@ impl Editor {
             self.object_draft = None;
         }
         self.report(result);
+    }
+
+    fn object_texture_list(&mut self, ui: &mut egui::Ui, document: &Document, id: usize) {
+        self.texture_previews.select(Some(id));
+        ui.label(RichText::new("Textures").strong());
+        let Ok(textures) = document.object_textures(id) else {
+            return;
+        };
+        if textures.is_empty() {
+            ui.label(RichText::new("No replaceable track textures").color(MUTED));
+            return;
+        }
+        ui.label(
+            RichText::new("Replacement affects every surface using the texture.")
+                .small()
+                .color(MUTED),
+        );
+        for texture in textures {
+            ui.push_id(texture.name, |ui| {
+                ui.horizontal(|ui| {
+                    let (response, painter) =
+                        ui.allocate_painter(egui::Vec2::splat(56.0), egui::Sense::click());
+                    if ui.is_rect_visible(response.rect)
+                        && let Some(preview) = document.texture_preview(texture.name)
+                    {
+                        let image = self.texture_previews.image(ui.ctx(), &preview);
+                        paint_texture_preview(&painter, response.rect, &preview, image, 7.0);
+                        let stroke = ui.style().interact(&response).fg_stroke.color;
+                        let border = if response.hovered() || response.has_focus() {
+                            stroke
+                        } else {
+                            BORDER
+                        };
+                        painter.rect_stroke(
+                            response.rect,
+                            0.0,
+                            (1.0, border),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let label = format!("Preview texture {}", texture.name);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &label)
+                    });
+                    if response
+                        .on_hover_text(label)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        self.texture_previews.open = Some(texture.name.to_owned());
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(texture.name).strong());
+                        let status = if texture.replaced { " · Replaced" } else { "" };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} × {}{status}",
+                                texture.width, texture.height
+                            ))
+                            .small()
+                            .color(if texture.replaced {
+                                ACCENT
+                            } else {
+                                MUTED
+                            }),
+                        );
+                        if ui.button("Replace PNG…").clicked() {
+                            let context = Document::context(Some(document));
+                            self.texture_import = Some((
+                                context.document_id.unwrap(),
+                                document.revision(),
+                                texture.name.to_owned(),
+                            ));
+                        }
+                    });
+                });
+            });
+        }
+    }
+
+    fn texture_preview_dialog(&mut self, ctx: &egui::Context) {
+        let guard = self.document.lock().expect("editor state");
+        let document = guard.as_ref();
+        let selection = self.selected_object.filter(|&id| {
+            self.objects_tab && document.is_some_and(|document| document.object(id).is_some())
+        });
+        self.texture_previews.select(selection);
+        let Some(name) = self.texture_previews.open.as_deref() else {
+            return;
+        };
+        let Some(preview) = document.and_then(|document| document.texture_preview(name)) else {
+            self.texture_previews.open = None;
+            return;
+        };
+        let image = self.texture_previews.image(ctx, &preview);
+        let available = ctx.content_rect().size();
+        let size = egui::vec2(available.x * 0.72, available.y * 0.68).min(egui::vec2(760.0, 620.0));
+        let modal = egui::Modal::new(egui::Id::new("texture-preview")).show(ctx, |ui| {
+            ui.set_width(size.x);
+            let close = ui
+                .horizontal(|ui| {
+                    ui.heading(preview.state.name);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.button("Close").clicked()
+                    })
+                    .inner
+                })
+                .inner;
+            let status = if preview.state.replaced {
+                " · Replaced"
+            } else {
+                ""
+            };
+            ui.label(
+                RichText::new(format!(
+                    "{} × {}{status}",
+                    preview.state.width, preview.state.height
+                ))
+                .color(MUTED),
+            );
+            let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
+            paint_texture_preview(&painter, response.rect, &preview, image, 14.0);
+            close
+        });
+        if modal.inner || modal.should_close() {
+            self.texture_previews.open = None;
+        }
     }
 
     fn import_texture(&mut self, context: &egui::Context) {
@@ -1017,8 +1171,9 @@ impl Editor {
             return;
         };
         let latest_pointer = ui.input(|input| input.pointer.latest_pos());
-        let covered = latest_pointer
-            .is_some_and(|pointer| overlay.is_some_and(|overlay| overlay.contains(pointer)));
+        let covered = self.texture_previews.open.is_some()
+            || latest_pointer
+                .is_some_and(|pointer| overlay.is_some_and(|overlay| overlay.contains(pointer)));
         let primary_down = ui.input(|input| input.pointer.primary_down());
         if !covered && self.object_drag.is_none() && self.delete_request.is_none() && !primary_down
         {
@@ -1403,6 +1558,35 @@ impl Editor {
 
 fn workspace_frame(fill: Color32) -> egui::Frame {
     egui::Frame::new().fill(fill).inner_margin(12)
+}
+
+fn paint_texture_preview(
+    painter: &egui::Painter,
+    bounds: egui::Rect,
+    preview: &TexturePreview<'_>,
+    image: egui::TextureId,
+    tile: f32,
+) {
+    let dimensions = egui::vec2(preview.state.width as f32, preview.state.height as f32);
+    let scale = (bounds.width() / dimensions.x).min(bounds.height() / dimensions.y);
+    let rect = egui::Rect::from_center_size(bounds.center(), dimensions * scale);
+    painter.rect_filled(bounds, 0.0, RECESSED);
+    painter.rect_filled(rect, 0.0, Color32::from_gray(149));
+    let columns = (rect.width() / tile).ceil() as usize;
+    let rows = (rect.height() / tile).ceil() as usize;
+    for row in 0..rows {
+        for column in (row % 2..columns).step_by(2) {
+            let origin = rect.min + egui::vec2(column as f32 * tile, row as f32 * tile);
+            let square = egui::Rect::from_min_size(origin, egui::Vec2::splat(tile));
+            painter.rect_filled(square.intersect(rect), 0.0, Color32::from_gray(100));
+        }
+    }
+    painter.image(
+        image,
+        rect,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
 }
 
 fn object_source(source: MeshKey) -> &'static str {
@@ -1795,6 +1979,7 @@ impl eframe::App for Editor {
             });
         self.delete_dialog(ui.ctx());
         self.import_texture(ui.ctx());
+        self.texture_preview_dialog(ui.ctx());
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
