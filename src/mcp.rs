@@ -1,5 +1,8 @@
-use crate::document::{Document, EditConflict, MoveRequest, ObjectEdit, Position};
-use anyhow::{Context, Result};
+use crate::{
+    document::{Document, EditConflict, MoveRequest, ObjectEdit, Position},
+    textures::MAX_PNG_BYTES,
+};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
     extract::{Request, State},
@@ -7,6 +10,7 @@ use axum::{
     middleware::{self, Next},
     response::{IntoResponse, Response},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use eframe::egui;
 use rmcp::{
     ServerHandler,
@@ -57,6 +61,30 @@ struct RotateObjectRequest {
     #[serde(flatten)]
     target: ObjectTarget,
     rotation_degrees: Position,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ObjectTexturesRequest {
+    document_id: String,
+    object_id: usize,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ReplaceTextureRequest {
+    document_id: String,
+    expected_revision: u64,
+    texture_name: String,
+    /// Standard Base64 encoding of a single PNG of up to 1 MiB.
+    png_base64: String,
+}
+
+fn texture_error(error: anyhow::Error, code: &str) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": if error.is::<EditConflict>() { "conflict" } else { code },
+        "message": format!("{error:#}"),
+    }))
 }
 
 impl EditorTools {
@@ -126,6 +154,60 @@ impl EditorTools {
             "revision": context.revision,
             "objects": objects,
         }))
+    }
+
+    #[tool(
+        description = "List replaceable track FSH textures on an object using its ID and document ID from list_objects."
+    )]
+    fn list_object_textures(
+        &self,
+        Parameters(request): Parameters<ObjectTexturesRequest>,
+    ) -> CallToolResult {
+        let active = self.document.lock().expect("editor state");
+        let result = (|| {
+            let document = active.as_ref().ok_or(EditConflict)?;
+            document.check_document(&request.document_id)?;
+            Ok(json!({
+                "document_id": request.document_id,
+                "revision": document.revision(),
+                "object_id": request.object_id,
+                "textures": document.object_textures(request.object_id)?,
+            }))
+        })();
+        match result {
+            Ok(result) => CallToolResult::structured(result),
+            Err(error) => texture_error(error, "invalid_object"),
+        }
+    }
+
+    #[tool(
+        description = "Replace a shared track FSH texture on every surface that uses it. Use the exact name and current revision from list_object_textures. The PNG must match the original dimensions."
+    )]
+    fn replace_track_texture(
+        &self,
+        Parameters(request): Parameters<ReplaceTextureRequest>,
+    ) -> CallToolResult {
+        let mut active = self.document.lock().expect("editor state");
+        let result = (|| {
+            let document = active.as_mut().ok_or(EditConflict)?;
+            document.check_revision(&request.document_id, request.expected_revision)?;
+            ensure!(
+                request.png_base64.len() <= MAX_PNG_BYTES.div_ceil(3) * 4,
+                "PNG exceeds 1 MiB"
+            );
+            let bytes = STANDARD
+                .decode(&request.png_base64)
+                .context("Invalid Base64 PNG")?;
+            let edit = document.replace_texture(&request.texture_name, &bytes)?;
+            if edit.changed {
+                self.ui.request_repaint();
+            }
+            Ok(json!(edit))
+        })();
+        match result {
+            Ok(result) => CallToolResult::structured(result),
+            Err(error) => texture_error(error, "invalid_texture_edit"),
+        }
     }
 
     #[tool(
@@ -290,28 +372,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn object_tools_work_through_streamable_http() {
-        use nfs_formats::scn::Scene;
-        const SCENE: &str =
-            "GEOM_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\n0 1213419078 0 0 -1 1 1 100\nProp";
-        let mut document = Document::new(
-            std::path::PathBuf::new(),
-            crate::document::track_fixture(),
-            Vec::new(),
-            &Scene::default(),
-        )
-        .unwrap();
-        let mut objects = Vec::new();
-        crate::objects::read_scn(SCENE.as_bytes(), &mut objects).unwrap();
-        document.load_objects(objects, Some(SCENE.as_bytes().to_vec()), Vec::new());
-        let shared = Arc::new(Mutex::new(Some(document)));
-        let endpoint = Endpoint::start(shared.clone(), Default::default()).unwrap();
+    fn connect(
+        endpoint: &Endpoint,
+    ) -> impl Fn(u32, &str, serde_json::Value) -> serde_json::Value + '_ {
         let host = endpoint
             .url
             .trim_start_matches("http://")
             .trim_end_matches("/mcp");
-        let send = |session: &str, request: serde_json::Value| {
+        let send = move |session: &str, request: serde_json::Value| {
             let mut stream = TcpStream::connect(host).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -384,13 +452,21 @@ mod tests {
             &session,
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
         );
-        let call = |id: u32, method: &str, params: serde_json::Value| {
+        move |id, method, params| {
             send(
                 &session,
                 json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
             )
             .1
-        };
+        }
+    }
+
+    #[test]
+    fn object_tools_work_through_streamable_http() {
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default()).unwrap();
+        let call = connect(&endpoint);
         let tools = call(2, "tools/list", json!({}));
         for name in [
             "list_objects",
@@ -398,6 +474,8 @@ mod tests {
             "rotate_object",
             "delete_object",
             "move_camera",
+            "list_object_textures",
+            "replace_track_texture",
         ] {
             assert!(
                 tools["result"]["tools"]
@@ -464,5 +542,202 @@ mod tests {
             document.object(0).unwrap().transform.rotation_degrees,
             [0.0, 90.0, 0.0]
         );
+        drop(state);
+        let listing = tool(
+            11,
+            "list_object_textures",
+            json!({
+                "document_id": listing["document_id"],
+                "object_id": 0,
+            }),
+        );
+        let listing = &listing["structuredContent"];
+        assert_eq!(listing["revision"], 4);
+        assert_eq!(
+            listing["textures"][0],
+            json!({
+                "name": "base", "width": 2, "height": 2, "replaced": false,
+            })
+        );
+        let png = crate::textures::test_support::encode_png(2, 2, [20, 40, 80, 120]);
+        let mut replacement = json!({
+            "document_id": listing["document_id"],
+            "expected_revision": 4,
+            "texture_name": "base",
+            "png_base64": STANDARD.encode(png),
+        });
+        let changed = tool(12, "replace_track_texture", replacement.clone());
+        assert_eq!(changed["structuredContent"]["revision"], 5);
+        assert_eq!(changed["structuredContent"]["texture"]["replaced"], true);
+        assert_eq!(
+            tool(13, "replace_track_texture", replacement.clone())["structuredContent"]["code"],
+            "conflict"
+        );
+        replacement["expected_revision"] = json!(5);
+        let repeated = tool(14, "replace_track_texture", replacement.clone());
+        assert_eq!(repeated["structuredContent"]["changed"], false);
+        assert_eq!(repeated["structuredContent"]["revision"], 5);
+        replacement["png_base64"] = json!("%%%%");
+        assert_eq!(
+            tool(15, "replace_track_texture", replacement)["structuredContent"]["code"],
+            "invalid_texture_edit"
+        );
+        let mut state = shared.lock().unwrap();
+        let document = state.as_mut().unwrap();
+        assert_eq!(document.revision(), 5);
+        document.undo();
+        assert!(document.replacements().is_empty());
+        assert!(!document.object_textures(0).unwrap()[0].replaced);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated installed copy of Alps"]
+    fn installed_alps_shared_texture_through_mcp() {
+        use std::{fs, path::Path};
+
+        use crate::import::Installation;
+
+        let installation = std::env::var_os("TRACK_EDITOR_TEST_INSTALLATION").unwrap();
+        let source = Installation::discover(Path::new(&installation)).unwrap();
+        let files = source
+            .tracks
+            .iter()
+            .find(|track| track.id == "alps")
+            .unwrap();
+        let relative_dir = files.fsh.parent().unwrap();
+        let original_path = source.root.join(&files.fsh);
+        let isolated = tempfile::tempdir().unwrap();
+        let isolated_dir = isolated.path().join(relative_dir);
+        fs::create_dir_all(&isolated_dir).unwrap();
+        for entry in fs::read_dir(source.root.join(relative_dir)).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file()
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with("alps")
+            {
+                fs::copy(entry.path(), isolated_dir.join(entry.file_name())).unwrap();
+            }
+        }
+        let copy = Installation::discover(isolated.path()).unwrap();
+        let track = copy.load("alps").unwrap();
+        let path = track.root.join(&track.files.fsh);
+        let original = fs::read(&path).unwrap();
+        let mut document =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        document.load_objects(track.objects, track.object_scene, track.track_geometry);
+        document.load_textures(track.texture_catalog);
+        let common: Vec<_> = document
+            .objects()
+            .filter(|object| {
+                document
+                    .object_textures(object.id)
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry.name == "rda1")
+            })
+            .take(2)
+            .map(|object| object.id)
+            .collect();
+        assert_eq!(common.len(), 2);
+
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default()).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]["structuredContent"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}));
+        let document_id = &context["document_id"];
+        let listing = tool(
+            3,
+            "list_object_textures",
+            json!({
+                "document_id": document_id, "object_id": common[0],
+            }),
+        );
+        let texture = listing["textures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "rda1")
+            .unwrap();
+        assert_eq!(
+            (texture["width"].as_u64(), texture["height"].as_u64()),
+            (Some(128), Some(128))
+        );
+        let pixels = [10, 240, 180, 155];
+        let png = crate::textures::test_support::encode_png(128, 128, pixels);
+        let result = tool(
+            4,
+            "replace_track_texture",
+            json!({
+                "document_id": document_id, "expected_revision": listing["revision"],
+                "texture_name": "rda1", "png_base64": STANDARD.encode(png),
+            }),
+        );
+        assert_eq!(result["texture"]["replaced"], true);
+        let other = tool(
+            5,
+            "list_object_textures",
+            json!({
+                "document_id": document_id, "object_id": common[1],
+            }),
+        );
+        assert!(
+            other["textures"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| { entry["name"] == "rda1" && entry["replaced"] == true })
+        );
+        let staging = tempfile::tempdir().unwrap();
+        let staged = shared
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .export_textures(staging.path())
+            .unwrap();
+        let bytes = fs::read(staged).unwrap();
+        let fsh = nfs_formats::fsh::Fsh::parse(&bytes).unwrap();
+        let index = fsh
+            .entries
+            .iter()
+            .position(|entry| entry.name == "rda1")
+            .unwrap();
+        for level in 0..fsh.entries[index].blocks[0].mip_levels() {
+            let image = fsh.decode_mip(&bytes, index, level).unwrap();
+            assert!(image.rgba.chunks_exact(4).all(|pixel| pixel == pixels));
+        }
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let mut state = shared.lock().unwrap();
+        let document = state.as_mut().unwrap();
+        assert!(document.has_unsaved_changes());
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [path.as_path()]);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(!document.has_unsaved_changes());
+        let reopened = copy.load("alps").unwrap();
+        assert!(
+            reopened.textures[index].mips[0]
+                .chunks_exact(4)
+                .all(|pixel| pixel == pixels)
+        );
+
+        document.undo();
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.save_changes().saved, [path.as_path()]);
+        assert_eq!(fs::read(path).unwrap(), original);
+        assert_eq!(fs::read(original_path).unwrap(), original);
     }
 }

@@ -2427,11 +2427,13 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64",
  "bytemuck",
  "eframe",
  "glam",
  "nfs-assets",
  "nfs-formats",
+ "png",
  "rfd",
  "rmcp",
  "serde",

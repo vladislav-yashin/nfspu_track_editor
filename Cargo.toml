@@ -8,11 +8,13 @@ license = "GPL-3.0-or-later"
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+base64 = "0.23"
 bytemuck = { version = "1", features = ["derive"] }
 eframe = { version = "0.34", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 glam = "0.33"
 nfs-assets = { git = "https://github.com/Second-Boot/Open-Unleashed", rev = "f5ad09fee086243d6a5bfe7e1988fa8221877482" }
 nfs-formats = { git = "https://github.com/Second-Boot/Open-Unleashed", rev = "f5ad09fee086243d6a5bfe7e1988fa8221877482" }
+png = "0.18"
 rfd = "0.17"
 rmcp = { version = "3.11", features = ["server", "transport-streamable-http-server"] }
 serde = { version = "1", features = ["derive"] }

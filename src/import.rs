@@ -1,8 +1,9 @@
+use crate::{objects::MeshKey, textures::TextureCatalog};
 use anyhow::{Context, Result, ensure};
 use nfs_assets::{
     GamePaths,
     texture::TextureImage,
-    track::{TrackAssets, TrackGeometry, render_states},
+    track::{ArticleMeshes, TrackAssets, TrackGeometry, render_states},
 };
 use nfs_formats::{crp::Material, scn::Scene};
 use std::{
@@ -17,6 +18,7 @@ pub struct TrackFiles {
     pub camera_scene: PathBuf,
     pub object_scene: Option<PathBuf>,
     pub geometry: PathBuf,
+    pub fsh: PathBuf,
 }
 
 pub struct Installation {
@@ -58,6 +60,7 @@ impl Installation {
                     camera_scene: camera_scene.clone(),
                     object_scene: files.get(&format!("{id}_fstart.scn")).cloned(),
                     geometry: files.get(&format!("{id}.crp"))?.clone(),
+                    fsh: files.get(&format!("{id}.fsh"))?.clone(),
                 })
             })
             .collect();
@@ -88,6 +91,7 @@ pub struct Track {
     pub geometry: TrackGeometry,
     pub materials: Vec<SurfaceMaterial>,
     pub textures: Vec<TextureImage>,
+    pub texture_catalog: TextureCatalog,
     pub object_scene: Option<Vec<u8>>,
     pub track_geometry: Vec<u8>,
     pub objects: Vec<crate::objects::Object>,
@@ -97,7 +101,7 @@ pub struct Track {
 pub struct SurfaceTexture {
     pub image: usize,
     pub address: [u32; 2],
-    pub cutout: bool,
+    pub blend: bool,
 }
 
 pub enum SurfaceMaterial {
@@ -107,13 +111,13 @@ pub enum SurfaceMaterial {
 }
 
 impl SurfaceMaterial {
-    fn resolve(material: &Material, blend: bool, images: &HashMap<&str, (usize, bool)>) -> Self {
+    fn resolve(material: &Material, blend: bool, images: &HashMap<&str, usize>) -> Self {
         let name = material.texture_name();
-        if let Some(&(image, has_alpha)) = images.get(name.as_str()) {
+        if let Some(&image) = images.get(name.as_str()) {
             Self::Textured(SurfaceTexture {
                 image,
                 address: material.address,
-                cutout: has_alpha && blend,
+                blend,
             })
         } else if material.texture.iter().all(u8::is_ascii_graphic) {
             Self::MissingTexture(name)
@@ -121,6 +125,25 @@ impl SurfaceMaterial {
             Self::Untextured
         }
     }
+}
+
+pub fn drawable_articles(track: &TrackGeometry) -> impl Iterator<Item = (MeshKey, &ArticleMeshes)> {
+    track
+        .world
+        .iter()
+        .map(|article| (MeshKey::Crp(article.index), article))
+        .chain(
+            track
+                .library
+                .iter()
+                .filter(|article| {
+                    track
+                        .instances
+                        .iter()
+                        .any(|instance| instance.tag == article.tag)
+                })
+                .map(|article| (MeshKey::Scn(article.tag), article)),
+        )
 }
 
 impl Track {
@@ -158,13 +181,13 @@ impl Track {
             .textures
             .iter()
             .enumerate()
-            .map(|(index, image)| (image.name.as_str(), (index, image.has_alpha)))
+            .map(|(index, image)| (image.name.as_str(), index))
             .collect();
         let methods = track
             .crp
             .render_methods(&track.crp_data)
             .unwrap_or_default();
-        let materials = track
+        let materials: Vec<_> = track
             .materials()
             .with_context(|| format!("Cannot decode materials from {geometry_name}"))?
             .iter()
@@ -174,6 +197,9 @@ impl Track {
                 SurfaceMaterial::resolve(material, blend, &images)
             })
             .collect();
+        let fsh = fs::read(root.join(&files.fsh))
+            .with_context(|| format!("Cannot read {}", files.fsh.display()))?;
+        let texture_catalog = TextureCatalog::new(fsh, &geometry, &materials, &track.textures)?;
         let object_scene = files
             .object_scene
             .as_ref()
@@ -198,6 +224,7 @@ impl Track {
             geometry,
             materials,
             textures: track.textures,
+            texture_catalog,
             object_scene,
             track_geometry,
             objects,

@@ -3,9 +3,11 @@
 mod app;
 mod crp_export;
 mod document;
+mod fsh_export;
 mod import;
 mod mcp;
 mod objects;
+mod textures;
 mod viewport;
 
 use anyhow::{Context, Result};

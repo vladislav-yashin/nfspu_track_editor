@@ -1,6 +1,7 @@
 use crate::{
-    import::{SurfaceMaterial, SurfaceTexture},
+    import::{SurfaceMaterial, SurfaceTexture, drawable_articles},
     objects::MeshKey,
+    textures::{Replacements, TexturePixels},
 };
 use anyhow::{Result, anyhow, ensure};
 use bytemuck::{Pod, Zeroable};
@@ -16,7 +17,7 @@ use nfs_assets::{
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     mem::{offset_of, size_of},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[repr(C)]
@@ -48,7 +49,8 @@ pub struct Preview {
     indices: glow::Buffer,
     meshes: HashMap<MeshKey, Vec<Batch>>,
     triangles: HashMap<MeshKey, Vec<[Vec3; 3]>>,
-    textures: HashMap<usize, glow::Texture>,
+    textures: HashMap<usize, (glow::Texture, bool, usize)>,
+    replacements: Mutex<HashMap<usize, (Arc<TexturePixels>, glow::Texture)>>,
     view_projection: glow::UniformLocation,
     model: glow::UniformLocation,
     normal_transform: glow::UniformLocation,
@@ -67,23 +69,7 @@ impl Preview {
         let mut indices = Vec::new();
         let mut meshes = HashMap::new();
         let mut triangles = HashMap::new();
-        let articles = track
-            .world
-            .iter()
-            .map(|article| (MeshKey::Crp(article.index), article))
-            .chain(
-                track
-                    .library
-                    .iter()
-                    .filter(|article| {
-                        track
-                            .instances
-                            .iter()
-                            .any(|instance| instance.tag == article.tag)
-                    })
-                    .map(|article| (MeshKey::Scn(article.tag), article)),
-            );
-        for (key, article) in articles {
+        for (key, article) in drawable_articles(track) {
             if meshes.contains_key(&key) {
                 continue;
             }
@@ -92,9 +78,8 @@ impl Preview {
             let mut picked = Vec::new();
             for (surface, batch_indices) in std::mem::take(&mut geometry.indices) {
                 for triangle in batch_indices.chunks_exact(3) {
-                    let vertex = |index: u32| {
-                        Vec3::from(geometry.vertices[index as usize].position)
-                    };
+                    let vertex =
+                        |index: u32| Vec3::from(geometry.vertices[index as usize].position);
                     picked.push([
                         vertex(triangle[0]),
                         vertex(triangle[1]),
@@ -184,7 +169,14 @@ impl Preview {
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     pending.textures.entry(image)
                 {
-                    entry.insert(upload_texture(gl, &textures[image])?);
+                    let original = &textures[image];
+                    entry.insert(upload_texture(
+                        gl,
+                        &original.name,
+                        original.width,
+                        original.height,
+                        &original.mips,
+                    )?);
                 }
             }
             pending.program = None;
@@ -197,7 +189,14 @@ impl Preview {
                 indices: index_buffer,
                 meshes,
                 triangles,
-                textures: std::mem::take(&mut pending.textures),
+                textures: std::mem::take(&mut pending.textures)
+                    .into_iter()
+                    .map(|(index, handle)| {
+                        let original = &textures[index];
+                        (index, (handle, original.has_alpha, original.mips.len()))
+                    })
+                    .collect(),
+                replacements: Mutex::default(),
                 view_projection,
                 model,
                 normal_transform,
@@ -205,6 +204,37 @@ impl Preview {
                 missing_textures: geometry.missing,
             })
         }
+    }
+
+    pub fn sync_textures(&self, gl: &glow::Context, edits: &Replacements) -> Result<()> {
+        let mut uploaded = self.replacements.lock().expect("viewport textures");
+        uploaded.retain(|index, (_, texture)| {
+            let keep = edits.contains_key(index);
+            if !keep {
+                unsafe { gl.delete_texture(*texture) };
+            }
+            keep
+        });
+        for (&index, image) in edits {
+            if uploaded
+                .get(&index)
+                .is_some_and(|(previous, _)| Arc::ptr_eq(previous, image))
+            {
+                continue;
+            }
+            let levels = self.textures[&index].2;
+            let handle = upload_texture(
+                gl,
+                &format!("FSH entry {index}"),
+                image.width,
+                image.height,
+                &image.mips[..levels],
+            )?;
+            if let Some((_, previous)) = uploaded.insert(index, (image.clone(), handle)) {
+                unsafe { gl.delete_texture(previous) };
+            }
+        }
+        Ok(())
     }
 
     pub fn paint(
@@ -219,6 +249,7 @@ impl Preview {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |_, painter| {
                 let gl = painter.gl();
+                let replacements = preview.replacements.lock().expect("viewport textures");
                 // egui_glow configures the viewport and clip, then restores its render state.
                 unsafe {
                     gl.enable(glow::DEPTH_TEST);
@@ -250,10 +281,16 @@ impl Preview {
                         );
                         for batch in batches {
                             let mode = if let Some(surface) = batch.surface {
-                                gl.bind_texture(
-                                    glow::TEXTURE_2D,
-                                    Some(preview.textures[&surface.image]),
-                                );
+                                let (texture, alpha) =
+                                    replacements.get(&surface.image).map_or_else(
+                                        || {
+                                            let (handle, alpha, _) =
+                                                preview.textures[&surface.image];
+                                            (handle, alpha)
+                                        },
+                                        |(image, handle)| (*handle, image.has_alpha),
+                                    );
+                                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
                                 for (axis, address) in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T]
                                     .into_iter()
                                     .zip(surface.address)
@@ -265,7 +302,7 @@ impl Preview {
                                     };
                                     gl.tex_parameter_i32(glow::TEXTURE_2D, axis, wrap as i32);
                                 }
-                                if surface.cutout { 2 } else { 1 }
+                                if surface.blend && alpha { 2 } else { 1 }
                             } else {
                                 0
                             };
@@ -314,7 +351,10 @@ impl Preview {
             gl.delete_buffer(self.vertices);
             gl.delete_buffer(self.indices);
             gl.delete_program(self.program);
-            for &texture in self.textures.values() {
+            for &(texture, _, _) in self.textures.values() {
+                gl.delete_texture(texture);
+            }
+            for (_, (_, texture)) in self.replacements.lock().expect("viewport textures").drain() {
                 gl.delete_texture(texture);
             }
         }
@@ -400,27 +440,27 @@ impl Drop for PendingUpload<'_> {
     }
 }
 
-fn upload_texture(gl: &glow::Context, image: &TextureImage) -> Result<glow::Texture> {
-    ensure!(
-        !image.mips.is_empty(),
-        "Texture {} has no pixels",
-        image.name
-    );
-    let width = i32::try_from(image.width)?;
-    let height = i32::try_from(image.height)?;
-    let levels = i32::try_from(image.mips.len())?;
+fn upload_texture(
+    gl: &glow::Context,
+    name: &str,
+    width: u32,
+    height: u32,
+    mips: &[Vec<u8>],
+) -> Result<glow::Texture> {
+    ensure!(!mips.is_empty(), "Texture {name} has no pixels");
+    let width = i32::try_from(width)?;
+    let height = i32::try_from(height)?;
+    let levels = i32::try_from(mips.len())?;
     ensure!(
         width > 0 && height > 0,
-        "Texture {} has invalid dimensions",
-        image.name
+        "Texture {name} has invalid dimensions"
     );
-    for (level, rgba) in image.mips.iter().enumerate() {
-        let mip_width = image.width.checked_shr(level as u32).unwrap_or(0).max(1);
-        let mip_height = image.height.checked_shr(level as u32).unwrap_or(0).max(1);
+    for (level, rgba) in mips.iter().enumerate() {
+        let mip_width = width.checked_shr(level as u32).unwrap_or(0).max(1) as u64;
+        let mip_height = height.checked_shr(level as u32).unwrap_or(0).max(1) as u64;
         ensure!(
-            rgba.len() as u64 == u64::from(mip_width) * u64::from(mip_height) * 4,
-            "Texture {} has invalid mip level {level}",
-            image.name
+            rgba.len() as u64 == mip_width * mip_height * 4,
+            "Texture {name} has invalid mip level {level}"
         );
     }
     unsafe {
@@ -439,7 +479,7 @@ fn upload_texture(gl: &glow::Context, image: &TextureImage) -> Result<glow::Text
             glow::LINEAR as i32,
         );
         let (mut width, mut height) = (width, height);
-        for (level, rgba) in image.mips.iter().enumerate() {
+        for (level, rgba) in mips.iter().enumerate() {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 level as i32,
@@ -459,8 +499,7 @@ fn upload_texture(gl: &glow::Context, image: &TextureImage) -> Result<glow::Text
         if error != glow::NO_ERROR {
             gl.delete_texture(texture);
             return Err(anyhow!(
-                "Cannot upload track texture {} (OpenGL error {error:#x})",
-                image.name
+                "Cannot upload track texture {name} (OpenGL error {error:#x})"
             ));
         }
         Ok(texture)

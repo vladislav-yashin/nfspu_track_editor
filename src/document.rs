@@ -6,12 +6,14 @@ use std::{
     io::Write,
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use uuid::Uuid;
 
 use crate::{
     import::TrackFiles,
     objects::{MeshKey, Object, Transform},
+    textures::{Replacements, TextureCatalog, TexturePixels, TextureState},
 };
 
 pub type Position = [f32; 3];
@@ -41,6 +43,11 @@ enum Edit {
         before: Option<Transform>,
         after: Option<Transform>,
     },
+    Texture {
+        index: usize,
+        before: Option<Arc<TexturePixels>>,
+        after: Option<Arc<TexturePixels>>,
+    },
 }
 
 pub enum ObjectEdit {
@@ -53,6 +60,13 @@ pub enum ObjectEdit {
 pub struct ObjectEditResult<'a> {
     pub revision: u64,
     pub object: Option<&'a Object>,
+    pub changed: bool,
+}
+
+#[derive(Serialize)]
+pub struct TextureEditResult<'a> {
+    pub revision: u64,
+    pub texture: TextureState<'a>,
     pub changed: bool,
 }
 
@@ -69,13 +83,17 @@ pub struct Document {
     objects: Vec<Object>,
     object_scene: Option<Vec<u8>>,
     track_geometry: Vec<u8>,
-    saved_cameras: Option<Saved<Position>>,
-    saved_scene: Option<Saved<Option<Transform>>>,
-    saved_geometry: Option<Saved<Option<Transform>>>,
+    saved_cameras: Option<Saved<Vec<Position>>>,
+    saved_scene: Option<Saved<Vec<Option<Transform>>>>,
+    saved_geometry: Option<Saved<Vec<Option<Transform>>>>,
+    saved_textures: Option<Saved<Replacements>>,
+    textures: Option<TextureCatalog>,
+    replacements: Replacements,
+    exported_textures: Replacements,
 }
 
 struct Saved<T> {
-    state: Vec<T>,
+    state: T,
     bytes: Vec<u8>,
 }
 
@@ -201,6 +219,10 @@ impl Document {
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
+            saved_textures: None,
+            textures: None,
+            replacements: Replacements::new(),
+            exported_textures: Replacements::new(),
         })
     }
 
@@ -223,8 +245,65 @@ impl Document {
         self.objects.get(id).filter(|object| !object.deleted)
     }
 
+    pub fn load_textures(&mut self, textures: TextureCatalog) {
+        self.textures = Some(textures);
+    }
+
+    pub fn object_textures(&self, id: usize) -> Result<Vec<TextureState<'_>>> {
+        let object = self.object(id).context("Object does not exist")?;
+        Ok(self
+            .textures
+            .iter()
+            .flat_map(|catalog| {
+                catalog
+                    .for_mesh(object.source)
+                    .map(|index| catalog.state(index, self.replacements.contains_key(&index)))
+            })
+            .collect())
+    }
+
+    pub fn replacements(&self) -> &Replacements {
+        &self.replacements
+    }
+
+    pub fn replace_texture(&mut self, name: &str, png: &[u8]) -> Result<TextureEditResult<'_>> {
+        let catalog = self
+            .textures
+            .as_ref()
+            .context("No track texture archive is loaded")?;
+        let index = catalog.index(name)?;
+        let before = self.replacements.get(&index);
+        let after = catalog.decode_replacement(index, png, before)?;
+        let changed = before != after.as_ref();
+        if changed {
+            self.commit(Edit::Texture {
+                index,
+                before: before.cloned(),
+                after,
+            });
+        }
+        Ok(TextureEditResult {
+            revision: self.revision,
+            texture: self
+                .textures
+                .as_ref()
+                .unwrap()
+                .state(index, self.replacements.contains_key(&index)),
+            changed,
+        })
+    }
+
+    pub fn check_document(&self, document_id: &str) -> Result<()> {
+        ensure!(
+            document_id.parse::<Uuid>().ok() == Some(self.id),
+            EditConflict
+        );
+        Ok(())
+    }
+
     pub fn check_revision(&self, document_id: &str, revision: u64) -> Result<()> {
-        if document_id.parse::<Uuid>().ok() != Some(self.id) || revision != self.revision {
+        self.check_document(document_id)?;
+        if revision != self.revision {
             return Err(EditConflict.into());
         }
         Ok(())
@@ -376,6 +455,17 @@ impl Document {
                     object.transform = transform;
                 }
             }
+            Edit::Texture {
+                index,
+                ref before,
+                ref after,
+            } => {
+                if let Some(image) = if forward { after } else { before } {
+                    self.replacements.insert(index, image.clone());
+                } else {
+                    self.replacements.remove(&index);
+                }
+            }
         }
     }
 
@@ -423,6 +513,60 @@ impl Document {
         self.cameras_changed()
             || objects_changed(self.scene_objects(), &self.saved_scene)
             || objects_changed(self.geometry_objects(), &self.saved_geometry)
+            || self.textures_changed()
+    }
+
+    fn textures_changed(&self) -> bool {
+        match &self.saved_textures {
+            Some(saved) => self.replacements != saved.state,
+            None => !self.replacements.is_empty(),
+        }
+    }
+
+    pub fn has_pending_textures(&self) -> bool {
+        self.replacements != self.exported_textures
+    }
+
+    pub fn export_textures(&mut self, parent: &Path) -> Result<PathBuf> {
+        let catalog = self
+            .textures
+            .as_ref()
+            .context("No track texture archive is loaded")?;
+        let parent = parent
+            .canonicalize()
+            .context("Cannot open staging directory")?;
+        let installation = self
+            .installation
+            .canonicalize()
+            .context("Cannot open source installation")?;
+        ensure!(
+            !parent.starts_with(installation),
+            "Choose a staging directory outside the source installation"
+        );
+        let bytes = crate::fsh_export::write(catalog.source(), &self.replacements)
+            .context("Cannot serialize track texture archive")?;
+        let snapshot = tempfile::Builder::new()
+            .prefix("track-textures-")
+            .tempdir_in(parent)
+            .context("Cannot create texture snapshot")?;
+        let path = snapshot.path().join(&self.files.fsh);
+        let directory = path.parent().context("Invalid texture archive path")?;
+        fs::create_dir_all(directory).context("Cannot create staged track directories")?;
+        let mut pending =
+            tempfile::NamedTempFile::new_in(directory).context("Cannot create staging file")?;
+        pending
+            .write_all(&bytes)
+            .context("Cannot write staged texture archive")?;
+        pending
+            .as_file()
+            .sync_all()
+            .context("Cannot flush staged texture archive")?;
+        pending
+            .persist_noclobber(&path)
+            .context("Cannot publish staged texture archive")?;
+        let _ = snapshot.keep();
+        self.exported_textures = self.replacements.clone();
+        Ok(path)
     }
 
     fn scene_objects(&self) -> impl Iterator<Item = &Object> {
@@ -446,7 +590,7 @@ impl Document {
                 &path,
                 self.saved_cameras.as_ref(),
                 &self.original,
-                self.camera_positions(),
+                self.camera_positions().collect(),
                 self.camera_bytes(),
             );
             report.record(&path, &mut self.saved_cameras, result);
@@ -464,7 +608,7 @@ impl Document {
                 &path,
                 self.saved_scene.as_ref(),
                 source,
-                self.scene_objects().map(object_state),
+                self.scene_objects().map(object_state).collect(),
                 crate::objects::write_scn(source, &self.objects),
             );
             report.record(&path, &mut self.saved_scene, result);
@@ -476,10 +620,25 @@ impl Document {
                 &path,
                 self.saved_geometry.as_ref(),
                 &self.track_geometry,
-                self.geometry_objects().map(object_state),
+                self.geometry_objects().map(object_state).collect(),
                 crate::crp_export::write(&self.track_geometry, &self.objects),
             );
             report.record(&path, &mut self.saved_geometry, result);
+        }
+        if let Some(catalog) = &self.textures
+            && self.textures_changed()
+        {
+            let path = self.installation.join(&self.files.fsh);
+            let original = catalog.source();
+            let result = save_resource(
+                &self.installation,
+                &path,
+                self.saved_textures.as_ref(),
+                original,
+                self.replacements.clone(),
+                crate::fsh_export::write(original, &self.replacements),
+            );
+            report.record(&path, &mut self.saved_textures, result);
         }
         report
     }
@@ -491,7 +650,7 @@ fn object_state(object: &Object) -> Option<Transform> {
 
 fn objects_changed<'a>(
     mut objects: impl Iterator<Item = &'a Object>,
-    saved: &Option<Saved<Option<Transform>>>,
+    saved: &Option<Saved<Vec<Option<Transform>>>>,
 ) -> bool {
     match saved {
         Some(saved) => objects.map(object_state).ne(saved.state.iter().copied()),
@@ -504,7 +663,7 @@ fn save_resource<T>(
     path: &Path,
     saved: Option<&Saved<T>>,
     original: &[u8],
-    state: impl Iterator<Item = T>,
+    state: T,
     bytes: Result<Vec<u8>>,
 ) -> Result<Saved<T>> {
     let bytes = bytes.context("Cannot serialize resource")?;
@@ -534,10 +693,7 @@ fn save_resource<T>(
     temporary
         .persist(&destination)
         .context("Cannot replace the existing resource")?;
-    Ok(Saved {
-        state: state.collect(),
-        bytes,
-    })
+    Ok(Saved { state, bytes })
 }
 
 fn validate_position(position: Position) -> Result<()> {
@@ -555,6 +711,7 @@ pub fn track_fixture() -> TrackFiles {
         camera_scene: "GameData/Track/Coastal_Cameras.scn".into(),
         object_scene: Some("GameData/Track/Coastal_FStart.scn".into()),
         geometry: "GameData/Track/Coastal.crp".into(),
+        fsh: "GameData/Track/Coastal.FSH".into(),
     }
 }
 
@@ -666,6 +823,92 @@ mod tests {
         document.redo();
         assert_eq!(document.save_changes().saved, [path.as_path()]);
         assert_eq!(fs::read(&path).unwrap(), changed.as_bytes());
+    }
+
+    #[test]
+    fn save_and_export_track_their_own_texture_snapshots() {
+        use crate::textures::test_support::{archive, catalog, encode_png};
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        document.load_textures(catalog());
+        let original = archive();
+        let path = write_resource(&document.installation, &document.files.fsh, &original);
+        let png = encode_png(2, 2, [150, 60, 20, 129]);
+
+        document.replace_texture("base", &png).unwrap();
+        assert!(document.has_unsaved_changes());
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [path.as_path()]);
+        let saved = fs::read(&path).unwrap();
+        assert_ne!(saved, original);
+        assert!(!document.has_unsaved_changes());
+        assert!(document.has_pending_textures());
+        assert!(document.save_changes().saved.is_empty());
+        let staged = document.export_textures(staging.path()).unwrap();
+        assert_eq!(fs::read(staged).unwrap(), saved);
+        assert!(!document.has_pending_textures());
+
+        document.undo();
+        assert!(document.has_unsaved_changes());
+        document.export_textures(staging.path()).unwrap();
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.save_changes().saved, [path.as_path()]);
+        assert_eq!(fs::read(&path).unwrap(), original);
+        document.redo();
+        assert_eq!(document.save_changes().saved, [path.as_path()]);
+        assert_eq!(fs::read(path).unwrap(), saved);
+        assert!(!document.has_unsaved_changes());
+    }
+
+    #[test]
+    fn fsh_conflict_preserves_external_bytes_and_retries_only_the_failed_file() {
+        use crate::textures::test_support::{archive, catalog, encode_png};
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        document.load_textures(catalog());
+        let original = archive();
+        let fsh = write_resource(&document.installation, &document.files.fsh, &original);
+        let camera = write_resource(
+            &document.installation,
+            &document.files.camera_scene,
+            SOURCE.as_bytes(),
+        );
+        document.select(0);
+        document.move_selected([12.25, 2.0, 3.0]).unwrap();
+        document
+            .replace_texture("base", &encode_png(2, 2, [150, 60, 20, 129]))
+            .unwrap();
+        fs::write(&fsh, b"external edit").unwrap();
+
+        let report = document.save_changes();
+        assert_eq!(report.saved, [camera.as_path()]);
+        assert_eq!(report.failed.len(), 1);
+        assert!(report.failed[0].contains("Coastal.FSH"));
+        assert!(report.failed[0].contains("Resource changed on disk"));
+        assert_eq!(fs::read(&fsh).unwrap(), b"external edit");
+        assert!(document.has_unsaved_changes());
+
+        fs::write(&fsh, &original).unwrap();
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [fsh.as_path()]);
+        let saved = fs::read(&fsh).unwrap();
+        assert_ne!(saved, original);
+        assert!(!document.has_unsaved_changes());
+
+        document.undo();
+        fs::write(&fsh, &original).unwrap();
+        let report = document.save_changes();
+        assert!(report.saved.is_empty());
+        assert!(report.failed[0].contains("Resource changed on disk"));
+        assert!(document.has_unsaved_changes());
+        fs::write(&fsh, saved).unwrap();
+        assert_eq!(document.save_changes().saved, [fsh.as_path()]);
+        assert_eq!(fs::read(fsh).unwrap(), original);
     }
 
     #[cfg(windows)]

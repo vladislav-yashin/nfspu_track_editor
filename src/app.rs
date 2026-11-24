@@ -3,6 +3,7 @@ use crate::{
     import::Installation,
     mcp::{Endpoint, SharedDocument},
     objects::{MeshKey, Transform},
+    textures::read_png,
     viewport::{self, Preview, View},
 };
 use anyhow::{Context as _, Result};
@@ -186,6 +187,7 @@ struct Editor {
     gizmo_mode: GizmoMode,
     object_drag: Option<ObjectDrag>,
     delete_request: Option<usize>,
+    texture_import: Option<(String, u64, String)>,
     mcp: Option<Endpoint>,
     status: String,
     error: bool,
@@ -227,6 +229,7 @@ impl Editor {
             gizmo_mode: GizmoMode::Move,
             object_drag: None,
             delete_request: None,
+            texture_import: None,
             mcp: None,
             status: String::new(),
             error: false,
@@ -264,6 +267,7 @@ impl Editor {
             let mut document =
                 Document::new(track.root, track.files, track.camera_bytes, &track.scene)?;
             document.load_objects(track.objects, track.object_scene, track.track_geometry);
+            document.load_textures(track.texture_catalog);
             let preview = Arc::new(Preview::new(
                 gl,
                 &track.geometry,
@@ -364,20 +368,30 @@ impl Editor {
                 };
                 self.report(Ok(status.to_owned()));
             }
-            let can_save = self
-                .document
-                .lock()
-                .expect("editor state")
-                .as_ref()
-                .is_some_and(Document::has_unsaved_changes);
-            let save_clicked = ui
+            let (can_save, can_export) =
+                self.document.lock().expect("editor state").as_ref().map_or(
+                    (false, false),
+                    |document| {
+                        (
+                            document.has_unsaved_changes(),
+                            document.has_pending_textures(),
+                        )
+                    },
+                );
+            let (save_clicked, export_clicked) = ui
                 .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_enabled(
-                        can_save,
-                        egui::Button::new(RichText::new("Save changes").strong()),
-                    )
-                    .on_hover_text("Save edited files to the active track's game installation")
-                    .clicked()
+                    let save = ui
+                        .add_enabled(
+                            can_save,
+                            egui::Button::new(RichText::new("Save changes").strong()),
+                        )
+                        .on_hover_text("Save edited files to the active track's game installation")
+                        .clicked();
+                    let export = ui
+                        .add_enabled(can_export, egui::Button::new("Export textures…"))
+                        .on_hover_text("Stage the current FSH in a separate folder")
+                        .clicked();
+                    (save, export)
                 })
                 .inner;
             if save_clicked {
@@ -413,6 +427,21 @@ impl Editor {
                         Ok(status)
                     });
                 }
+            }
+            if export_clicked
+                && let Some(parent) = rfd::FileDialog::new()
+                    .set_title("Select a staging folder for the texture archive")
+                    .pick_folder()
+            {
+                let outcome = self
+                    .document
+                    .lock()
+                    .expect("editor state")
+                    .as_mut()
+                    .context("No track open")
+                    .and_then(|document| document.export_textures(&parent))
+                    .map(|path| format!("Exported {}", path.display()));
+                self.report(outcome);
             }
         });
     }
@@ -664,6 +693,43 @@ impl Editor {
         let delete_clicked = ui
             .add_enabled(current, egui::Button::new("Delete object…"))
             .clicked();
+        ui.separator();
+        ui.label(RichText::new("Textures").strong());
+        if let Ok(textures) = document.object_textures(id) {
+            if textures.is_empty() {
+                ui.label(RichText::new("No replaceable track textures").color(MUTED));
+            } else {
+                ui.label(
+                    RichText::new("Replacement affects every surface using the texture.")
+                        .small()
+                        .color(MUTED),
+                );
+                for texture in textures {
+                    let label =
+                        format!("{} · {} × {}", texture.name, texture.width, texture.height);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(label);
+                            if texture.replaced {
+                                ui.label(RichText::new("Replaced").small().color(ACCENT));
+                            }
+                        });
+                        if ui
+                            .push_id(texture.name, |ui| ui.button("Replace PNG…"))
+                            .inner
+                            .clicked()
+                        {
+                            let context = Document::context(Some(document));
+                            self.texture_import = Some((
+                                context.document_id.unwrap(),
+                                revision,
+                                texture.name.to_owned(),
+                            ));
+                        }
+                    });
+                }
+            }
+        }
         if !current {
             ui.label(
                 RichText::new("The scene changed. Refresh the object before applying.")
@@ -701,6 +767,33 @@ impl Editor {
             self.object_draft = None;
         }
         self.report(result);
+    }
+
+    fn import_texture(&mut self, context: &egui::Context) {
+        let Some((id, revision, name)) = self.texture_import.take() else {
+            return;
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(format!("Replace texture {name}"))
+            .add_filter("PNG image", &["png"])
+            .pick_file()
+        else {
+            return;
+        };
+        let result = (|| {
+            let bytes = read_png(&path)?;
+            let mut active = self.document.lock().expect("editor state");
+            let document = active.as_mut().context("No track open")?;
+            document.check_revision(&id, revision)?;
+            let edit = document.replace_texture(&name, &bytes)?;
+            Ok(if edit.changed {
+                format!("Updated texture {name}")
+            } else {
+                format!("Texture {name} is unchanged")
+            })
+        })();
+        self.report(result);
+        context.request_repaint();
     }
 
     fn camera_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document) {
@@ -892,7 +985,12 @@ impl Editor {
         }
     }
 
-    fn viewport(&mut self, ui: &mut egui::Ui, overlay: Option<egui::Rect>) {
+    fn viewport(
+        &mut self,
+        ui: &mut egui::Ui,
+        overlay: Option<egui::Rect>,
+        gl: Option<&glow::Context>,
+    ) {
         let (response, painter) =
             ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
         let rect = response.rect;
@@ -931,6 +1029,11 @@ impl Editor {
         let Some(document) = guard.as_mut() else {
             return;
         };
+        if let Some(gl) = gl
+            && let Err(error) = preview.sync_textures(gl, document.replacements())
+        {
+            self.report(Err(error));
+        }
 
         if let Some(drag) = &self.object_drag
             && (drag.revision != document.revision()
@@ -1682,9 +1785,10 @@ impl eframe::App for Editor {
                 } else {
                     None
                 };
-                self.viewport(ui, overlay);
+                self.viewport(ui, overlay, frame.gl().map(Arc::as_ref));
             });
         self.delete_dialog(ui.ctx());
+        self.import_texture(ui.ctx());
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {

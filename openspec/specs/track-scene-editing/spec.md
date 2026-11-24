@@ -282,14 +282,14 @@ The editor SHALL surface the active track and provide direct access to track ope
 
 ### Requirement: Save changed track resources in place
 
-The editor SHALL save all changed resources of the active track in one action at their existing paths in the installation from which the track was opened. The editor SHALL compare the current state with each resource's last successfully saved state, using the loaded state until the first save.
+The editor SHALL save all changed camera, forward scene, geometry, and texture resources of the active track in one action at their existing paths in the installation from which the track was opened. The editor SHALL compare the current state with each resource's last successfully saved state, using the loaded state until the first save.
 
 #### Scenario: Save edits across resource types
 
-- **WHEN** the user invokes Save changes after committing camera, forward scene, or track geometry edits through the UI or MCP
+- **WHEN** the user invokes Save changes after committing camera, forward scene, track geometry, or texture edits through the UI or MCP
 - **THEN** the editor writes each changed resource under its existing filename in the active track's installation without asking for a destination
 - **AND** the editor reports the saved files and leaves unchanged resources untouched
-- **AND** a track without a forward scene can save its camera scene and geometry
+- **AND** a track without a forward scene can save its camera scene, geometry, and FSH
 
 #### Scenario: Browse another installation with a track open
 
@@ -313,6 +313,24 @@ The editor SHALL save all changed resources of the active track in one action at
 - **THEN** the save action reflects any resulting differences from the files last saved
 - **AND** invoking Save changes persists those differences, including restoration of the originally loaded state
 
+#### Scenario: Save scene edits with texture replacements pending
+
+- **WHEN** the user invokes Save changes with both scene edits and pending texture replacements
+- **THEN** the editor saves the changed scene files and the FSH in the same action
+- **AND** the new texture state remains available for staged export
+
+#### Scenario: Save a shared texture replacement
+
+- **WHEN** the user applies a texture replacement in the inspector or through MCP and invokes Save changes
+- **THEN** the editor replaces the active track's FSH, and reopening that installation's track shows the replacement
+- **AND** the saved FSH retains its entry names and unrelated entries, and its edited entries decode to the replacement pixels, alpha, and mip levels
+- **AND** Undo followed by Save changes restores the previous texture state to disk
+
+#### Scenario: Save the FSH after a staged export
+
+- **WHEN** a texture replacement has been exported to a staging folder and differs from the version in the active installation
+- **THEN** Save changes remains available for installing the replacement
+
 ### Requirement: Preserve track resources on save failure
 
 The editor SHALL replace each changed file only after preparing its complete replacement. The editor SHALL report failures and keep unsuccessful changes available for retry.
@@ -327,3 +345,62 @@ The editor SHALL replace each changed file only after preparing its complete rep
 
 - **WHEN** a changed resource on disk differs from the version the editor loaded or last saved
 - **THEN** the editor reports the conflict and preserves the file on disk
+
+### Requirement: Replace a shared track texture from the object inspector
+
+The object inspector SHALL list the track FSH textures used by the selected object's rendered surfaces and accept a PNG with the original dimensions for any listed entry. A replacement SHALL update every surface using the same entry and produce one edit in the shared document history.
+
+#### Scenario: Replace a texture shared by scene objects
+
+- **WHEN** the user selects a drawable CRP article or SCN placement and imports a valid PNG for one of its listed textures
+- **THEN** the viewport shows the replacement on every surface using that FSH entry, including surfaces of other objects
+- **AND** other texture entries, UV mapping, material addressing, and material render settings are preserved
+- **AND** the inspector identifies the replaced entry and explains that the replacement affects every surface using it
+
+#### Scenario: Undo or redo a replacement
+
+- **WHEN** the user undoes or redoes a replacement from the inspector or MCP
+- **THEN** every affected surface shows the previous or next image, respectively, and the inspector reflects the resulting state
+- **AND** subsequent previews and exports work when the original PNG file is moved or removed
+
+#### Scenario: Reject an invalid replacement
+
+- **WHEN** a user cancels the picker or supplies unreadable, oversized, malformed, or wrong-size PNG input
+- **THEN** the active image, document revision, and edit history are preserved
+- **AND** an invalid input produces a diagnostic
+
+#### Scenario: Handle an object without a replaceable texture
+
+- **WHEN** a selected object has no resolved, unambiguous texture in the active track's FSH
+- **THEN** the inspector indicates that no track texture on that object can be replaced
+
+### Requirement: Export track texture replacements for staging
+
+The editor SHALL provide an explicit texture export action that creates a separate staging snapshot containing the active track FSH at its original relative path. The export SHALL preserve the FSH entry names and unrelated entries and SHALL leave the source installation files intact.
+
+#### Scenario: Export the current textures
+
+- **WHEN** the user exports with one or more pending replacements
+- **THEN** the editor reports a staged FSH that reloads with the replacement pixels, alpha, and valid mip levels
+- **AND** the original track resources and any previously exported snapshot remain intact
+
+#### Scenario: Undo after exporting
+
+- **WHEN** the user undoes an exported replacement and exports again
+- **THEN** the new staging snapshot reflects the restored texture and the older snapshot remains usable
+
+#### Scenario: Handle an unsuccessful export
+
+- **WHEN** the chosen location is inside the source installation or preparing or publishing the FSH fails
+- **THEN** the editor reports the failure, leaves the replacements available for retry, and publishes no incomplete FSH
+
+#### Scenario: Switch tracks with pending texture edits
+
+- **WHEN** the user opens another track while the current textures differ from the version loaded from or last saved to the active installation
+- **THEN** the editor asks before discarding the texture edits
+
+#### Scenario: Stage an installed replacement
+
+- **WHEN** the current track FSH has been saved in place and the same texture state has yet to be staged
+- **THEN** the user can still export that state to a separate staging folder
+- **AND** switching tracks requires no confirmation for texture edits already saved in place
