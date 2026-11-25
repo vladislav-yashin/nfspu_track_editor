@@ -3,6 +3,7 @@
 mod app;
 mod crp_export;
 mod document;
+mod file_transaction;
 mod fsh_export;
 mod import;
 mod mcp;

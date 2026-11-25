@@ -97,6 +97,7 @@ pub struct Track {
     pub objects: Vec<crate::objects::Object>,
     pub assets: Vec<crate::objects::LibraryAsset>,
     pub imported_tags: BTreeSet<u32>,
+    pub recovered: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -151,6 +152,12 @@ pub fn drawable_articles(track: &TrackGeometry) -> impl Iterator<Item = (MeshKey
 
 impl Track {
     fn load(root: &Path, files: &TrackFiles) -> Result<Self> {
+        let track_dir = root
+            .join(&files.geometry)
+            .parent()
+            .map(Path::to_owned)
+            .context("Invalid track resource path")?;
+        let recovered = crate::file_transaction::recover(root, &track_dir)?;
         let paths = GamePaths {
             root: root.to_owned(),
         };
@@ -235,6 +242,7 @@ impl Track {
             objects,
             assets,
             imported_tags,
+            recovered,
         })
     }
 }

@@ -11,6 +11,7 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
+    file_transaction::{self, PendingWrite},
     import::TrackFiles,
     object_import::{self, Asset, Bindings, Prepared},
     objects::{LibraryAsset, MeshKey, Object, Transform},
@@ -89,6 +90,7 @@ pub struct Document {
     objects: Vec<Object>,
     assets: Vec<LibraryAsset>,
     imports: Vec<Arc<Asset>>,
+    saved_imports: Vec<Arc<Asset>>,
     import_generation: u64,
     object_scene: Option<Vec<u8>>,
     track_geometry: Vec<u8>,
@@ -106,23 +108,23 @@ struct Saved<T> {
     bytes: Vec<u8>,
 }
 
+struct PreparedSave {
+    kind: SavedResource,
+    write: PendingWrite,
+}
+
 #[derive(Default)]
 pub struct SaveReport {
     pub saved: Vec<PathBuf>,
     pub failed: Vec<String>,
-    pub imports_pending: bool,
 }
 
-impl SaveReport {
-    fn record<T>(&mut self, path: &Path, saved: &mut Option<Saved<T>>, result: Result<Saved<T>>) {
-        match result {
-            Ok(snapshot) => {
-                *saved = Some(snapshot);
-                self.saved.push(path.to_owned());
-            }
-            Err(error) => self.failed.push(format!("{}: {error:#}", path.display())),
-        }
-    }
+#[derive(Clone, Copy)]
+enum SavedResource {
+    Camera,
+    Scene,
+    Geometry,
+    Textures,
 }
 
 #[derive(Serialize)]
@@ -226,6 +228,7 @@ impl Document {
             objects: Vec::new(),
             assets: Vec::new(),
             imports: Vec::new(),
+            saved_imports: Vec::new(),
             import_generation: 0,
             object_scene: None,
             track_geometry: Vec::new(),
@@ -343,7 +346,7 @@ impl Document {
         let mut imports = self.imports.clone();
         imports.push(asset.clone());
         crate::crp_export::append_assets(&self.track_geometry, &imports)?;
-        let id = self.push_placement(&asset.library, transform, true);
+        let id = self.push_placement(&asset.library, transform);
         self.commit(Edit::Import {
             asset,
             first_texture,
@@ -500,11 +503,7 @@ impl Document {
             .with_context(|| format!("Asset tag {asset_tag} is not placeable"))?
             .clone();
         let transform = placement_transform(position, rotation_degrees)?;
-        let staged_only = self
-            .imports
-            .iter()
-            .any(|entry| entry.library.tag == asset_tag);
-        let id = self.push_placement(&asset, transform, staged_only);
+        let id = self.push_placement(&asset, transform);
         self.commit(Edit::Object {
             id,
             before: None,
@@ -517,17 +516,10 @@ impl Document {
         })
     }
 
-    fn push_placement(
-        &mut self,
-        asset: &LibraryAsset,
-        transform: Transform,
-        staged_only: bool,
-    ) -> usize {
+    fn push_placement(&mut self, asset: &LibraryAsset, transform: Transform) -> usize {
         let id = self.objects.len();
         let name = format!("{} ({})", asset.name, asset.fourcc);
-        let mut object =
-            Object::scene_placement(id, name, asset.name.clone(), asset.tag, transform);
-        object.staged_only = staged_only;
+        let object = Object::scene_placement(id, name, asset.name.clone(), asset.tag, transform);
         self.objects.push(object);
         id
     }
@@ -707,7 +699,7 @@ impl Document {
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
-        !self.imports.is_empty() || self.has_in_place_changes()
+        self.has_in_place_changes()
     }
 
     pub fn has_in_place_changes(&self) -> bool {
@@ -715,10 +707,20 @@ impl Document {
             || objects_changed(self.scene_objects(), &self.saved_scene)
             || objects_changed(self.geometry_objects(), &self.saved_geometry)
             || self.textures_changed()
+            || self.imports_changed()
+    }
+
+    fn imports_changed(&self) -> bool {
+        self.imports.len() != self.saved_imports.len()
+            || self
+                .imports
+                .iter()
+                .zip(&self.saved_imports)
+                .any(|(current, saved)| !Arc::ptr_eq(current, saved))
     }
 
     fn textures_changed(&self) -> bool {
-        let replacements = self.independent_replacements();
+        let replacements = self.current_replacements();
         match &self.saved_textures {
             Some(saved) => replacements != saved.state,
             None => !replacements.is_empty(),
@@ -734,6 +736,22 @@ impl Document {
             .textures
             .as_ref()
             .map_or(0, TextureCatalog::source_count);
+        self.replacements
+            .range(..count)
+            .map(|(&index, pixels)| (index, pixels.clone()))
+            .collect()
+    }
+
+    fn current_replacements(&self) -> Replacements {
+        let count = self
+            .textures
+            .as_ref()
+            .map_or(0, TextureCatalog::source_count)
+            + self
+                .imports
+                .iter()
+                .map(|asset| asset.textures.len())
+                .sum::<usize>();
         self.replacements
             .range(..count)
             .map(|(&index, pixels)| (index, pixels.clone()))
@@ -784,11 +802,7 @@ impl Document {
     }
 
     pub fn stage_track(&self, parent: &Path) -> Result<PathBuf> {
-        let catalog = self
-            .textures
-            .as_ref()
-            .context("No track texture archive is loaded")?;
-        let (scene_path, scene) = self
+        let (scene_path, _) = self
             .files
             .object_scene
             .as_ref()
@@ -801,25 +815,10 @@ impl Document {
             !parent.starts_with(self.installation.canonicalize()?),
             "Choose a staging directory outside the source installation"
         );
-        let crp = crate::crp_export::write(&self.track_geometry, &self.objects)?;
-        let crp = crate::crp_export::append_assets(&crp, &self.imports)?;
-        let textures = self.imports.iter().flat_map(|asset| {
-            asset
-                .textures
-                .iter()
-                .map(|(name, pixels)| (name, pixels.as_ref()))
-        });
-        let fsh = crate::fsh_export::append_entries(catalog.source(), textures)?;
-        let fsh = crate::fsh_export::write(&fsh, &self.replacements)?;
-        let scn = crate::objects::write_scn(scene, &self.objects)?;
-        let textures = object_import::fsh_names(&fsh)?;
-        ensure!(
-            self.imports
-                .iter()
-                .flat_map(|asset| asset.materials.values())
-                .all(|material| textures.contains(&material.texture)),
-            "Staged CRP refers to a missing texture"
-        );
+        let crp = self.geometry_bytes()?;
+        let fsh = self.texture_bytes()?;
+        let scn = self.scene_bytes()?;
+        self.validate_import_textures(&fsh)?;
         let snapshot = tempfile::Builder::new()
             .prefix(".track-pending-")
             .tempdir_in(&parent)?;
@@ -839,10 +838,50 @@ impl Document {
         Ok(path)
     }
 
+    fn scene_bytes(&self) -> Result<Vec<u8>> {
+        let source = self
+            .object_scene
+            .as_ref()
+            .context("This track has no editable forward scene")?;
+        crate::objects::write_scn_objects(source, self.objects.iter())
+    }
+
+    fn geometry_bytes(&self) -> Result<Vec<u8>> {
+        let crp = crate::crp_export::write(&self.track_geometry, &self.objects)?;
+        crate::crp_export::append_assets(&crp, &self.imports)
+    }
+
+    fn texture_bytes(&self) -> Result<Vec<u8>> {
+        let catalog = self
+            .textures
+            .as_ref()
+            .context("No track texture archive is loaded")?;
+        let textures = self.imports.iter().flat_map(|asset| {
+            asset
+                .textures
+                .iter()
+                .map(|(name, pixels)| (name, pixels.as_ref()))
+        });
+        let fsh = crate::fsh_export::append_entries(catalog.source(), textures)?;
+        crate::fsh_export::write(&fsh, &self.current_replacements())
+    }
+
+    fn validate_import_textures(&self, fsh: &[u8]) -> Result<()> {
+        let textures = object_import::fsh_names(fsh)?;
+        ensure!(
+            self.imports
+                .iter()
+                .flat_map(|asset| asset.materials.values())
+                .all(|material| textures.contains(&material.texture)),
+            "Saved CRP refers to a missing texture"
+        );
+        Ok(())
+    }
+
     fn scene_objects(&self) -> impl Iterator<Item = &Object> {
         self.objects
             .iter()
-            .filter(|object| matches!(object.source, MeshKey::Scn(_)) && !object.staged_only)
+            .filter(|object| matches!(object.source, MeshKey::Scn(_)))
     }
 
     fn geometry_objects(&self) -> impl Iterator<Item = &Object> {
@@ -853,71 +892,151 @@ impl Document {
 
     pub fn save_changes(&mut self) -> SaveReport {
         let mut report = SaveReport::default();
-        report.imports_pending = !self.imports.is_empty();
-        if self.cameras_changed() {
-            let path = self.installation.join(&self.files.camera_scene);
-            let result = save_resource(
-                &self.installation,
-                &path,
-                self.saved_cameras.as_ref(),
-                &self.original,
-                self.camera_positions().collect(),
-                self.camera_bytes(),
+        let imports_changed = self.imports_changed();
+        let scene_changed = objects_changed(self.scene_objects(), &self.saved_scene);
+        let geometry_changed = objects_changed(self.geometry_objects(), &self.saved_geometry);
+        let textures_changed = self.textures_changed();
+        let mut prepared = Vec::new();
+        let result = (|| -> Result<()> {
+            ensure!(
+                !imports_changed || self.files.object_scene.is_some(),
+                "Imported assets require an editable forward scene"
             );
-            report.record(&path, &mut self.saved_cameras, result);
+            if self.cameras_changed() {
+                let expected = self
+                    .saved_cameras
+                    .as_ref()
+                    .map_or_else(|| self.original.clone(), |saved| saved.bytes.clone());
+                push_prepared(
+                    &mut prepared,
+                    SavedResource::Camera,
+                    &self.installation,
+                    &self.files.camera_scene,
+                    expected,
+                    self.camera_bytes(),
+                )?;
+            }
+            if (scene_changed || imports_changed)
+                && let Some(relative) = self.files.object_scene.as_ref()
+            {
+                let source = self
+                    .object_scene
+                    .as_ref()
+                    .context("This track has no editable forward scene")?;
+                let expected = self
+                    .saved_scene
+                    .as_ref()
+                    .map_or_else(|| source.clone(), |saved| saved.bytes.clone());
+                push_prepared(
+                    &mut prepared,
+                    SavedResource::Scene,
+                    &self.installation,
+                    relative,
+                    expected,
+                    self.scene_bytes(),
+                )?;
+            }
+            if geometry_changed || imports_changed {
+                let expected = self
+                    .saved_geometry
+                    .as_ref()
+                    .map_or_else(|| self.track_geometry.clone(), |saved| saved.bytes.clone());
+                push_prepared(
+                    &mut prepared,
+                    SavedResource::Geometry,
+                    &self.installation,
+                    &self.files.geometry,
+                    expected,
+                    self.geometry_bytes(),
+                )?;
+            }
+            if textures_changed || imports_changed {
+                let catalog = self
+                    .textures
+                    .as_ref()
+                    .context("No track texture archive is loaded")?;
+                let expected = self
+                    .saved_textures
+                    .as_ref()
+                    .map_or_else(|| catalog.source().to_vec(), |saved| saved.bytes.clone());
+                push_prepared(
+                    &mut prepared,
+                    SavedResource::Textures,
+                    &self.installation,
+                    &self.files.fsh,
+                    expected,
+                    self.texture_bytes(),
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            report
+                .failed
+                .push(format!("Cannot prepare save: {error:#}"));
+            return report;
         }
-        if let Some((relative, source)) = self
-            .files
-            .object_scene
-            .as_ref()
-            .zip(self.object_scene.as_ref())
-            && objects_changed(self.scene_objects(), &self.saved_scene)
-        {
-            let path = self.installation.join(relative);
-            let result = save_resource(
-                &self.installation,
-                &path,
-                self.saved_scene.as_ref(),
-                source,
-                self.scene_objects().map(object_state).collect(),
-                crate::objects::write_scn_objects(
-                    source,
-                    self.objects.iter().filter(|object| !object.staged_only),
-                ),
-            );
-            report.record(&path, &mut self.saved_scene, result);
+        if prepared.is_empty() {
+            return report;
         }
-        if objects_changed(self.geometry_objects(), &self.saved_geometry) {
-            let path = self.installation.join(&self.files.geometry);
-            let result = save_resource(
-                &self.installation,
-                &path,
-                self.saved_geometry.as_ref(),
-                &self.track_geometry,
-                self.geometry_objects().map(object_state).collect(),
-                crate::crp_export::write(&self.track_geometry, &self.objects),
-            );
-            report.record(&path, &mut self.saved_geometry, result);
+        let saved = file_transaction::save(
+            &self.installation,
+            prepared.iter().map(|prepared| &prepared.write),
+        );
+        let paths = match saved {
+            Ok(paths) => paths,
+            Err(error) => {
+                report.failed.push(format!("{error:#}"));
+                return report;
+            }
+        };
+        for prepared in prepared {
+            let bytes = prepared.write.bytes;
+            match prepared.kind {
+                SavedResource::Camera => {
+                    let state = self.camera_positions().collect();
+                    self.saved_cameras = Some(Saved { state, bytes });
+                }
+                SavedResource::Scene => {
+                    let state = self.scene_objects().map(object_state).collect();
+                    self.saved_scene = Some(Saved { state, bytes });
+                }
+                SavedResource::Geometry => {
+                    let state = self.geometry_objects().map(object_state).collect();
+                    self.saved_geometry = Some(Saved { state, bytes });
+                }
+                SavedResource::Textures => {
+                    let state = self.current_replacements();
+                    self.saved_textures = Some(Saved { state, bytes });
+                }
+            }
         }
-        if let Some(catalog) = &self.textures
-            && self.textures_changed()
-        {
-            let path = self.installation.join(&self.files.fsh);
-            let original = catalog.source();
-            let replacements = self.independent_replacements();
-            let bytes = crate::fsh_export::write(original, &replacements);
-            let result = save_resource(
-                &self.installation,
-                &path,
-                self.saved_textures.as_ref(),
-                original,
-                replacements,
-                bytes,
-            );
-            report.record(&path, &mut self.saved_textures, result);
-        }
+        self.saved_imports = self.imports.clone();
+        report.saved = paths;
         report
     }
+}
+
+fn push_prepared(
+    prepared: &mut Vec<PreparedSave>,
+    kind: SavedResource,
+    installation: &Path,
+    relative: &Path,
+    expected: Vec<u8>,
+    bytes: Result<Vec<u8>>,
+) -> Result<()> {
+    let bytes = bytes?;
+    if bytes != expected {
+        prepared.push(PreparedSave {
+            kind,
+            write: PendingWrite {
+                path: installation.join(relative),
+                expected,
+                bytes,
+            },
+        });
+    }
+    Ok(())
 }
 
 fn placement_transform(position: Position, rotation_degrees: Position) -> Result<Transform> {
@@ -947,44 +1066,6 @@ fn objects_changed<'a>(
         Some(saved) => objects.map(object_state).ne(saved.state.iter().copied()),
         None => objects.any(Object::changed),
     }
-}
-
-fn save_resource<T>(
-    installation: &Path,
-    path: &Path,
-    saved: Option<&Saved<T>>,
-    original: &[u8],
-    state: T,
-    bytes: Result<Vec<u8>>,
-) -> Result<Saved<T>> {
-    let bytes = bytes.context("Cannot serialize resource")?;
-    let destination = path
-        .canonicalize()
-        .context("Cannot open the existing resource")?;
-    ensure!(
-        destination.starts_with(installation),
-        "Resource resolves outside the active installation"
-    );
-    let parent = destination.parent().context("Invalid resource path")?;
-    let mut temporary =
-        tempfile::NamedTempFile::new_in(parent).context("Cannot create a temporary resource")?;
-    temporary
-        .write_all(&bytes)
-        .context("Cannot write the temporary resource")?;
-    temporary
-        .as_file()
-        .sync_all()
-        .context("Cannot flush the temporary resource")?;
-    let expected = saved.map_or(original, |saved| saved.bytes.as_slice());
-    let on_disk = fs::read(&destination).context("Cannot read the existing resource")?;
-    ensure!(
-        on_disk == expected,
-        "Resource changed on disk since it was opened or saved"
-    );
-    temporary
-        .persist(&destination)
-        .context("Cannot replace the existing resource")?;
-    Ok(Saved { state, bytes })
 }
 
 fn normalize_rotation(rotation: Position) -> Position {
@@ -1042,6 +1123,44 @@ mod tests {
         path
     }
 
+    fn minimal_crp() -> Vec<u8> {
+        fn level(tag: &[u8; 4], a: u32, b: u32, c: u32) -> [u8; 16] {
+            let mut entry = [0; 16];
+            entry[..4].copy_from_slice(tag);
+            entry[4..8].copy_from_slice(&a.to_le_bytes());
+            entry[8..12].copy_from_slice(&b.to_le_bytes());
+            entry[12..16].copy_from_slice(&c.to_le_bytes());
+            entry
+        }
+        fn part(index: u16, tag: &[u8; 2], a: u32, b: u32, c: u32) -> [u8; 16] {
+            let mut entry = [0; 16];
+            entry[..2].copy_from_slice(&index.to_le_bytes());
+            entry[2..4].copy_from_slice(tag);
+            entry[4..8].copy_from_slice(&a.to_le_bytes());
+            entry[8..12].copy_from_slice(&b.to_le_bytes());
+            entry[12..16].copy_from_slice(&c.to_le_bytes());
+            entry
+        }
+
+        let mut file = b"karT".to_vec();
+        file.extend(58u32.to_le_bytes());
+        file.extend(2u32.to_le_bytes());
+        file.extend(1u32.to_le_bytes());
+        file.extend(level(b"itrA", 26, 2, 2));
+        file.extend(part(0, b"tm", (76 << 8) | 3, 1, 48));
+        file.extend(level(b"esaB", 112 << 8, 0, 108));
+        file.extend(level(b"emaN", 5 << 8, 0, 204));
+
+        let mut material = vec![0; 76];
+        material[4..8].copy_from_slice(&4u32.to_le_bytes());
+        material[16..22].copy_from_slice(b"Opaque");
+        material[40..44].copy_from_slice(b"base");
+        file.extend(material);
+        file.extend([0; 112]);
+        file.extend(b"test\0");
+        file
+    }
+
     #[test]
     fn manual_and_mcp_moves_share_revision_and_history() {
         let source = tempfile::tempdir().unwrap();
@@ -1090,6 +1209,115 @@ mod tests {
         document.undo();
         document.move_selected([5.0, 2.0, 3.0]).unwrap();
         assert!(!document.can_redo());
+    }
+
+    #[test]
+    fn imported_assets_and_textures_save_in_place_and_undo_removes_them() {
+        use crate::{
+            object_import::{Bindings, Prepared, fsh_names},
+            objects::MeshKey,
+            textures::test_support::{archive, catalog, encode_png},
+        };
+
+        const SCENE: &str =
+            "GEOM_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\n0 1213419078 0 0 -1 1 1 100\nProp";
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let crp = minimal_crp();
+        let original_fsh = archive();
+        let geometry = write_resource(&document.installation, &document.files.geometry, &crp);
+        let fsh = write_resource(&document.installation, &document.files.fsh, &original_fsh);
+        let scene = write_resource(
+            &document.installation,
+            document.files.object_scene.as_deref().unwrap(),
+            SCENE.as_bytes(),
+        );
+        let mut objects = Vec::new();
+        crate::objects::read_scn(SCENE.as_bytes(), &mut objects).unwrap();
+        document.load_objects(objects, Some(SCENE.as_bytes().to_vec()), crp.clone());
+        document.load_assets(vec![LibraryAsset {
+            tag: 1213419078,
+            name: "fixture".into(),
+            fourcc: "FNSH".into(),
+        }]);
+        document.load_textures(catalog());
+
+        let glb = crate::object_import::tests::fixture(|_, _| {});
+        let prepared = Arc::new(Prepared::new(&glb).unwrap());
+        let document_id = document.id.to_string();
+        let (asset, placement) = document
+            .import_object(
+                &document_id,
+                0,
+                &prepared,
+                &Bindings::new(),
+                [4.0, 5.0, 6.0],
+                [0.0; 3],
+            )
+            .unwrap();
+        let tag = asset.tag;
+        assert!(document.has_unsaved_changes());
+
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [scene.clone(), geometry.clone(), fsh.clone()]);
+        assert!(!document.has_unsaved_changes());
+        let saved_crp = fs::read(&geometry).unwrap();
+        let saved_fsh = fs::read(&fsh).unwrap();
+        let saved_scene = fs::read(&scene).unwrap();
+        let crp = nfs_formats::crp::Crp::parse(&saved_crp).unwrap();
+        assert_eq!(crp.articles(&saved_crp).unwrap().len(), 2);
+        let names = fsh_names(&saved_fsh).unwrap();
+        assert!(names.contains(b"i000"));
+        let mut placements = Vec::new();
+        crate::objects::read_scn(&saved_scene, &mut placements).unwrap();
+        assert!(
+            placements
+                .iter()
+                .any(|object| object.id == placement && object.source == MeshKey::Scn(tag))
+        );
+
+        let texture = document
+            .object_textures(placement)
+            .unwrap()
+            .first()
+            .unwrap()
+            .name
+            .to_owned();
+        document
+            .replace_texture(&texture, &encode_png(1, 1, [10, 20, 30, 255]))
+            .unwrap();
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [fsh.clone()]);
+        let replaced_fsh = fs::read(&fsh).unwrap();
+        assert_ne!(replaced_fsh, saved_fsh);
+        document.undo();
+        assert_eq!(document.save_changes().saved, [fsh.clone()]);
+        assert_eq!(fs::read(&fsh).unwrap(), saved_fsh);
+
+        document.undo();
+        assert!(document.has_unsaved_changes());
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [scene.clone(), geometry.clone(), fsh.clone()]);
+        assert_eq!(fs::read(&geometry).unwrap(), minimal_crp());
+        assert_eq!(fs::read(&fsh).unwrap(), original_fsh);
+        assert_eq!(fs::read(&scene).unwrap(), SCENE.as_bytes());
+
+        document.redo();
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [scene.clone(), geometry.clone(), fsh.clone()]);
+        assert_eq!(fs::read(&geometry).unwrap(), saved_crp);
+        assert_eq!(fs::read(&fsh).unwrap(), saved_fsh);
+        assert_eq!(fs::read(&scene).unwrap(), saved_scene);
+
+        document.redo();
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [fsh.clone()]);
+        assert_eq!(fs::read(&fsh).unwrap(), replaced_fsh);
     }
 
     #[test]
@@ -1171,7 +1399,7 @@ mod tests {
     }
 
     #[test]
-    fn fsh_conflict_preserves_external_bytes_and_retries_only_the_failed_file() {
+    fn fsh_conflict_preserves_external_bytes_and_retries_the_whole_transaction() {
         use crate::textures::test_support::{archive, catalog, encode_png};
 
         let source = tempfile::tempdir().unwrap();
@@ -1192,30 +1420,35 @@ mod tests {
         fs::write(&fsh, b"external edit").unwrap();
 
         let report = document.save_changes();
-        assert_eq!(report.saved, [camera.as_path()]);
+        assert!(report.saved.is_empty());
         assert_eq!(report.failed.len(), 1);
         assert!(report.failed[0].contains("Coastal.FSH"));
         assert!(report.failed[0].contains("Resource changed on disk"));
         assert_eq!(fs::read(&fsh).unwrap(), b"external edit");
+        assert_eq!(fs::read(&camera).unwrap(), SOURCE.as_bytes());
         assert!(document.has_unsaved_changes());
 
         fs::write(&fsh, &original).unwrap();
         let report = document.save_changes();
         assert!(report.failed.is_empty(), "{:?}", report.failed);
-        assert_eq!(report.saved, [fsh.as_path()]);
+        assert_eq!(report.saved, [camera.as_path(), fsh.as_path()]);
+        assert_eq!(
+            fs::read(&camera).unwrap(),
+            SOURCE.replacen("1.000", "12.25", 1).as_bytes()
+        );
         let saved = fs::read(&fsh).unwrap();
         assert_ne!(saved, original);
         assert!(!document.has_unsaved_changes());
 
         document.undo();
-        fs::write(&fsh, &original).unwrap();
-        let report = document.save_changes();
-        assert!(report.saved.is_empty());
-        assert!(report.failed[0].contains("Resource changed on disk"));
         assert!(document.has_unsaved_changes());
-        fs::write(&fsh, saved).unwrap();
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [fsh.as_path()]);
+        assert_eq!(fs::read(&fsh).unwrap(), original);
+        document.redo();
         assert_eq!(document.save_changes().saved, [fsh.as_path()]);
-        assert_eq!(fs::read(fsh).unwrap(), original);
+        assert_eq!(fs::read(&fsh).unwrap(), saved);
     }
 
     #[cfg(windows)]
@@ -1293,14 +1526,15 @@ mod tests {
         let expected = format!("{SOURCE}\r\n\r\n{}", FIRST.replace("1.000", "4"));
         fs::write(&scene, b"external change").unwrap();
         let report = document.save_changes();
-        assert_eq!(report.saved, [camera.as_path()]);
+        assert!(report.saved.is_empty());
         assert_eq!(report.failed.len(), 1);
         assert!(report.failed[0].contains("changed on disk"));
         assert_eq!(fs::read(&scene).unwrap(), b"external change");
+        assert_eq!(fs::read(&camera).unwrap(), SOURCE.as_bytes());
         assert!(document.has_unsaved_changes());
         fs::write(&scene, &original).unwrap();
         let report = document.save_changes();
-        assert_eq!(report.saved, [scene.as_path()]);
+        assert_eq!(report.saved, [camera.as_path(), scene.as_path()]);
         assert!(report.failed.is_empty());
         assert_eq!(fs::read_to_string(&scene).unwrap(), expected);
         assert!(!document.has_unsaved_changes());
@@ -1402,6 +1636,56 @@ mod tests {
         assert_eq!(std::fs::read(&scene).unwrap(), SCENE.as_bytes());
         document.redo();
         assert_eq!(document.save_changes().saved, [scene.as_path()]);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Alps copy and an on-disk GLB fixture; modifies the given installation"]
+    fn installed_alps_import_save_in_place() {
+        use crate::{import::Installation, object_import::Prepared, objects::MeshKey};
+
+        let installation = std::env::var_os("TRACK_EDITOR_TEST_INSTALLATION").unwrap();
+        let fixture = std::env::var_os("TRACK_EDITOR_TEST_GLB").unwrap();
+        let track = Installation::discover(Path::new(&installation))
+            .unwrap()
+            .load("alps")
+            .unwrap();
+        let mut document = Document::new(
+            track.root.clone(),
+            track.files.clone(),
+            track.camera_bytes,
+            &track.scene,
+        )
+        .unwrap();
+        document.load_objects(track.objects, track.object_scene, track.track_geometry);
+        document.load_assets(track.assets);
+        document.load_textures(track.texture_catalog);
+
+        let prepared = Arc::new(Prepared::new(&fs::read(fixture).unwrap()).unwrap());
+        let document_id = document.id.to_string();
+        let (asset, _placement) = document
+            .import_object(
+                &document_id,
+                0,
+                &prepared,
+                &Bindings::new(),
+                [-146.6, 0.3, 224.9],
+                [0.0; 3],
+            )
+            .unwrap();
+        let tag = asset.tag;
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved.len(), 3, "{:?}", report.saved);
+
+        let reopened = Installation::discover(Path::new(&installation))
+            .unwrap()
+            .load("alps")
+            .unwrap();
+        assert!(reopened.imported_tags.contains(&tag));
+        assert!(reopened.objects.iter().any(|object| {
+            object.source == MeshKey::Scn(tag) && object.transform.position == [-146.6, 0.3, 224.9]
+        }));
+        assert!(!document.has_unsaved_changes());
     }
 
     #[test]

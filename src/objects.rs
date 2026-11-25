@@ -56,8 +56,6 @@ pub struct Object {
     #[serde(skip)]
     pub created: bool,
     #[serde(skip)]
-    pub staged_only: bool,
-    #[serde(skip)]
     created_name: Option<String>,
     #[serde(skip)]
     original: Transform,
@@ -92,7 +90,6 @@ impl Object {
             transform,
             deleted: false,
             created: true,
-            staged_only: false,
             created_name: Some(record_name),
             original: transform,
             basis: Mat4::IDENTITY,
@@ -226,7 +223,6 @@ pub fn read_scn(source: &[u8], objects: &mut Vec<Object>) -> Result<()> {
             transform: original,
             deleted: false,
             created: false,
-            staged_only: false,
             created_name: None,
             original,
             basis: scn_transform(record),
@@ -286,7 +282,6 @@ pub fn read_crp(
             transform: original,
             deleted: false,
             created: false,
-            staged_only: false,
             created_name: None,
             original,
             basis: mesh.transform,
@@ -297,6 +292,7 @@ pub fn read_crp(
     Ok(())
 }
 
+#[cfg(test)]
 pub fn write_scn(source: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
     write_scn_objects(source, objects.iter())
 }
@@ -366,13 +362,13 @@ pub fn write_scn_objects<'a>(
     let mut parsed = Scene::parse(std::str::from_utf8(&output)?)?.elements;
     ensure!(
         parsed.len() == expected.len(),
-        "Staged scene has the wrong number of elements"
+        "Saved scene has the wrong number of elements"
     );
     for (element, expected) in parsed.iter_mut().zip(expected) {
         element.line = expected.line;
         ensure!(
             *element == expected,
-            "A staged scene element did not round-trip: expected {expected:?}, found {element:?}"
+            "A saved scene element did not round-trip: expected {expected:?}, found {element:?}"
         );
     }
     Ok(output)

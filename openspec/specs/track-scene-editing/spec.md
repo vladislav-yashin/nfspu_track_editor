@@ -295,14 +295,26 @@ The editor SHALL surface the active track and provide direct access to track ope
 
 ### Requirement: Save changed track resources in place
 
-The editor SHALL save changes to the active track's camera, forward scene, geometry, and texture resources that are independent of pending static model imports in one action at their existing paths in the installation from which the track was opened. The editor SHALL compare the current state eligible for in-place saving with each resource's last successfully saved state, using the loaded state until the first save.
+The editor SHALL save the active track's camera, forward scene, geometry, texture, and imported-asset changes at their existing paths in the installation from which the track was opened. It SHALL prepare and validate every changed resource, compare it with the state on disk, and publish all changed resources or none.
 
 #### Scenario: Save edits across resource types
 
-- **WHEN** the user invokes Save changes after committing camera, forward scene, track geometry, or texture edits through the UI or MCP
-- **THEN** the editor writes each changed resource under its existing filename in the active track's installation without asking for a destination
+- **WHEN** the user invokes Save changes after committing camera, forward scene, track geometry, texture, or import edits through the UI or MCP
+- **THEN** the editor prepares the changed camera scene, forward scene, CRP, and FSH together and writes each changed resource under its existing filename in the active track's installation without asking for a destination
 - **AND** the editor reports the saved files and leaves unchanged resources untouched
 - **AND** a track without a forward scene can save its camera scene, geometry, and FSH
+
+#### Scenario: Save imported objects
+
+- **WHEN** the user invokes Save changes while a static model import and its first placement are pending
+- **THEN** the editor writes the new library article, material and texture entries, and forward scene placement in the same transaction
+- **AND** the imported object is available after reopening the track without using Stage track
+- **AND** the document reports no pending imported changes after a successful save
+
+#### Scenario: Save after an imported object is saved
+
+- **WHEN** the user saves an imported object and later commits an unrelated camera or object edit
+- **THEN** Save changes preserves the previously imported article, textures, and placement while writing the later edit
 
 #### Scenario: Browse another installation with a track open
 
@@ -324,12 +336,12 @@ The editor SHALL save changes to the active track's camera, forward scene, geome
 
 - **WHEN** the user undoes or redoes an edit after saving
 - **THEN** the save action reflects any resulting differences from the files last saved
-- **AND** invoking Save changes persists those differences, including restoration of the originally loaded state
+- **AND** invoking Save changes persists those differences, including restoration of the originally loaded state or removal of an imported asset
 
 #### Scenario: Save scene edits with texture replacements pending
 
 - **WHEN** the user invokes Save changes with both scene edits and pending texture replacements
-- **THEN** the editor saves the changed scene files and the FSH in the same action
+- **THEN** the editor saves the changed scene files and the FSH in the same transaction
 - **AND** the new texture state remains available for staged export
 
 #### Scenario: Save a shared texture replacement
@@ -347,23 +359,31 @@ The editor SHALL save changes to the active track's camera, forward scene, geome
 #### Scenario: Save unrelated edits while an import is pending
 
 - **WHEN** the user invokes in-place saving with both independent and pending import-dependent edits
-- **THEN** the editor saves the independent edits
-- **AND** the editor reports the import-dependent edits as available for staging
+- **THEN** the editor saves both classes of change in one transaction
+- **AND** the editor reports the imported edits as saved rather than as available only for staging
 
 ### Requirement: Preserve track resources on save failure
 
-The editor SHALL replace each changed file only after preparing its complete replacement. The editor SHALL report failures and keep unsuccessful changes available for retry.
+The editor SHALL publish all changed resources in one transaction. It SHALL reject the save before writing if any changed resource conflicts with the file on disk, and SHALL restore every replaced resource if publication fails.
 
 #### Scenario: A resource cannot be replaced
 
-- **WHEN** preparation or replacement of a track resource fails
-- **THEN** the editor reports the affected file and leaves its previous complete contents intact
-- **AND** if another file was already saved, the editor reports that result and excludes that file from a retry while its contents still match the document
+- **WHEN** preparation or replacement of any changed track resource fails
+- **THEN** the editor reports the affected file and leaves every previous complete resource intact
+- **AND** no changed file is reported as saved
+- **AND** the editor keeps the changes available for retry
 
 #### Scenario: The file on disk changed outside the editor
 
 - **WHEN** a changed resource on disk differs from the version the editor loaded or last saved
-- **THEN** the editor reports the conflict and preserves the file on disk
+- **THEN** the editor reports the conflict, writes no resource in the transaction, and preserves the file on disk
+- **AND** the same conflict repeats until the external file or the in-memory change is resolved
+
+#### Scenario: Publication fails after replacing one file
+
+- **WHEN** one resource has already been replaced and replacing a later resource fails
+- **THEN** the editor restores the previously replaced resource from its backup
+- **AND** the editor reports that the installation was left unchanged
 
 ### Requirement: Replace a shared track texture from the object inspector
 
@@ -607,7 +627,7 @@ The editor SHALL import one reusable library asset and create its first decorati
 
 ### Requirement: Stage imported objects as a complete track snapshot
 
-The editor SHALL export import-dependent CRP, FSH, and forward SCN edits as one validated snapshot outside the source installation. In-place saving SHALL exclude pending imports and edits that depend on them.
+The editor SHALL export the current CRP, FSH, and forward SCN state, including imported assets and their placements, as one validated snapshot outside the source installation. Staging SHALL remain available independently of in-place saving and SHALL NOT mark pending changes as saved.
 
 #### Scenario: Export and reopen a staged import
 
@@ -624,3 +644,38 @@ The editor SHALL export import-dependent CRP, FSH, and forward SCN edits as one 
 
 - **WHEN** the user undoes an import and exports a new snapshot
 - **THEN** the new snapshot reflects the current document, and the previously exported snapshot still contains the imported asset
+
+#### Scenario: Stage before saving in place
+
+- **WHEN** the user stages pending imported changes without invoking Save changes
+- **THEN** the staged snapshot contains those changes and the document still reports them as unsaved
+- **AND** Save changes remains available
+
+#### Scenario: Stage after saving in place
+
+- **WHEN** the user saves imported changes in place and then stages the track
+- **THEN** the snapshot contains the same current resources and the source installation is not changed by staging
+- **AND** the document remains saved after staging
+
+### Requirement: Recover an interrupted save
+
+The editor SHALL keep a durable save journal and backups until a save transaction completes. On opening a track, it SHALL restore the previous complete resource set if an interrupted transaction is found and report that recovery.
+
+#### Scenario: Recover after an interrupted save
+
+- **WHEN** the editor starts with a save journal left by an interrupted transaction
+- **THEN** it restores each backed-up resource over the partially published state before reading the track
+- **AND** it reports that the previous complete resources were restored
+- **AND** the track opens from a state that was complete before the interrupted save
+
+#### Scenario: Complete a successful save
+
+- **WHEN** every changed resource is published successfully
+- **THEN** the editor removes the journal and backups before reporting success
+- **AND** reopening the track finds no recovery work
+
+#### Scenario: Recovery cannot complete
+
+- **WHEN** restoring a backed-up resource fails
+- **THEN** the editor reports the affected file and refuses to open the track
+- **AND** it preserves the journal, backups, and current files for manual recovery

@@ -966,7 +966,15 @@ mod tests {
             .unwrap()
             .id;
         let report = document.save_changes();
-        assert!(report.imports_pending && report.saved.is_empty() && report.failed.is_empty());
+        let scene_path = isolated_root.join(&original[2].0);
+        let geometry_path = isolated_root.join(&original[0].0);
+        let fsh_path = isolated_root.join(&original[1].0);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(
+            report.saved,
+            [scene_path.clone(), geometry_path.clone(), fsh_path.clone()]
+        );
+        assert!(!document.has_unsaved_changes());
         let textures_only = document.export_textures(Path::new(&staging)).unwrap();
         assert_eq!(fs::read(textures_only).unwrap(), original[1].1);
         assert!(document.stage_track(isolated.path()).is_err());
@@ -984,13 +992,12 @@ mod tests {
             .create_object(stock_tag, [1.0, 2.0, 3.0], [0.0; 3])
             .unwrap();
         let report = document.save_changes();
-        let scene_path = isolated_root.join(&original[2].0);
         assert_eq!(report.saved, [scene_path.clone()], "{:?}", report.failed);
-        assert!(report.imports_pending && report.failed.is_empty());
+        assert!(report.failed.is_empty());
         let mut placements = Vec::new();
         crate::objects::read_scn(&fs::read(scene_path).unwrap(), &mut placements).unwrap();
         assert!(
-            !placements
+            placements
                 .iter()
                 .any(|object| object.source == MeshKey::Scn(tag))
         );

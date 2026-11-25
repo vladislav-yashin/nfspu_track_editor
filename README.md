@@ -10,7 +10,7 @@ Use Rust 1.95 or later, a working Windows Rust linker toolchain, and a graphics 
 cargo run --locked
 ```
 
-Choose **Track… → Open installation…** and select the game folder containing `GameData`. The editor opens the first track in sorted order; use **Track…** to switch to another track. The header shows the loaded track. Use **Save changes** before switching tracks to keep your edits.
+Choose **Track… → Open installation…** and select the game folder containing `GameData`. The editor opens the first track in sorted order; use **Track…** to switch to another track. The header shows the loaded track. Use **Save changes** before switching tracks to keep your edits. Saving writes only the active track's installation; verify staged exports on a separate copy.
 
 List track IDs or inspect a particular track from a terminal.
 
@@ -32,7 +32,7 @@ cargo test --locked installed_alps_resources_save_round_trip -- --ignored
 
 1. Switch the **Scene** panel to **Cameras** and select a camera from the list or viewport. Use **Focus** above the viewport to center the view. With the pointer over the viewport, hold **W/S** to move along the view direction or **A/D** to strafe. Hold the right mouse button and move the mouse to look around.
 2. Enter the X, Y, and Z coordinates in the **Inspector** and select **Apply position**. In a narrow window, use **Inspector** above the viewport to open the fields and **Close** to give the space back to the scene. Use **Undo** and **Redo** for both manual and MCP edits.
-3. Choose **Save changes** to overwrite the edited files under `GameData/Track` in the installation from which you opened the active track. The editor keeps the original filenames and skips unchanged files. The status bar lists saved files and any failures. Undo and Redo remain available after saving, and you can save a reverted edit.
+3. Choose **Save changes** to overwrite the edited files under `GameData/Track` in the installation from which you opened the active track. All changed resources are written as one transaction: if preparation or replacement of any file fails, the editor restores the previous files or leaves a recovery journal for the next open. The editor keeps the original filenames and skips unchanged files. The status bar lists saved files and any failures. Undo and Redo remain available after saving, and you can save a reverted edit. If the editor is interrupted during a save, it restores the previous complete resources before opening that track.
 
 The viewport uses the track's installed textures for the road, terrain, and scenery. Surfaces without a usable texture are shaded. If a texture reference cannot be resolved, open **Texture warnings** in the status bar to see the affected names.
 
@@ -56,7 +56,7 @@ An edit starts when you grab a visible handle. Move at least four pixels to acti
 - **Apply rotation** sets the offset from the imported orientation, in degrees around the world X, Y, and Z axes in that order. Enter zero for all three axes to restore the imported orientation.
 - **Delete object…** removes the placement or drawable track article after confirmation. **Undo** and **Redo** apply to UI and MCP edits.
 
-The same **Save changes** button saves edits to the forward scene (`<track-id>_fstart.scn`) and track geometry (`<track-id>.crp`) along with camera edits. New placements are appended as GEOM records in the forward scene; Undo followed by **Save changes** removes the added record. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid.
+The same **Save changes** button saves edits to the forward scene (`<track-id>_fstart.scn`) and track geometry (`<track-id>.crp`) along with camera edits and texture changes. New placements are appended as GEOM records in the forward scene; Undo followed by **Save changes** removes the added record. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid. A save is all-or-nothing across every changed file.
 
 ### Import static scenery
 
@@ -64,7 +64,7 @@ In **Objects**, choose **Import GLB…** and open a self-contained glTF 2.0 bina
 
 Use one default or sole scene with static triangles and opaque materials. The importer bakes node transforms, supports UV set 0 for base color, and accepts clamp or repeat addressing. Base-color images must be embedded PNG or grayscale or RGB JPEG. Import accepts GLBs up to 8 MiB, images up to 1024 pixels per side, up to 32 MiB of decoded mip data, and up to 262,144 source vertices and 786,432 triangle corners across the placed model. The preview reports omitted material channels. Imported props are decorative.
 
-Choose **Stage track…** to publish a fresh snapshot containing the current CRP, FSH, and forward SCN at their game-relative paths. Select a staging folder outside the source installation. Overlay the snapshot on a separate copy of the game data to verify it. **Save changes** handles independent edits. Use **Stage track…** for imported assets, their placements, and their new textures. Each snapshot reflects the current document and remains available after later edits or Undo.
+Choose **Save changes** to write the imported library article, its texture entries, and its placements to the active installation together with any other changed resources. The import is saved atomically: if any file cannot be replaced, the editor restores the previous files or leaves a recovery journal for the next open. **Stage track…** remains available for publishing a fresh snapshot containing the current CRP, FSH, and forward SCN at their game-relative paths. Select a staging folder outside the source installation and overlay the snapshot on a separate copy of the game data to verify it. Staging does not mark pending changes as saved, and each snapshot remains available after later edits or Undo.
 
 ### Replace shared track textures
 
@@ -74,7 +74,7 @@ Choose **Replace PNG…** for an entry in the track's FSH. Use a single-image PN
 
 The inspector shows the current dimensions, and the replacement appears on every surface that uses the entry. **Undo** and **Redo** work for replacements made in the editor or through MCP.
 
-Choose **Save changes** to write the edited FSH to `GameData/Track` in the installation from which you opened the track. If the FSH changed on disk since it was opened or last saved, the editor reports the conflict and keeps the edit in memory. To restore a previous texture on disk, use **Undo** and then **Save changes**.
+Choose **Save changes** to write the edited FSH to `GameData/Track` in the installation from which you opened the track. If any changed resource changed on disk since it was opened or last saved, the editor reports the conflict, writes nothing, and keeps the edit in memory. To restore a previous texture on disk, use **Undo** and then **Save changes**.
 
 Choose **Export textures…** to create a separate snapshot outside the source installation. Each export includes the current FSH at its original relative path. You can save a staged edit in place or export an edit after saving it.
 
@@ -163,7 +163,7 @@ Send the same model to `import_object` with the document and revision from inspe
 }
 ```
 
-The result includes `asset_tag`, `placement_id`, the new `revision`, and conversion `diagnostics`. Invalid input returns `invalid_import` with a message. A stale document or revision returns `conflict`. Use **Stage track…** in the editor to export the imported resources together.
+The result includes `asset_tag`, `placement_id`, the new `revision`, and conversion `diagnostics`. Invalid input returns `invalid_import` with a message. A stale document or revision returns `conflict`. Use **Save changes** in the editor to write the imported resources to the active installation in one transaction, or **Stage track…** to export a separate snapshot.
 
 ## Verify a scene in OpenUnleashed
 

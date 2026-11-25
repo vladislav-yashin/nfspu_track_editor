@@ -476,6 +476,7 @@ impl Editor {
         let outcome = (|| {
             let gl = gl.context("OpenGL is required for the track viewport")?;
             let track = installation.load(id)?;
+            let recovered = track.recovered;
             let mut document =
                 Document::new(track.root, track.files, track.camera_bytes, &track.scene)?;
             document.load_objects(track.objects, track.object_scene, track.track_geometry);
@@ -509,7 +510,12 @@ impl Editor {
             self.delete_request = None;
             self.object_filter.clear();
             self.reveal_selection = false;
-            Ok(format!("{count} cameras · {objects} objects"))
+            let recovery = if recovered {
+                " · restored an interrupted save"
+            } else {
+                ""
+            };
+            Ok(format!("{count} cameras · {objects} objects{recovery}"))
         })();
         self.report(outcome);
     }
@@ -610,7 +616,9 @@ impl Editor {
                             can_save,
                             egui::Button::new(RichText::new("Save changes").strong()),
                         )
-                        .on_hover_text("Save edited files to the active track's game installation")
+                        .on_hover_text(
+                            "Save all changed track resources to the active installation atomically",
+                        )
                         .clicked();
                     let export = ui
                         .add_enabled(can_export, egui::Button::new("Export textures…"))
@@ -647,9 +655,6 @@ impl Editor {
                             .iter()
                             .map(|error| format!("Save failed · {error}")),
                     );
-                    if report.imports_pending {
-                        messages.push("Imported objects are available under Stage track".into());
-                    }
                     let status = messages.join(" · ");
                     self.report(if !report.failed.is_empty() {
                         Err(anyhow::anyhow!("{status}"))
