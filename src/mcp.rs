@@ -1,9 +1,17 @@
 use crate::{
     document::{Document, EditConflict, MoveRequest, ObjectEdit, Position},
+    object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     textures::MAX_PNG_BYTES,
 };
 use anyhow::{Context, Result, ensure};
-use axum::Router;
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::Request,
+    http::{Method, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use eframe::egui;
 use rmcp::{
@@ -84,6 +92,52 @@ struct ReplaceTextureRequest {
     texture_name: String,
     /// Standard Base64 encoding of a single PNG of up to 1 MiB.
     png_base64: String,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct InspectObjectImportRequest {
+    /// Standard Base64 of a self-contained GLB of up to 8 MiB.
+    glb_base64: String,
+    /// Optional material slot to exact FSH texture name.
+    #[serde(default)]
+    texture_bindings: Bindings,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ImportObjectRequest {
+    document_id: String,
+    expected_revision: u64,
+    position: Position,
+    #[serde(default)]
+    rotation_degrees: Position,
+    #[serde(flatten)]
+    model: InspectObjectImportRequest,
+}
+
+const MAX_BASE64_GLB: usize = MAX_GLB_BYTES.div_ceil(3) * 4;
+const MAX_MCP_BODY: usize = MAX_BASE64_GLB + 64 * 1024;
+
+fn prepare_glb(base64: &str) -> Result<Arc<Prepared>> {
+    ensure!(base64.len() <= MAX_BASE64_GLB, "GLB exceeds 8 MiB");
+    let bytes = STANDARD.decode(base64).context("Invalid Base64 GLB")?;
+    Ok(Arc::new(Prepared::new(&bytes)?))
+}
+
+async fn limit_mcp_body(request: Request, next: Next) -> Response {
+    if request.method() != Method::POST {
+        return next.run(request).await;
+    }
+    let (parts, body) = request.into_parts();
+    match to_bytes(body, MAX_MCP_BODY).await {
+        Ok(body) => next.run(Request::from_parts(parts, Body::from(body))).await,
+        Err(_) => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "MCP request exceeds the body limit",
+        )
+            .into_response(),
+    }
 }
 
 fn texture_error(error: anyhow::Error, code: &str) -> CallToolResult {
@@ -215,6 +269,92 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "Inspect a self-contained GLB and optional material texture bindings without changing the active track."
+    )]
+    fn inspect_object_import(
+        &self,
+        Parameters(request): Parameters<InspectObjectImportRequest>,
+    ) -> CallToolResult {
+        let result = (|| {
+            let document_id = {
+                let active = self.document.lock().expect("editor state");
+                let document = active.as_ref().context("No track is open")?;
+                Document::context(Some(document)).document_id.unwrap()
+            };
+            let prepared = prepare_glb(&request.glb_base64)?;
+            let active = self.document.lock().expect("editor state");
+            let document = active.as_ref().ok_or(EditConflict)?;
+            document.check_document(&document_id)?;
+            document.check_import(&prepared, &request.texture_bindings)?;
+            let model = &prepared.model;
+            let materials: Vec<_> = model.materials.values().map(|material| json!({
+                "slot": material.slot,
+                "name": material.name,
+                "base_color": material.base_color,
+                "texture": request.texture_bindings.get(&material.slot).map_or_else(
+                    || material.image.map_or(json!({"source":"base_color"}), |index| json!({"source":"embedded","image":index})),
+                    |name| json!({"source":"track","name": name}),
+                ),
+            })).collect();
+            Ok(json!({
+                "document_id": document_id,
+                "revision": document.revision(),
+                "name": model.name,
+                "dimensions": (model.max - model.min).to_array(),
+                "pivot": [0.0, 0.0, 0.0],
+                "materials": materials,
+                "compatible_textures": document.import_bindings(),
+                "diagnostics": model.diagnostics,
+            }))
+        })();
+        match result {
+            Ok(result) => CallToolResult::structured(result),
+            Err(error) => texture_error(error, "invalid_import"),
+        }
+    }
+
+    #[tool(
+        description = "Import and place a self-contained GLB as one decorative library asset using the active document ID and expected revision."
+    )]
+    fn import_object(
+        &self,
+        Parameters(request): Parameters<ImportObjectRequest>,
+    ) -> CallToolResult {
+        let result = (|| {
+            {
+                let active = self.document.lock().expect("editor state");
+                active
+                    .as_ref()
+                    .ok_or(EditConflict)?
+                    .check_revision(&request.document_id, request.expected_revision)?;
+            }
+            let prepared = prepare_glb(&request.model.glb_base64)?;
+            let mut active = self.document.lock().expect("editor state");
+            let document = active.as_mut().ok_or(EditConflict)?;
+            let (asset, placement_id) = document.import_object(
+                &request.document_id,
+                request.expected_revision,
+                &prepared,
+                &request.model.texture_bindings,
+                request.position,
+                request.rotation_degrees,
+            )?;
+            let asset_tag = asset.tag;
+            self.ui.request_repaint();
+            Ok(json!({
+                "asset_tag": asset_tag,
+                "placement_id": placement_id,
+                "revision": document.revision(),
+                "diagnostics": prepared.model.diagnostics,
+            }))
+        })();
+        match result {
+            Ok(result) => CallToolResult::structured(result),
+            Err(error) => texture_error(error, "invalid_import"),
+        }
+    }
+
+    #[tool(
         description = "List replaceable track FSH textures on an object using its ID and document ID from list_objects."
     )]
     fn list_object_textures(
@@ -338,7 +478,9 @@ impl Endpoint {
             Arc::new(LocalSessionManager::default()),
             config,
         );
-        let router = Router::new().nest_service("/mcp", service);
+        let router = Router::new()
+            .nest_service("/mcp", service)
+            .layer(middleware::from_fn(limit_mcp_body));
         let listener = {
             let _runtime = runtime.enter();
             tokio::net::TcpListener::from_std(listener)?
@@ -709,6 +851,186 @@ mod tests {
             document.object(1).unwrap().transform.position,
             [10.0, 20.0, 30.0]
         );
+    }
+
+    #[test]
+    #[ignore = "requires isolated Alps game data and an on-disk GLB fixture"]
+    fn installed_alps_import_through_mcp() {
+        use crate::{import::Installation, object_import::fsh_names, objects::MeshKey};
+        use std::{fs, path::Path};
+
+        let installation = std::env::var_os("TRACK_EDITOR_TEST_INSTALLATION").unwrap();
+        let fixture = std::env::var_os("TRACK_EDITOR_TEST_GLB").unwrap();
+        let staging = std::env::var_os("TRACK_EDITOR_IMPORT_STAGE").unwrap();
+        let glb_base64 = STANDARD.encode(fs::read(&fixture).unwrap());
+        let installation = Installation::discover(Path::new(&installation)).unwrap();
+        let track = installation.load("alps").unwrap();
+        let files = track.files.clone();
+        let original = [
+            files.geometry.clone(),
+            files.fsh.clone(),
+            files.object_scene.clone().unwrap(),
+        ]
+        .map(|path| {
+            (
+                path.clone(),
+                fs::read(installation.root.join(path)).unwrap(),
+            )
+        });
+        let isolated = tempfile::tempdir().unwrap();
+        for (relative, bytes) in &original {
+            let path = isolated.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let isolated_root = isolated.path().canonicalize().unwrap();
+        let mut document = Document::new(
+            isolated_root.clone(),
+            track.files,
+            track.camera_bytes,
+            &track.scene,
+        )
+        .unwrap();
+        document.load_objects(track.objects, track.object_scene, track.track_geometry);
+        document.load_assets(track.assets);
+        document.load_textures(track.texture_catalog);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]["structuredContent"]
+                .clone()
+        };
+        let baseline = tool(2, "get_editor_context", json!({}));
+        assert_eq!(
+            tool(3, "inspect_object_import", json!({"glb_base64":"bad!"}))["code"],
+            "invalid_import"
+        );
+        let inspected = tool(4, "inspect_object_import", json!({"glb_base64":glb_base64}));
+        assert_eq!(inspected["revision"], baseline["revision"]);
+        assert_eq!(inspected["pivot"], json!([0.0, 0.0, 0.0]));
+        assert_eq!(
+            tool(
+                5,
+                "inspect_object_import",
+                json!({"glb_base64":glb_base64, "texture_bindings":{"1":"NONE"}})
+            )["code"],
+            "invalid_import"
+        );
+        {
+            let current = shared.lock().unwrap();
+            assert!(!current.as_ref().unwrap().can_undo());
+        }
+        let request = json!({
+            "document_id": inspected["document_id"], "expected_revision": inspected["revision"],
+            "position": [-146.6, 0.3, 224.9], "glb_base64": glb_base64,
+        });
+        let imported = tool(6, "import_object", request.clone());
+        assert_eq!(imported["revision"], 1, "{imported:#}");
+        assert_eq!(tool(7, "import_object", request)["code"], "conflict");
+        let tag = imported["asset_tag"].as_u64().unwrap() as u32;
+        let id = imported["placement_id"].as_u64().unwrap() as usize;
+        let listed = tool(8, "list_track_assets", json!({}));
+        assert!(
+            listed["assets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|asset| asset["tag"] == tag)
+        );
+        let textures = tool(
+            9,
+            "list_object_textures",
+            json!({"document_id": baseline["document_id"], "object_id": id}),
+        );
+        let texture_names: Vec<_> = textures["textures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert!(!texture_names.is_empty());
+        let mut guard = shared.lock().unwrap();
+        let document = guard.as_mut().unwrap();
+        assert_eq!(document.object(id).unwrap().source, MeshKey::Scn(tag));
+        let snapshot = document.stage_track(Path::new(&staging)).unwrap();
+        println!("MCP snapshot {}", snapshot.display());
+        let second_id = document
+            .create_object(tag, [-146.0, 0.3, 227.7], [0.0; 3])
+            .unwrap()
+            .object
+            .unwrap()
+            .id;
+        let report = document.save_changes();
+        assert!(report.imports_pending && report.saved.is_empty() && report.failed.is_empty());
+        let textures_only = document.export_textures(Path::new(&staging)).unwrap();
+        assert_eq!(fs::read(textures_only).unwrap(), original[1].1);
+        assert!(document.stage_track(isolated.path()).is_err());
+        let blocked = tempfile::NamedTempFile::new_in(&staging).unwrap();
+        let entry_count = fs::read_dir(&staging).unwrap().count();
+        assert!(document.stage_track(blocked.path()).is_err());
+        assert_eq!(fs::read_dir(&staging).unwrap().count(), entry_count);
+        let stock_tag = document
+            .assets()
+            .iter()
+            .find(|asset| asset.tag != tag)
+            .unwrap()
+            .tag;
+        document
+            .create_object(stock_tag, [1.0, 2.0, 3.0], [0.0; 3])
+            .unwrap();
+        let report = document.save_changes();
+        let scene_path = isolated_root.join(&original[2].0);
+        assert_eq!(report.saved, [scene_path.clone()], "{:?}", report.failed);
+        assert!(report.imports_pending && report.failed.is_empty());
+        let mut placements = Vec::new();
+        crate::objects::read_scn(&fs::read(scene_path).unwrap(), &mut placements).unwrap();
+        assert!(
+            !placements
+                .iter()
+                .any(|object| object.source == MeshKey::Scn(tag))
+        );
+        assert_eq!(placements.last().unwrap().source, MeshKey::Scn(stock_tag));
+        assert_eq!(
+            placements.last().unwrap().transform.position,
+            [1.0, 2.0, 3.0]
+        );
+        document.undo();
+        document.undo();
+        assert!(document.object(second_id).is_none());
+        document.undo();
+        assert!(document.object(id).is_none());
+        let undone = document.stage_track(Path::new(&staging)).unwrap();
+        for (relative, bytes) in &original {
+            assert_eq!(fs::read(undone.join(relative)).unwrap(), *bytes);
+            assert_eq!(fs::read(installation.root.join(relative)).unwrap(), *bytes);
+        }
+        document.redo();
+        assert_eq!(document.object(id).unwrap().source, MeshKey::Scn(tag));
+        let redone = document.stage_track(Path::new(&staging)).unwrap();
+        for (relative, _) in &original {
+            assert_eq!(
+                fs::read(redone.join(relative)).unwrap(),
+                fs::read(snapshot.join(relative)).unwrap()
+            );
+        }
+        let fsh = fs::read(snapshot.join(&files.fsh)).unwrap();
+        let names = fsh_names(&fsh).unwrap();
+        assert!(
+            texture_names
+                .iter()
+                .all(|name| names.contains(<&[u8; 4]>::try_from(name.as_bytes()).unwrap()))
+        );
+        document.redo();
+        assert_eq!(
+            document.object(second_id).unwrap().source,
+            MeshKey::Scn(tag)
+        );
+        assert_eq!(document.revision(), 8);
     }
 
     #[test]

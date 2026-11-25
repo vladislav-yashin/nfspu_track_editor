@@ -1,7 +1,8 @@
 use crate::{
     document::{Document, ObjectEdit, Position},
-    import::Installation,
+    import::{Installation, SurfaceMaterial, SurfaceTexture, drawable_articles},
     mcp::{Endpoint, SharedDocument},
+    object_import::{self, Asset, Bindings, Prepared},
     objects::{MeshKey, Transform},
     settings::Settings,
     textures::{TexturePixels, TexturePreview, read_png},
@@ -13,8 +14,9 @@ use eframe::{
     glow,
 };
 use glam::{Mat3, Mat4, Vec3};
+use nfs_assets::{texture::TextureImage, track::TrackGeometry};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     f32::consts::{PI, TAU},
     path::{Path, PathBuf},
     sync::Arc,
@@ -181,6 +183,113 @@ struct CreateObjectDraft {
     error: Option<String>,
 }
 
+struct RenderTrack {
+    geometry: TrackGeometry,
+    materials: Vec<SurfaceMaterial>,
+    textures: Vec<TextureImage>,
+    imported_tags: BTreeSet<u32>,
+}
+
+impl RenderTrack {
+    fn preview(
+        &self,
+        gl: &glow::Context,
+        imports: &[Arc<Asset>],
+        candidate: Option<&Asset>,
+    ) -> Result<Preview> {
+        let mut materials = self.materials.clone();
+        let mut textures = Vec::new();
+        let mut names: HashMap<_, _> = self
+            .textures
+            .iter()
+            .enumerate()
+            .filter_map(|(index, texture)| {
+                <[u8; 4]>::try_from(texture.name.as_bytes())
+                    .ok()
+                    .map(|name| (name, index))
+            })
+            .collect();
+        let mut articles = Vec::new();
+        for asset in imports.iter().map(Arc::as_ref).chain(candidate) {
+            for (name, pixels) in &asset.textures {
+                names.insert(*name, self.textures.len() + textures.len());
+                textures.push(TextureImage {
+                    name: String::from_utf8_lossy(name).into_owned(),
+                    width: pixels.width,
+                    height: pixels.height,
+                    mips: pixels.mips.clone(),
+                    has_alpha: pixels.has_alpha,
+                    code: nfs_formats::fsh::block_code::ARGB8888,
+                    page: 0,
+                    x: 0,
+                    y: 0,
+                    place: [0; 2],
+                    text: None,
+                });
+            }
+            let mut slots = HashMap::new();
+            for (&slot, material) in &asset.materials {
+                let index = u16::try_from(materials.len())?;
+                slots.insert(slot, index);
+                let image = *names
+                    .get(&material.texture)
+                    .context("Imported texture is unavailable")?;
+                materials.push(SurfaceMaterial::Textured(SurfaceTexture {
+                    image,
+                    address: material.address,
+                    blend: false,
+                }));
+            }
+            articles.push(asset.article(|slot| slots[&slot]));
+        }
+        let get_texture = |index| {
+            self.textures
+                .get(index)
+                .unwrap_or_else(|| &textures[index - self.textures.len()])
+        };
+        if candidate.is_some() {
+            let article = articles.last().context("No preview geometry")?;
+            Preview::from_articles(
+                gl,
+                std::iter::once((MeshKey::Scn(article.tag), article, true)),
+                &materials,
+                get_texture,
+            )
+        } else {
+            Preview::from_articles(
+                gl,
+                drawable_articles(&self.geometry)
+                    .map(|(key, article)| {
+                        let tint =
+                            matches!(key, MeshKey::Scn(tag) if self.imported_tags.contains(&tag));
+                        (key, article, tint)
+                    })
+                    .chain(
+                        articles
+                            .iter()
+                            .map(|article| (MeshKey::Scn(article.tag), article, true)),
+                    ),
+                &materials,
+                get_texture,
+            )
+        }
+    }
+}
+
+const IMPORT_PREVIEW_TAG: u32 = u32::from_le_bytes(*b"PRVW");
+
+struct ImportDraft {
+    document_id: String,
+    revision: u64,
+    prepared: Arc<Prepared>,
+    bindings: Bindings,
+    position: [String; 3],
+    rotation: [String; 3],
+    preview: Option<Arc<Preview>>,
+    preview_dirty: bool,
+    error: Option<String>,
+}
+
 impl CreateObjectDraft {
     fn new(transform: Transform) -> Self {
         Self {
@@ -253,6 +362,11 @@ struct Editor {
     pending_track_open: Option<String>,
     document: SharedDocument,
     preview: Option<Arc<Preview>>,
+    render_track: Option<RenderTrack>,
+    rendered_import_generation: u64,
+    choose_import: bool,
+    import_draft: Option<ImportDraft>,
+    retired_import_preview: Option<Arc<Preview>>,
     view: View,
     draft: Option<Draft>,
     objects_tab: bool,
@@ -304,6 +418,11 @@ impl Editor {
             pending_track_open: None,
             document: Default::default(),
             preview: None,
+            render_track: None,
+            rendered_import_generation: 0,
+            choose_import: false,
+            import_draft: None,
+            retired_import_preview: None,
             view: View::near([0.0; 3]),
             draft: None,
             objects_tab: true,
@@ -362,16 +481,22 @@ impl Editor {
             document.load_objects(track.objects, track.object_scene, track.track_geometry);
             document.load_assets(track.assets);
             document.load_textures(track.texture_catalog);
-            let preview = Arc::new(Preview::new(
-                gl,
-                &track.geometry,
-                &track.materials,
-                &track.textures,
-            )?);
+            let render_track = RenderTrack {
+                geometry: track.geometry,
+                materials: track.materials,
+                textures: track.textures,
+                imported_tags: track.imported_tags,
+            };
+            let preview = Arc::new(render_track.preview(gl, &[], None)?);
             self.view = View::near(document.cameras[0].position);
             let count = document.cameras.len();
             let objects = document.objects().count();
             if let Some(previous) = self.preview.replace(preview) {
+                previous.destroy(gl);
+            }
+            self.render_track = Some(render_track);
+            self.rendered_import_generation = 0;
+            if let Some(previous) = self.import_draft.take().and_then(|draft| draft.preview) {
                 previous.destroy(gl);
             }
             *active = Some(document);
@@ -467,17 +592,18 @@ impl Editor {
                 };
                 self.report(Ok(status.to_owned()));
             }
-            let (can_save, can_export) =
+            let (can_save, can_export, can_stage) =
                 self.document.lock().expect("editor state").as_ref().map_or(
-                    (false, false),
+                    (false, false, false),
                     |document| {
                         (
-                            document.has_unsaved_changes(),
+                            document.has_in_place_changes(),
                             document.has_pending_textures(),
+                            document.can_import_objects(),
                         )
                     },
                 );
-            let (save_clicked, export_clicked) = ui
+            let (save_clicked, export_clicked, stage_clicked) = ui
                 .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let save = ui
                         .add_enabled(
@@ -490,7 +616,11 @@ impl Editor {
                         .add_enabled(can_export, egui::Button::new("Export textures…"))
                         .on_hover_text("Stage the current FSH in a separate folder")
                         .clicked();
-                    (save, export)
+                    let stage = ui
+                        .add_enabled(can_stage, egui::Button::new("Stage track…"))
+                        .on_hover_text("Export CRP, FSH and forward SCN together")
+                        .clicked();
+                    (save, export, stage)
                 })
                 .inner;
             if save_clicked {
@@ -517,6 +647,9 @@ impl Editor {
                             .iter()
                             .map(|error| format!("Save failed · {error}")),
                     );
+                    if report.imports_pending {
+                        messages.push("Imported objects are available under Stage track".into());
+                    }
                     let status = messages.join(" · ");
                     self.report(if !report.failed.is_empty() {
                         Err(anyhow::anyhow!("{status}"))
@@ -540,6 +673,21 @@ impl Editor {
                     .context("No track open")
                     .and_then(|document| document.export_textures(&parent))
                     .map(|path| format!("Exported {}", path.display()));
+                self.report(outcome);
+            }
+            if stage_clicked
+                && let Some(parent) = rfd::FileDialog::new()
+                    .set_title("Select a track staging folder")
+                    .pick_folder()
+            {
+                let outcome = self
+                    .document
+                    .lock()
+                    .expect("editor state")
+                    .as_ref()
+                    .context("No track open")
+                    .and_then(|document| document.stage_track(&parent))
+                    .map(|path| format!("Staged track at {}", path.display()));
                 self.report(outcome);
             }
         });
@@ -691,6 +839,12 @@ impl Editor {
                 response
             };
             create = response.clicked();
+            self.choose_import |= ui
+                .add_enabled(
+                    document.can_import_objects(),
+                    egui::Button::new("Import GLB…"),
+                )
+                .clicked();
         });
         if create {
             let transform = self
@@ -1249,6 +1403,253 @@ impl Editor {
             self.report(result);
         } else if cancel {
             self.delete_request = None;
+        }
+    }
+
+    fn refresh_import_meshes(&mut self, gl: Option<&glow::Context>) {
+        let Some(gl) = gl else { return };
+        if let Some(preview) = self.retired_import_preview.take() {
+            preview.destroy(gl);
+        }
+        let shared = self.document.clone();
+        let guard = shared.lock().expect("editor state");
+        if let (Some(document), Some(track)) = (guard.as_ref(), self.render_track.as_ref())
+            && document.import_generation() != self.rendered_import_generation
+        {
+            match track.preview(gl, document.imports(), None) {
+                Ok(preview) => {
+                    if let Some(previous) = self.preview.replace(Arc::new(preview)) {
+                        previous.destroy(gl);
+                    }
+                    self.rendered_import_generation = document.import_generation();
+                    self.texture_previews.images.clear();
+                }
+                Err(error) => self.report(Err(error)),
+            }
+        }
+    }
+
+    fn import_object_dialog(&mut self, ctx: &egui::Context, gl: Option<&glow::Context>) {
+        let Some(gl) = gl else { return };
+        if std::mem::take(&mut self.choose_import)
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("glTF binary", &["glb"])
+                .pick_file()
+        {
+            let outcome = (|| {
+                let prepared = Arc::new(Prepared::new(&object_import::read_file(&path)?)?);
+                let guard = self.document.lock().expect("editor state");
+                let document = guard.as_ref().context("Open a track first")?;
+                let document_id = Document::context(Some(document)).document_id.unwrap();
+                let transform = self
+                    .selected_object
+                    .and_then(|id| document.object(id))
+                    .map_or_else(
+                        || Transform::new(self.view.target(70.0)),
+                        |object| object.transform,
+                    );
+                Ok(ImportDraft {
+                    document_id,
+                    revision: document.revision(),
+                    prepared,
+                    bindings: Bindings::new(),
+                    position: transform.position.map(|axis| axis.to_string()),
+                    rotation: transform.rotation_degrees.map(|axis| axis.to_string()),
+                    preview: None,
+                    preview_dirty: true,
+                    error: None,
+                })
+            })();
+            match outcome {
+                Ok(draft) => self.import_draft = Some(draft),
+                Err(error) => self.report(Err(error)),
+            }
+        }
+        let Some(mut draft) = self.import_draft.take() else {
+            return;
+        };
+        let mut diagnostics = Vec::new();
+        let bindings = {
+            let guard = self.document.lock().expect("editor state");
+            let result = (|| {
+                let document = guard.as_ref().context("Open a track first")?;
+                document.check_revision(&draft.document_id, draft.revision)?;
+                if draft.preview_dirty {
+                    if let Some(previous) = draft.preview.take() {
+                        previous.destroy(gl);
+                    }
+                    let candidate =
+                        document.preview_import(&draft.prepared, &draft.bindings, *b"PRVW")?;
+                    let preview = self
+                        .render_track
+                        .as_ref()
+                        .context("Track viewport is unavailable")?
+                        .preview(gl, document.imports(), Some(&candidate))?;
+                    if let Err(error) = preview.sync_textures(gl, document.replacements()) {
+                        preview.destroy(gl);
+                        return Err(error);
+                    }
+                    draft.preview = Some(Arc::new(preview));
+                }
+                Ok::<_, anyhow::Error>(
+                    document
+                        .import_bindings()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                )
+            })();
+            draft.preview_dirty = false;
+            match result {
+                Ok(bindings) => bindings,
+                Err(error) => {
+                    diagnostics.push(format!("{error:#}"));
+                    Vec::new()
+                }
+            }
+        };
+        let mut commit = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("import-static-object")).show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.heading("Import static object");
+            egui::ScrollArea::vertical()
+                .id_salt("import-object-content")
+                .max_height((ctx.content_rect().height() - 105.0).max(160.0))
+                .show(ui, |ui| {
+                    ui.label(&draft.prepared.model.name);
+                    let extent = draft.prepared.model.max - draft.prepared.model.min;
+                    ui.label(format!(
+                        "{:.2} × {:.2} × {:.2} m · Pivot [0, 0, 0]",
+                        extent.x, extent.y, extent.z
+                    ));
+                    let triangles = draft
+                        .prepared
+                        .model
+                        .parts
+                        .iter()
+                        .map(|part| part.indices.len() / 3)
+                        .sum::<usize>();
+                    ui.label(format!(
+                        "{triangles} rendered triangles · {} materials",
+                        draft.prepared.model.materials.len()
+                    ));
+                    let (response, painter) =
+                        ui.allocate_painter(egui::vec2(500.0, 150.0), egui::Sense::hover());
+                    painter.rect_filled(response.rect, 4.0, RECESSED);
+                    if let Some(preview) = &draft.preview {
+                        let spin = (ui.input(|input| input.time) as f32 * 0.65) % TAU;
+                        let key = MeshKey::Scn(IMPORT_PREVIEW_TAG);
+                        if let Some((matrix, model)) =
+                            preview.frame(key, response.rect, Mat3::from_rotation_y(spin))
+                        {
+                            preview.paint(&painter, response.rect, matrix, vec![(key, model)]);
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("import-materials")
+                        .max_height(150.0)
+                        .show(ui, |ui| {
+                            for (&slot, material) in &draft.prepared.model.materials {
+                                ui.horizontal(|ui| {
+                                    ui.label(&material.name);
+                                    let default = if material.image.is_some() {
+                                        "Embedded image"
+                                    } else {
+                                        "Base color"
+                                    };
+                                    let can_bind = draft
+                                        .prepared
+                                        .model
+                                        .parts
+                                        .iter()
+                                        .filter(|p| p.material == slot)
+                                        .all(|p| p.has_uv);
+                                    ui.add_enabled_ui(can_bind && !bindings.is_empty(), |ui| {
+                                        let mut chosen = draft.bindings.get(&slot).cloned();
+                                        egui::ComboBox::from_id_salt(("import-material", slot))
+                                            .selected_text(chosen.as_deref().unwrap_or(default))
+                                            .show_ui(ui, |ui| {
+                                                ui.selectable_value(&mut chosen, None, default);
+                                                for name in &bindings {
+                                                    ui.selectable_value(
+                                                        &mut chosen,
+                                                        Some(name.clone()),
+                                                        name,
+                                                    );
+                                                }
+                                            });
+                                        if chosen.as_ref() != draft.bindings.get(&slot) {
+                                            if let Some(name) = chosen {
+                                                draft.bindings.insert(slot, name);
+                                            } else {
+                                                draft.bindings.remove(&slot);
+                                            }
+                                            draft.preview_dirty = true;
+                                            draft.error = None;
+                                            ui.ctx().request_repaint();
+                                        }
+                                    });
+                                });
+                            }
+                            for diagnostic in &draft.prepared.model.diagnostics {
+                                ui.label(RichText::new(&diagnostic.message).color(WARNING));
+                            }
+                        });
+                    ui.label("Position · Game-space XYZ");
+                    coordinate_fields(ui, "import-object-position", &mut draft.position);
+                    ui.label("Rotation · World axes in degrees");
+                    coordinate_fields(ui, "import-object-rotation", &mut draft.rotation);
+                    for error in diagnostics.iter().chain(draft.error.iter()) {
+                        ui.label(RichText::new(error).color(DANGER));
+                    }
+                });
+            ui.horizontal(|ui| {
+                commit = ui
+                    .add_enabled(
+                        diagnostics.is_empty() && draft.preview.is_some() && !draft.preview_dirty,
+                        egui::Button::new("Import and place"),
+                    )
+                    .clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        cancel |= modal.should_close();
+        if commit {
+            let result: Result<usize> = (|| {
+                let position = parse_fields(&draft.position)?;
+                let rotation = parse_fields(&draft.rotation)?;
+                let mut guard = self.document.lock().expect("editor state");
+                let document = guard.as_mut().context("Open a track first")?;
+                let (_, id) = document.import_object(
+                    &draft.document_id,
+                    draft.revision,
+                    &draft.prepared,
+                    &draft.bindings,
+                    position,
+                    rotation,
+                )?;
+                Ok(id)
+            })();
+            match result {
+                Ok(id) => {
+                    self.selected_object = Some(id);
+                    self.object_draft = None;
+                    self.object_drag = None;
+                    self.object_filter.clear();
+                    self.reveal_selection = true;
+                    self.report(Ok("Object imported · Use Stage track to export".into()));
+                    cancel = true;
+                    ctx.request_repaint();
+                }
+                Err(error) => draft.error = Some(format!("{error:#}")),
+            }
+        }
+        if cancel {
+            self.retired_import_preview = draft.preview;
+        } else {
+            self.import_draft = Some(draft);
         }
     }
 
@@ -2243,6 +2644,7 @@ fn paint_viewport_help(painter: &egui::Painter, rect: egui::Rect, text: &str, wi
 
 impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.refresh_import_meshes(frame.gl().map(Arc::as_ref));
         let compact = ui.available_width() < COMPACT_WIDTH;
         egui::Panel::top("toolbar")
             .frame(workspace_frame(GRAPHITE).inner_margin(egui::Margin::symmetric(12, 8)))
@@ -2276,6 +2678,7 @@ impl eframe::App for Editor {
             });
         self.delete_dialog(ui.ctx());
         self.create_object_dialog(ui.ctx());
+        self.import_object_dialog(ui.ctx(), frame.gl().map(Arc::as_ref));
         self.import_texture(ui.ctx());
         self.texture_preview_dialog(ui.ctx());
     }
@@ -2283,6 +2686,15 @@ impl eframe::App for Editor {
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
         if let (Some(preview), Some(gl)) = (&self.preview, gl) {
             preview.destroy(gl);
+        }
+        if let Some(gl) = gl {
+            for preview in self.retired_import_preview.iter().chain(
+                self.import_draft
+                    .iter()
+                    .filter_map(|draft| draft.preview.as_ref()),
+            ) {
+                preview.destroy(gl);
+            }
         }
     }
 }

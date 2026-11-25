@@ -1,5 +1,5 @@
 use crate::{
-    import::{SurfaceMaterial, SurfaceTexture, drawable_articles},
+    import::{SurfaceMaterial, SurfaceTexture},
     objects::MeshKey,
     textures::{Replacements, TexturePixels},
 };
@@ -10,10 +10,7 @@ use eframe::{
     glow::{self, HasContext},
 };
 use glam::{Mat3, Mat4, Vec3, camera::rh};
-use nfs_assets::{
-    texture::TextureImage,
-    track::{ArticleMeshes, TrackGeometry},
-};
+use nfs_assets::{texture::TextureImage, track::ArticleMeshes};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     mem::{offset_of, size_of},
@@ -59,21 +56,21 @@ pub struct Preview {
 }
 
 impl Preview {
-    pub fn new(
+    pub fn from_articles<'a>(
         gl: &glow::Context,
-        track: &TrackGeometry,
+        articles: impl Iterator<Item = (MeshKey, &'a ArticleMeshes, bool)>,
         materials: &[SurfaceMaterial],
-        textures: &[TextureImage],
+        texture: impl Fn(usize) -> &'a TextureImage,
     ) -> Result<Self> {
         let mut geometry = Geometry::default();
         let mut indices = Vec::new();
         let mut meshes = HashMap::new();
         let mut triangles = HashMap::new();
-        for (key, article) in drawable_articles(track) {
+        for (key, article, vertex_tint) in articles {
             if meshes.contains_key(&key) {
                 continue;
             }
-            geometry.append(article, materials)?;
+            geometry.append(article, materials, vertex_tint)?;
             let mut batches = Vec::new();
             let mut picked = Vec::new();
             for (surface, batch_indices) in std::mem::take(&mut geometry.indices) {
@@ -169,7 +166,7 @@ impl Preview {
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     pending.textures.entry(image)
                 {
-                    let original = &textures[image];
+                    let original = texture(image);
                     entry.insert(upload_texture(
                         gl,
                         &original.name,
@@ -192,7 +189,7 @@ impl Preview {
                 textures: std::mem::take(&mut pending.textures)
                     .into_iter()
                     .map(|(index, handle)| {
-                        let original = &textures[index];
+                        let original = texture(index);
                         (index, (handle, original.has_alpha, original.mips.len()))
                     })
                     .collect(),
@@ -222,7 +219,9 @@ impl Preview {
             {
                 continue;
             }
-            let levels = self.textures[&index].2;
+            let Some(&(_, _, levels)) = self.textures.get(&index) else {
+                continue;
+            };
             let handle = upload_texture(
                 gl,
                 &format!("FSH entry {index}"),
@@ -391,7 +390,12 @@ impl Preview {
 }
 
 impl Geometry {
-    fn append(&mut self, article: &ArticleMeshes, materials: &[SurfaceMaterial]) -> Result<()> {
+    fn append(
+        &mut self,
+        article: &ArticleMeshes,
+        materials: &[SurfaceMaterial],
+        vertex_tint: bool,
+    ) -> Result<()> {
         let palette = [
             [0.45, 0.49, 0.48],
             [0.58, 0.57, 0.51],
@@ -418,7 +422,11 @@ impl Geometry {
                 .extend(part.mesh.vertices.iter().map(|vertex| Vertex {
                     position: vertex.position,
                     normal: vertex.normal,
-                    color,
+                    color: if vertex_tint {
+                        [vertex.color[0], vertex.color[1], vertex.color[2]]
+                    } else {
+                        color
+                    },
                     uv: vertex.uv,
                 }));
             self.indices

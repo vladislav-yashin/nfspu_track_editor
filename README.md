@@ -58,6 +58,14 @@ An edit starts when you grab a visible handle. Move at least four pixels to acti
 
 The same **Save changes** button saves edits to the forward scene (`<track-id>_fstart.scn`) and track geometry (`<track-id>.crp`) along with camera edits. New placements are appended as GEOM records in the forward scene; Undo followed by **Save changes** removes the added record. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid.
 
+### Import static scenery
+
+In **Objects**, choose **Import GLB…** and open a self-contained glTF 2.0 binary. The editor previews the mesh, its dimensions in game metres, the pivot at the source scene origin, and its material bindings. Choose an existing opaque track texture for a material with UVs, or keep its embedded image or base color. Enter the first placement's position and rotation and choose **Import and place**. The new asset is available in **Add object…** for subsequent placements. Undo and Redo restore the library entry, textures, and first placement together using the data in memory.
+
+Use one default or sole scene with static triangles and opaque materials. The importer bakes node transforms, supports UV set 0 for base color, and accepts clamp or repeat addressing. Base-color images must be embedded PNG or grayscale or RGB JPEG. Import accepts GLBs up to 8 MiB, images up to 1024 pixels per side, up to 32 MiB of decoded mip data, and up to 262,144 source vertices and 786,432 triangle corners across the placed model. The preview reports omitted material channels. Imported props are decorative.
+
+Choose **Stage track…** to publish a fresh snapshot containing the current CRP, FSH, and forward SCN at their game-relative paths. Select a staging folder outside the source installation. Overlay the snapshot on a separate copy of the game data to verify it. **Save changes** handles independent edits. Use **Stage track…** for imported assets, their placements, and their new textures. Each snapshot reflects the current document and remains available after later edits or Undo.
+
 ### Replace shared track textures
 
 Select a CRP or SCN object and scroll to **Textures** in the inspector. Click a thumbnail to enlarge it. The checkerboard shows transparent areas, and **Close** or **Esc** returns to the inspector.
@@ -140,6 +148,22 @@ Use `list_object_textures` with the `document_id` and `object_id` from `list_obj
 ```
 
 The response gives the resulting revision, texture state, and whether it changed. On `conflict`, list the textures again before retrying. Use **Save changes** in the editor to write the replacement to the active track's FSH, or **Export textures…** to stage the archive separately.
+
+Call `inspect_object_import` with `glb_base64`, the model's standard Base64-encoded bytes. The response includes `document_id`, `revision`, `name`, `dimensions`, `pivot`, `materials`, `compatible_textures`, and `diagnostics`. Each material has a numeric `slot`, `name`, `base_color`, and proposed `texture` with a `source` of `base_color`, `embedded`, or `track`. A binding uses the material slot as the JSON key and the exact track texture name as the value.
+
+Send the same model to `import_object` with the document and revision from inspection and a game-space placement. Both tools accept optional `texture_bindings` such as `{"1":"rda1"}`. Rotation is optional and defaults to zero.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 0,
+  "glb_base64": "<base64-encoded-glb>",
+  "position": [10.0, 2.0, -15.0],
+  "rotation_degrees": [0.0, 90.0, 0.0]
+}
+```
+
+The result includes `asset_tag`, `placement_id`, the new `revision`, and conversion `diagnostics`. Invalid input returns `invalid_import` with a message. A stale document or revision returns `conflict`. Use **Stage track…** in the editor to export the imported resources together.
 
 ## Verify a scene in OpenUnleashed
 

@@ -1,11 +1,17 @@
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
 use nfs_formats::{
-    crp::{Crp, CrpEntry, tags},
+    crp::{Base, Crp, CrpEntry, Material, Primitive, tags},
     refpack::maybe_decompress,
 };
 
-use crate::objects::{MeshKey, Object};
+use crate::{
+    object_import::Asset,
+    objects::{MeshKey, Object},
+};
+use std::collections::BTreeSet;
+
+const IMPORTED_BASE_FLAGS: u32 = 0x8650;
 
 pub fn write(original: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
     let edits = objects.iter().filter_map(|object| match object.source {
@@ -168,4 +174,378 @@ fn transform_bounds(base: &mut [u8], transform: Mat4) -> Result<()> {
     write_floats(base, 20, transformed_min.to_array())?;
     write_floats(base, 32, transformed_max.to_array())?;
     transform_vector(base, 44, |point| transform.transform_point3(point))
+}
+
+pub fn asset_tags(original: &[u8]) -> Result<BTreeSet<u32>> {
+    let source = maybe_decompress(original)?;
+    let crp = Crp::parse(&source)?;
+    Ok(article_bases(&crp, &source)?
+        .into_iter()
+        .map(|base| base.tag_u32())
+        .collect())
+}
+
+pub fn imported_asset_tags(crp: &Crp, source: &[u8]) -> Result<BTreeSet<u32>> {
+    Ok(article_bases(crp, source)?
+        .into_iter()
+        .filter(|base| {
+            base.flags == IMPORTED_BASE_FLAGS
+                && base.tag[0] == b'I'
+                && base.tag[1..]
+                    .iter()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        .map(|base| base.tag_u32())
+        .collect())
+}
+
+fn article_bases(crp: &Crp, source: &[u8]) -> Result<Vec<Base>> {
+    crp.articles(source)?
+        .iter()
+        .filter_map(|article| article.level(tags::BASE))
+        .map(|entry| {
+            Ok(Base::parse(
+                crp.entry_data(source, entry)?,
+                entry.data_offset(),
+            )?)
+        })
+        .collect()
+}
+
+pub fn check_import_profile(original: &[u8]) -> Result<()> {
+    let source = maybe_decompress(original)?;
+    let crp = Crp::parse(&source)?;
+    opaque_material_index(&crp.materials(&source)?).map(|_| ())
+}
+
+fn opaque_material_index(materials: &[Material]) -> Result<usize> {
+    materials
+        .iter()
+        .position(|material| {
+            material.class == 4
+                && material.render_method == "Opaque"
+                && material.texture.iter().all(u8::is_ascii_graphic)
+        })
+        .context("Track has no compatible opaque material")
+}
+
+struct NewPart {
+    tag: [u8; 4],
+    kind: u8,
+    count: u32,
+    data: Vec<u8>,
+}
+
+impl NewPart {
+    fn part(tag: &[u8; 2], index: u16, count: u32, data: Vec<u8>) -> Self {
+        let [lo, hi] = index.to_le_bytes();
+        Self {
+            tag: [lo, hi, tag[1], tag[0]],
+            kind: 3,
+            count,
+            data,
+        }
+    }
+
+    fn level(tag: &[u8; 4], data: Vec<u8>) -> Self {
+        Self {
+            tag: [tag[3], tag[2], tag[1], tag[0]],
+            kind: 0xea,
+            count: 0,
+            data,
+        }
+    }
+
+    fn write(self, output: &mut Vec<u8>, offset: usize) -> Result<()> {
+        let data_len = u32::try_from(self.data.len())?;
+        ensure!(data_len <= 0xff_ffff, "CRP part exceeds the format limit");
+        let start = output.len().next_multiple_of(16);
+        output.resize(start, 0);
+        output.extend(self.data);
+        output[offset..offset + 4].copy_from_slice(&self.tag);
+        write_u32(output, offset + 4, (data_len << 8) | u32::from(self.kind));
+        write_u32(output, offset + 8, self.count);
+        write_u32(output, offset + 12, u32::try_from(start - offset)?);
+        Ok(())
+    }
+}
+
+pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Vec<u8>> {
+    if assets.is_empty() {
+        return Ok(original.to_vec());
+    }
+    let source = maybe_decompress(original)?;
+    let crp = Crp::parse(&source)?;
+    let articles = crp.articles(&source)?;
+    let materials = crp.materials(&source)?;
+    let template_index = opaque_material_index(&materials)?;
+    let material_entry = crp
+        .material_entries
+        .iter()
+        .filter(|e| e.is_part(tags::MT))
+        .nth(template_index)
+        .unwrap();
+    let material_template = crp.entry_data(&source, material_entry)?;
+
+    let mut new_parts = Vec::new();
+    let mut new_materials = Vec::new();
+    for asset in assets.iter().map(AsRef::as_ref) {
+        let offset = materials.len() + new_materials.len();
+        let mut indices = std::collections::BTreeMap::new();
+        for (&slot, material) in &asset.materials {
+            let index =
+                u16::try_from(offset + indices.len()).context("Track material table is full")?;
+            indices.insert(slot, index);
+            let mut data = material_template.to_vec();
+            data[40..44].copy_from_slice(&material.texture);
+            write_u32(&mut data, 68, material.address[0]);
+            write_u32(&mut data, 72, material.address[1]);
+            let mut entry = NewPart::part(tags::MT, index, material_entry.b(), data);
+            entry.kind = material_entry.kind_byte();
+            new_materials.push(entry);
+        }
+        new_parts.push(build_parts(asset, |slot| indices[&slot])?);
+    }
+
+    let old_entries: Vec<_> = crp
+        .level
+        .iter()
+        .chain(&crp.material_entries)
+        .chain(articles.iter().flat_map(|article| &article.parts))
+        .collect();
+    let level_end = 16 + crp.level.len() * 16;
+    let materials_end = level_end + crp.material_entries.len() * 16;
+    let table_end = old_entries
+        .iter()
+        .map(|entry| table_offset(entry) + 16)
+        .max()
+        .unwrap();
+    ensure!(
+        old_entries
+            .iter()
+            .filter(|entry| !entry.is_level(tags::ARTI))
+            .all(|entry| entry.data_offset() >= table_end),
+        "Track CRP data overlaps its entry table"
+    );
+
+    let level_growth = assets.len() * 16;
+    let material_growth = new_materials.len() * 16;
+    let part_growth = new_parts.iter().map(Vec::len).sum::<usize>() * 16;
+    let mut output = source[..level_end].to_vec();
+    output.resize(level_end + level_growth, 0);
+    output.extend_from_slice(&source[level_end..materials_end]);
+    output.resize(materials_end + level_growth + material_growth, 0);
+    output.extend_from_slice(&source[materials_end..table_end]);
+    output.resize(table_end + level_growth + material_growth + part_growth, 0);
+    output.extend_from_slice(&source[table_end..]);
+    let relocate = |offset| {
+        offset
+            + if offset >= level_end { level_growth } else { 0 }
+            + if offset >= materials_end {
+                material_growth
+            } else {
+                0
+            }
+            + if offset >= table_end { part_growth } else { 0 }
+    };
+    for entry in old_entries {
+        let old = table_offset(entry);
+        let index = relocate(old);
+        let old_relative = u32::from_le_bytes(source[old + 12..old + 16].try_into()?) as usize;
+        let relative = if entry.is_level(tags::ARTI) {
+            (relocate(old + old_relative * 16) - index) / 16
+        } else {
+            relocate(entry.data_offset()) - index
+        };
+        write_u32(&mut output, index + 12, u32::try_from(relative)?);
+    }
+    let count = crp
+        .header_a
+        .checked_add(
+            u32::try_from(assets.len())?
+                .checked_mul(32)
+                .context("Too many CRP articles")?,
+        )
+        .context("Too many CRP articles")?;
+    write_u32(&mut output, 4, count);
+    let material_count = crp
+        .header_b
+        .checked_add(u32::try_from(new_materials.len())?)
+        .context("Too many CRP materials")?;
+    write_u32(&mut output, 8, material_count);
+
+    for (i, mat) in new_materials.into_iter().enumerate() {
+        mat.write(&mut output, materials_end + level_growth + i * 16)?;
+    }
+    let mut run = table_end + level_growth + material_growth;
+    for (i, parts) in new_parts.into_iter().enumerate() {
+        let offset = level_end + i * 16;
+        output[offset..offset + 4].copy_from_slice(b"itrA");
+        write_u32(&mut output, offset + 4, 26);
+        write_u32(&mut output, offset + 8, u32::try_from(parts.len())?);
+        write_u32(
+            &mut output,
+            offset + 12,
+            u32::try_from((run - offset) / 16)?,
+        );
+        for part in parts {
+            part.write(&mut output, run)?;
+            run += 16;
+        }
+    }
+    let staged = Crp::parse(&output)?;
+    let staged_articles = staged.articles(&output)?;
+    let staged_materials = staged.materials(&output)?;
+    ensure!(
+        staged_articles.len() == articles.len() + assets.len(),
+        "Imported CRP articles did not round-trip"
+    );
+    for (asset, article) in assets
+        .iter()
+        .map(AsRef::as_ref)
+        .zip(&staged_articles[articles.len()..])
+    {
+        let geometry = staged.article_geometry(&output, article)?;
+        let base = geometry.base.context("Missing imported CRP Base")?;
+        ensure!(
+            base.tag_u32() == asset.library.tag
+                && base.flags & 0x8040 == 0x8040
+                && geometry.primitives.len() == asset.prepared.model.parts.len()
+                && geometry
+                    .primitives
+                    .iter()
+                    .zip(&asset.prepared.model.parts)
+                    .all(|(p, expected)| {
+                        staged_materials
+                            .get(usize::from(p.material))
+                            .is_some_and(|m| {
+                                m.texture == asset.materials[&expected.material].texture
+                            })
+                            && p.vertex_indices == expected.indices
+                            && p.positions.len() == expected.vertices.len()
+                    }),
+            "Imported CRP geometry or materials did not round-trip"
+        );
+    }
+    Ok(output)
+}
+
+fn build_parts(asset: &Asset, material_index: impl Fn(usize) -> u16) -> Result<Vec<NewPart>> {
+    let geometry = asset.geometry(material_index);
+    let model = &asset.prepared.model;
+    let mut base = vec![0; 112];
+    write_u32(&mut base, 0, IMPORTED_BASE_FLAGS);
+    write_u32(&mut base, 12, 1);
+    write_u32(&mut base, 16, 1);
+    write_floats(&mut base, 20, model.min.to_array())?;
+    write_floats(&mut base, 32, model.max.to_array())?;
+    let centre = (model.min + model.max) * 0.5;
+    write_floats(&mut base, 44, centre.to_array())?;
+    write_floats(&mut base, 56, [1.0, model.max.distance(centre), 1.0])?;
+    write_u32(&mut base, 68, asset.library.tag);
+    write_u32(&mut base, 100, 1);
+    base[106..108].copy_from_slice(&0x0fffu16.to_le_bytes());
+    base[110..112].copy_from_slice(&u16::MAX.to_le_bytes());
+
+    let mut name = geometry.name.into_bytes();
+    name.push(0);
+    let mut parts = vec![
+        NewPart::level(tags::BASE, base),
+        NewPart::level(tags::NAME, name),
+    ];
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut colors = Vec::new();
+    for (index, primitive) in geometry.primitives.iter().enumerate() {
+        let offsets = [colors.len(), uvs.len(), positions.len(), normals.len()];
+        colors.extend(primitive.colors.iter().flat_map(|v| v.to_le_bytes()));
+        uvs.extend(
+            primitive
+                .uvs
+                .iter()
+                .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())),
+        );
+        positions.extend(
+            primitive
+                .positions
+                .iter()
+                .flat_map(|v| v.iter().copied().chain([1.0]).flat_map(f32::to_le_bytes)),
+        );
+        normals.extend(
+            primitive
+                .normals
+                .iter()
+                .flat_map(|v| v.iter().copied().chain([0.0]).flat_map(f32::to_le_bytes)),
+        );
+        parts.push(NewPart::part(
+            tags::PR,
+            u16::try_from(index)?,
+            primitive.vertex_indices.len() as u32,
+            primitive_bytes(primitive, offsets)?,
+        ));
+    }
+    let transform = Mat4::IDENTITY
+        .to_cols_array()
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    parts.push(NewPart::part(tags::TR, 0, 1, transform));
+    for (tag, bytes, stride) in [
+        (tags::VT, positions, 16),
+        (tags::NM, normals, 16),
+        (tags::UV, uvs, 8),
+        (tags::DF, colors, 4),
+    ] {
+        if !bytes.is_empty() {
+            parts.push(NewPart::part(tag, 0, (bytes.len() / stride) as u32, bytes));
+        }
+    }
+    // Other Alps runs order the two-character records by tag, then by part index.
+    parts[2..].sort_by_key(|part| {
+        (
+            part.tag[3],
+            part.tag[2],
+            u16::from_le_bytes([part.tag[0], part.tag[1]]),
+        )
+    });
+    Ok(parts)
+}
+
+fn primitive_bytes(primitive: &Primitive, offsets: [usize; 4]) -> Result<Vec<u8>> {
+    let mut data = vec![0; 48];
+    data[..2].copy_from_slice(&primitive.prim_type.to_le_bytes());
+    data[2..4].copy_from_slice(&primitive.flags.to_le_bytes());
+    data[4..6].copy_from_slice(&primitive.material.to_le_bytes());
+    data[6..8].copy_from_slice(&primitive.key_hi.to_le_bytes());
+    write_floats(&mut data, 8, primitive.sphere)?;
+    let streams = [
+        (
+            9u32,
+            offsets[0],
+            primitive.colors.len() * 4,
+            3u16,
+            0xffffu16,
+        ),
+        (10, offsets[1], primitive.uvs.len() * 8, 2, 1),
+        (11, offsets[2], primitive.positions.len() * 16, 0, 0),
+        (8, offsets[3], primitive.normals.len() * 16, 1, 0),
+    ];
+    let stream_count = streams.iter().filter(|stream| stream.2 != 0).count() as u32;
+    write_u32(&mut data, 40, stream_count);
+    write_u32(&mut data, 44, 2);
+    for (slot, offset, size, kind, format) in streams.into_iter().filter(|stream| stream.2 != 0) {
+        data.extend(slot.to_le_bytes());
+        data.extend(u32::try_from(offset)?.to_le_bytes());
+        data.extend(u16::try_from(size)?.to_le_bytes());
+        data.extend(kind.to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend(format.to_le_bytes());
+    }
+    data.extend(b"\x01\x00vI\0\0\0\0");
+    data.extend(b"\x01\x00uI");
+    data.extend(u32::try_from(primitive.vertex_indices.len())?.to_le_bytes());
+    data.extend_from_slice(&primitive.vertex_indices);
+    data.extend_from_slice(&primitive.uv_indices);
+    Ok(data)
 }

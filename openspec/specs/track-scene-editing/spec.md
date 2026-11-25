@@ -295,7 +295,7 @@ The editor SHALL surface the active track and provide direct access to track ope
 
 ### Requirement: Save changed track resources in place
 
-The editor SHALL save all changed camera, forward scene, geometry, and texture resources of the active track in one action at their existing paths in the installation from which the track was opened. The editor SHALL compare the current state with each resource's last successfully saved state, using the loaded state until the first save.
+The editor SHALL save changes to the active track's camera, forward scene, geometry, and texture resources that are independent of pending static model imports in one action at their existing paths in the installation from which the track was opened. The editor SHALL compare the current state eligible for in-place saving with each resource's last successfully saved state, using the loaded state until the first save.
 
 #### Scenario: Save edits across resource types
 
@@ -343,6 +343,12 @@ The editor SHALL save all changed camera, forward scene, geometry, and texture r
 
 - **WHEN** a texture replacement has been exported to a staging folder and differs from the version in the active installation
 - **THEN** Save changes remains available for installing the replacement
+
+#### Scenario: Save unrelated edits while an import is pending
+
+- **WHEN** the user invokes in-place saving with both independent and pending import-dependent edits
+- **THEN** the editor saves the independent edits
+- **AND** the editor reports the import-dependent edits as available for staging
 
 ### Requirement: Preserve track resources on save failure
 
@@ -551,3 +557,70 @@ Save changes SHALL write each created placement as a new GEOM record in the acti
 
 - **WHEN** the saved track is opened again
 - **THEN** the created placements are listed and rendered with their saved IDs and transforms
+
+### Requirement: Preview a static model import
+
+The Objects panel SHALL accept a self-contained glTF 2.0 binary file for inspection and display its geometry, dimensions, pivot, materials, and conversion diagnostics before import. A supported model SHALL consist of static triangle geometry from one scene with opaque materials and at most one UV set used for base color.
+
+#### Scenario: Inspect a supported model
+
+- **WHEN** a user selects a supported GLB
+- **THEN** the preview shows the model with its proposed material bindings and shows its dimensions and pivot in game coordinates
+- **AND** inspection leaves the document and history intact
+
+#### Scenario: An input does not fit the supported profile
+
+- **WHEN** an input is malformed, requires an external resource, exceeds an import limit, or uses an unsupported required feature
+- **THEN** inspection reports a diagnostic and prevents import
+- **AND** supported files with omitted optional material channels receive a diagnostic that identifies the channels
+
+### Requirement: Bind base-color textures for imported models
+
+The editor SHALL support opaque base color and embedded static PNG or JPEG base-color images. It SHALL allocate a distinct FSH name for each new image used by the imported asset and generate mip levels. It SHALL allow a user to bind a compatible existing track texture explicitly.
+
+#### Scenario: Import an embedded image
+
+- **WHEN** a material uses a supported embedded base-color image
+- **THEN** the asset references a new FSH entry with a free four-character name and valid mip levels
+- **AND** existing FSH entries and their material references are preserved
+
+#### Scenario: Reuse a track texture
+
+- **WHEN** the user chooses an existing compatible track texture for a material
+- **THEN** the new material references that entry and the import preserves its image data
+
+### Requirement: Import and place a reusable static asset
+
+The editor SHALL import one reusable library asset and create its first decorative placement in the active forward scene as one undoable edit. The asset SHALL be available for subsequent placement through the existing library controls.
+
+#### Scenario: Import and place a model
+
+- **WHEN** the active forward scene is editable and the inspected model and placement are valid
+- **THEN** the new placement is selected and visible in the viewport and object list
+- **AND** the asset appears in the library and imported textures appear in the object inspector
+
+#### Scenario: Undo and redo the import
+
+- **WHEN** the import is undone and then redone
+- **THEN** Undo removes the asset, its new texture entries, and the placement from the active state
+- **AND** Redo restores the same asset tag, texture names, and placement ID with the original input file unavailable
+
+### Requirement: Stage imported objects as a complete track snapshot
+
+The editor SHALL export import-dependent CRP, FSH, and forward SCN edits as one validated snapshot outside the source installation. In-place saving SHALL exclude pending imports and edits that depend on them.
+
+#### Scenario: Export and reopen a staged import
+
+- **WHEN** a user exports the current import state to staging and opens an isolated game-data copy with that snapshot installed
+- **THEN** the imported asset resolves to its own mesh and materials, its placements retain their transforms, and its textures decode from the staged FSH
+- **AND** the original installation and previously exported snapshots remain intact
+
+#### Scenario: A snapshot cannot be prepared or published
+
+- **WHEN** validation or publication of any snapshot resource fails
+- **THEN** the editor reports the failure, publishes no incomplete snapshot, and retains the edits for retry
+
+#### Scenario: Undo and export again
+
+- **WHEN** the user undoes an import and exports a new snapshot
+- **THEN** the new snapshot reflects the current document, and the previously exported snapshot still contains the imported asset

@@ -7,7 +7,7 @@ use nfs_assets::{
 };
 use nfs_formats::{crp::Material, scn::Scene};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
 };
@@ -96,6 +96,7 @@ pub struct Track {
     pub track_geometry: Vec<u8>,
     pub objects: Vec<crate::objects::Object>,
     pub assets: Vec<crate::objects::LibraryAsset>,
+    pub imported_tags: BTreeSet<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -105,6 +106,7 @@ pub struct SurfaceTexture {
     pub blend: bool,
 }
 
+#[derive(Clone)]
 pub enum SurfaceMaterial {
     Untextured,
     Textured(SurfaceTexture),
@@ -218,6 +220,7 @@ impl Track {
         crate::objects::read_crp(&track.crp, &track.crp_data, &geometry, &mut objects)
             .context("Cannot import CRP articles")?;
         let assets = crate::objects::read_assets(&geometry);
+        let imported_tags = crate::crp_export::imported_asset_tags(&track.crp, &track.crp_data)?;
         Ok(Self {
             root: paths.root,
             files: files.clone(),
@@ -231,6 +234,7 @@ impl Track {
             track_geometry,
             objects,
             assets,
+            imported_tags,
         })
     }
 }

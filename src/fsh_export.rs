@@ -99,6 +99,88 @@ fn set_entry_offset(output: &mut [u8], index: usize) -> Result<()> {
     Ok(())
 }
 
+pub fn append_entries<'a>(
+    source: &[u8],
+    images: impl IntoIterator<Item = (&'a [u8; 4], &'a TexturePixels)>,
+) -> Result<Vec<u8>> {
+    let images: Vec<_> = images.into_iter().collect();
+    if images.is_empty() {
+        return Ok(source.to_vec());
+    }
+    let source = maybe_decompress(source)?;
+    let fsh = Fsh::parse(&source)?;
+    let count = fsh.entries.len();
+    let directory_end = 16 + count * 8;
+    let shift = images.len() * 8;
+    let mut names: std::collections::BTreeSet<_> = fsh
+        .entries
+        .iter()
+        .map(|entry| entry.name.as_bytes())
+        .collect();
+    let mut output = source[..directory_end].to_vec();
+    output.resize(directory_end + shift, 0);
+    output.extend_from_slice(&source[directory_end..]);
+    for (index, entry) in fsh.entries.iter().enumerate() {
+        ensure!(
+            entry.offset as usize >= directory_end,
+            "FSH payload overlaps its directory"
+        );
+        let field = 20 + index * 8;
+        output[field..field + 4]
+            .copy_from_slice(&u32::try_from(entry.offset as usize + shift)?.to_le_bytes());
+    }
+    for (i, (name, image)) in images.iter().enumerate() {
+        ensure!(
+            names.insert(&name[..]),
+            "Imported FSH name is already in use"
+        );
+        let field = directory_end + i * 8;
+        output[field..field + 4].copy_from_slice(&name[..]);
+        set_entry_offset(&mut output, count + i)?;
+        let mut header = [0; 16];
+        header[0] = block_code::ARGB8888;
+        header[4..6].copy_from_slice(&u16::try_from(image.width)?.to_le_bytes());
+        header[6..8].copy_from_slice(&u16::try_from(image.height)?.to_le_bytes());
+        let extra_mips = u16::try_from(
+            image
+                .mips
+                .len()
+                .checked_sub(1)
+                .context("Missing image pixels")?,
+        )?;
+        ensure!(extra_mips <= 15, "Too many imported mip levels");
+        header[14..16].copy_from_slice(&(extra_mips << 12).to_le_bytes());
+        output.extend(header);
+        for mip in &image.mips {
+            for pixel in mip.chunks_exact(4) {
+                output.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+            }
+        }
+    }
+    let size = u32::try_from(output.len())?;
+    output[4..8].copy_from_slice(&size.to_le_bytes());
+    output[8..12].copy_from_slice(&u32::try_from(count + images.len())?.to_le_bytes());
+    let staged = Fsh::parse(&output)?;
+    for (i, (name, image)) in images.iter().enumerate() {
+        let idx = count + i;
+        ensure!(
+            staged.entries[idx].name.as_bytes() == &name[..],
+            "Imported FSH name did not round-trip"
+        );
+        let decoded = staged.decode_levels(&output, idx, image.mips.len() as u32)?;
+        ensure!(
+            decoded[0].width == image.width
+                && decoded[0].height == image.height
+                && decoded
+                    .iter()
+                    .map(|level| &level.rgba)
+                    .eq(image.mips.iter()),
+            "Imported FSH pixels did not round-trip"
+        );
+    }
+    Ok(output)
+}
+
 fn write_entry(
     output: &mut Vec<u8>,
     source: &[u8],

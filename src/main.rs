@@ -6,6 +6,7 @@ mod document;
 mod fsh_export;
 mod import;
 mod mcp;
+mod object_import;
 mod objects;
 mod settings;
 mod textures;

@@ -56,6 +56,8 @@ pub struct Object {
     #[serde(skip)]
     pub created: bool,
     #[serde(skip)]
+    pub staged_only: bool,
+    #[serde(skip)]
     created_name: Option<String>,
     #[serde(skip)]
     original: Transform,
@@ -90,6 +92,7 @@ impl Object {
             transform,
             deleted: false,
             created: true,
+            staged_only: false,
             created_name: Some(record_name),
             original: transform,
             basis: Mat4::IDENTITY,
@@ -223,6 +226,7 @@ pub fn read_scn(source: &[u8], objects: &mut Vec<Object>) -> Result<()> {
             transform: original,
             deleted: false,
             created: false,
+            staged_only: false,
             created_name: None,
             original,
             basis: scn_transform(record),
@@ -282,6 +286,7 @@ pub fn read_crp(
             transform: original,
             deleted: false,
             created: false,
+            staged_only: false,
             created_name: None,
             original,
             basis: mesh.transform,
@@ -293,6 +298,13 @@ pub fn read_crp(
 }
 
 pub fn write_scn(source: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
+    write_scn_objects(source, objects.iter())
+}
+
+pub fn write_scn_objects<'a>(
+    source: &[u8],
+    objects: impl Iterator<Item = &'a Object> + Clone,
+) -> Result<Vec<u8>> {
     let mut output = Vec::with_capacity(source.len());
     let mut cursor = 0;
     let scene = Scene::parse(std::str::from_utf8(source)?)?;
@@ -308,7 +320,7 @@ pub fn write_scn(source: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
     };
     let mut original = scene.elements.into_iter().enumerate().peekable();
     let mut expected = Vec::new();
-    for object in objects {
+    for object in objects.clone() {
         let Some(record) = &object.record else {
             continue;
         };
@@ -343,10 +355,7 @@ pub fn write_scn(source: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
     }
     expected.extend(original.map(|(_, element)| element));
     output.extend_from_slice(&source[cursor..]);
-    for object in objects
-        .iter()
-        .filter(|object| object.created && !object.deleted)
-    {
+    for object in objects.filter(|object| object.created && !object.deleted) {
         let (record, element) = created_geom(object, version, line_ending)?;
         if !output.ends_with(b"\n") {
             output.extend_from_slice(line_ending.as_bytes());

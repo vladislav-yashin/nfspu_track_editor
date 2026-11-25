@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     import::TrackFiles,
+    object_import::{self, Asset, Bindings, Prepared},
     objects::{LibraryAsset, MeshKey, Object, Transform},
     textures::{Replacements, TextureCatalog, TexturePixels, TexturePreview, TextureState},
 };
@@ -48,6 +49,11 @@ enum Edit {
         before: Option<Arc<TexturePixels>>,
         after: Option<Arc<TexturePixels>>,
     },
+    Import {
+        asset: Arc<Asset>,
+        first_texture: usize,
+        id: usize,
+    },
 }
 
 pub enum ObjectEdit {
@@ -82,6 +88,8 @@ pub struct Document {
     original: Vec<u8>,
     objects: Vec<Object>,
     assets: Vec<LibraryAsset>,
+    imports: Vec<Arc<Asset>>,
+    import_generation: u64,
     object_scene: Option<Vec<u8>>,
     track_geometry: Vec<u8>,
     saved_cameras: Option<Saved<Vec<Position>>>,
@@ -102,6 +110,7 @@ struct Saved<T> {
 pub struct SaveReport {
     pub saved: Vec<PathBuf>,
     pub failed: Vec<String>,
+    pub imports_pending: bool,
 }
 
 impl SaveReport {
@@ -216,6 +225,8 @@ impl Document {
             original,
             objects: Vec::new(),
             assets: Vec::new(),
+            imports: Vec::new(),
+            import_generation: 0,
             object_scene: None,
             track_geometry: Vec::new(),
             saved_cameras: None,
@@ -245,6 +256,100 @@ impl Document {
 
     pub fn assets(&self) -> &[LibraryAsset] {
         &self.assets
+    }
+
+    pub fn imports(&self) -> &[Arc<Asset>] {
+        &self.imports
+    }
+
+    pub fn import_generation(&self) -> u64 {
+        self.import_generation
+    }
+
+    pub fn can_import_objects(&self) -> bool {
+        self.object_scene.is_some() && self.files.object_scene.is_some() && self.textures.is_some()
+    }
+
+    pub fn import_bindings(&self) -> Vec<&str> {
+        self.textures.as_ref().map_or_else(Vec::new, |catalog| {
+            catalog.opaque_bindings(&self.replacements)
+        })
+    }
+
+    pub fn check_import(&self, prepared: &Prepared, bindings: &Bindings) -> Result<()> {
+        ensure!(
+            self.can_import_objects(),
+            "Open an editable forward scene with track textures"
+        );
+        crate::crp_export::check_import_profile(&self.track_geometry)?;
+        prepared.texture_names(
+            bindings,
+            self.textures.as_ref().unwrap(),
+            &self.replacements,
+        )
+    }
+
+    pub fn preview_import(
+        &self,
+        prepared: &Arc<Prepared>,
+        bindings: &Bindings,
+        tag: [u8; 4],
+    ) -> Result<Asset> {
+        self.check_import(prepared, bindings)?;
+        prepared.assign(tag, bindings, &mut self.import_texture_names()?)
+    }
+
+    fn import_texture_names(&self) -> Result<std::collections::BTreeSet<[u8; 4]>> {
+        let catalog = self
+            .textures
+            .as_ref()
+            .context("No track texture archive is loaded")?;
+        let mut names = object_import::fsh_names(catalog.source())?;
+        names.extend(
+            self.imports
+                .iter()
+                .flat_map(|asset| asset.textures.keys().copied()),
+        );
+        Ok(names)
+    }
+
+    pub fn import_object(
+        &mut self,
+        document_id: &str,
+        revision: u64,
+        prepared: &Arc<Prepared>,
+        bindings: &Bindings,
+        position: Position,
+        rotation_degrees: Position,
+    ) -> Result<(&LibraryAsset, usize)> {
+        self.check_revision(document_id, revision)?;
+        self.check_import(prepared, bindings)?;
+        let transform = placement_transform(position, rotation_degrees)?;
+        let catalog = self.textures.as_ref().unwrap();
+        let mut names = self.import_texture_names()?;
+        let texture_count: usize = self.imports.iter().map(|asset| asset.textures.len()).sum();
+        let tags = crate::crp_export::asset_tags(&self.track_geometry)?;
+        let tag = object_import::allocate_name(b'I', |name| {
+            let tag = u32::from_le_bytes(name);
+            tags.contains(&tag)
+                || self.assets.iter().any(|asset| asset.tag == tag)
+                || self
+                    .objects
+                    .iter()
+                    .any(|object| object.source == MeshKey::Scn(tag))
+        })?;
+        let asset = Arc::new(prepared.assign(tag, bindings, &mut names)?);
+        let first_texture = catalog.source_count() + texture_count;
+        let mut imports = self.imports.clone();
+        imports.push(asset.clone());
+        crate::crp_export::append_assets(&self.track_geometry, &imports)?;
+        let id = self.push_placement(&asset.library, transform, true);
+        self.commit(Edit::Import {
+            asset,
+            first_texture,
+            id,
+        });
+        Ok((self.assets.last().unwrap(), id))
     }
 
     pub fn can_create_objects(&self) -> bool {
@@ -394,23 +499,12 @@ impl Document {
             .find(|asset| asset.tag == asset_tag)
             .with_context(|| format!("Asset tag {asset_tag} is not placeable"))?
             .clone();
-        ensure!(
-            position.iter().all(|axis| axis.is_finite()),
-            "Object coordinates must be finite numbers"
-        );
-        ensure!(
-            rotation_degrees.iter().all(|axis| axis.is_finite()),
-            "Object rotation angles must be finite numbers"
-        );
-        let transform = Transform {
-            position,
-            rotation_degrees: normalize_rotation(rotation_degrees),
-        };
-        let id = self.objects.len();
-        let name = format!("{} ({})", asset.name, asset.fourcc);
-        self.objects.push(Object::scene_placement(
-            id, name, asset.name, asset.tag, transform,
-        ));
+        let transform = placement_transform(position, rotation_degrees)?;
+        let staged_only = self
+            .imports
+            .iter()
+            .any(|entry| entry.library.tag == asset_tag);
+        let id = self.push_placement(&asset, transform, staged_only);
         self.commit(Edit::Object {
             id,
             before: None,
@@ -421,6 +515,21 @@ impl Document {
             object: self.object(id),
             changed: true,
         })
+    }
+
+    fn push_placement(
+        &mut self,
+        asset: &LibraryAsset,
+        transform: Transform,
+        staged_only: bool,
+    ) -> usize {
+        let id = self.objects.len();
+        let name = format!("{} ({})", asset.name, asset.fourcc);
+        let mut object =
+            Object::scene_placement(id, name, asset.name.clone(), asset.tag, transform);
+        object.staged_only = staged_only;
+        self.objects.push(object);
+        id
     }
 
     pub fn track_id(&self) -> &str {
@@ -533,6 +642,27 @@ impl Document {
                     self.replacements.remove(&index);
                 }
             }
+            Edit::Import {
+                ref asset,
+                first_texture,
+                id,
+            } => {
+                let catalog = self
+                    .textures
+                    .as_mut()
+                    .expect("Imported asset has a texture archive");
+                if forward {
+                    self.assets.push(asset.library.clone());
+                    catalog.register_asset(asset, first_texture);
+                    self.imports.push(asset.clone());
+                } else {
+                    self.assets.pop();
+                    catalog.unregister_asset(asset);
+                    self.imports.pop();
+                }
+                self.objects[id].deleted = !forward;
+                self.import_generation += 1;
+            }
         }
     }
 
@@ -577,6 +707,10 @@ impl Document {
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
+        !self.imports.is_empty() || self.has_in_place_changes()
+    }
+
+    pub fn has_in_place_changes(&self) -> bool {
         self.cameras_changed()
             || objects_changed(self.scene_objects(), &self.saved_scene)
             || objects_changed(self.geometry_objects(), &self.saved_geometry)
@@ -584,14 +718,26 @@ impl Document {
     }
 
     fn textures_changed(&self) -> bool {
+        let replacements = self.independent_replacements();
         match &self.saved_textures {
-            Some(saved) => self.replacements != saved.state,
-            None => !self.replacements.is_empty(),
+            Some(saved) => replacements != saved.state,
+            None => !replacements.is_empty(),
         }
     }
 
     pub fn has_pending_textures(&self) -> bool {
-        self.replacements != self.exported_textures
+        self.independent_replacements() != self.exported_textures
+    }
+
+    fn independent_replacements(&self) -> Replacements {
+        let count = self
+            .textures
+            .as_ref()
+            .map_or(0, TextureCatalog::source_count);
+        self.replacements
+            .range(..count)
+            .map(|(&index, pixels)| (index, pixels.clone()))
+            .collect()
     }
 
     pub fn export_textures(&mut self, parent: &Path) -> Result<PathBuf> {
@@ -610,7 +756,8 @@ impl Document {
             !parent.starts_with(installation),
             "Choose a staging directory outside the source installation"
         );
-        let bytes = crate::fsh_export::write(catalog.source(), &self.replacements)
+        let replacements = self.independent_replacements();
+        let bytes = crate::fsh_export::write(catalog.source(), &replacements)
             .context("Cannot serialize track texture archive")?;
         let snapshot = tempfile::Builder::new()
             .prefix("track-textures-")
@@ -632,14 +779,70 @@ impl Document {
             .persist_noclobber(&path)
             .context("Cannot publish staged texture archive")?;
         let _ = snapshot.keep();
-        self.exported_textures = self.replacements.clone();
+        self.exported_textures = replacements;
+        Ok(path)
+    }
+
+    pub fn stage_track(&self, parent: &Path) -> Result<PathBuf> {
+        let catalog = self
+            .textures
+            .as_ref()
+            .context("No track texture archive is loaded")?;
+        let (scene_path, scene) = self
+            .files
+            .object_scene
+            .as_ref()
+            .zip(self.object_scene.as_ref())
+            .context("This track has no editable forward scene")?;
+        let parent = parent
+            .canonicalize()
+            .context("Cannot open staging directory")?;
+        ensure!(
+            !parent.starts_with(self.installation.canonicalize()?),
+            "Choose a staging directory outside the source installation"
+        );
+        let crp = crate::crp_export::write(&self.track_geometry, &self.objects)?;
+        let crp = crate::crp_export::append_assets(&crp, &self.imports)?;
+        let textures = self.imports.iter().flat_map(|asset| {
+            asset
+                .textures
+                .iter()
+                .map(|(name, pixels)| (name, pixels.as_ref()))
+        });
+        let fsh = crate::fsh_export::append_entries(catalog.source(), textures)?;
+        let fsh = crate::fsh_export::write(&fsh, &self.replacements)?;
+        let scn = crate::objects::write_scn(scene, &self.objects)?;
+        let textures = object_import::fsh_names(&fsh)?;
+        ensure!(
+            self.imports
+                .iter()
+                .flat_map(|asset| asset.materials.values())
+                .all(|material| textures.contains(&material.texture)),
+            "Staged CRP refers to a missing texture"
+        );
+        let snapshot = tempfile::Builder::new()
+            .prefix(".track-pending-")
+            .tempdir_in(&parent)?;
+        for (relative, bytes) in [
+            (&self.files.geometry, crp),
+            (&self.files.fsh, fsh),
+            (scene_path, scn),
+        ] {
+            let path = snapshot.path().join(relative);
+            fs::create_dir_all(path.parent().context("Invalid staged track path")?)?;
+            let mut file = fs::File::create(path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        let path = parent.join(format!("track-{}-{}", self.files.id, Uuid::new_v4()));
+        fs::rename(snapshot.path(), &path).context("Cannot publish track snapshot")?;
         Ok(path)
     }
 
     fn scene_objects(&self) -> impl Iterator<Item = &Object> {
         self.objects
             .iter()
-            .filter(|object| matches!(object.source, MeshKey::Scn(_)))
+            .filter(|object| matches!(object.source, MeshKey::Scn(_)) && !object.staged_only)
     }
 
     fn geometry_objects(&self) -> impl Iterator<Item = &Object> {
@@ -650,6 +853,7 @@ impl Document {
 
     pub fn save_changes(&mut self) -> SaveReport {
         let mut report = SaveReport::default();
+        report.imports_pending = !self.imports.is_empty();
         if self.cameras_changed() {
             let path = self.installation.join(&self.files.camera_scene);
             let result = save_resource(
@@ -676,7 +880,10 @@ impl Document {
                 self.saved_scene.as_ref(),
                 source,
                 self.scene_objects().map(object_state).collect(),
-                crate::objects::write_scn(source, &self.objects),
+                crate::objects::write_scn_objects(
+                    source,
+                    self.objects.iter().filter(|object| !object.staged_only),
+                ),
             );
             report.record(&path, &mut self.saved_scene, result);
         }
@@ -697,18 +904,35 @@ impl Document {
         {
             let path = self.installation.join(&self.files.fsh);
             let original = catalog.source();
+            let replacements = self.independent_replacements();
+            let bytes = crate::fsh_export::write(original, &replacements);
             let result = save_resource(
                 &self.installation,
                 &path,
                 self.saved_textures.as_ref(),
                 original,
-                self.replacements.clone(),
-                crate::fsh_export::write(original, &self.replacements),
+                replacements,
+                bytes,
             );
             report.record(&path, &mut self.saved_textures, result);
         }
         report
     }
+}
+
+fn placement_transform(position: Position, rotation_degrees: Position) -> Result<Transform> {
+    ensure!(
+        position.iter().all(|axis| axis.is_finite()),
+        "Object coordinates must be finite numbers"
+    );
+    ensure!(
+        rotation_degrees.iter().all(|axis| axis.is_finite()),
+        "Object rotation angles must be finite numbers"
+    );
+    Ok(Transform {
+        position,
+        rotation_degrees: normalize_rotation(rotation_degrees),
+    })
 }
 
 fn object_state(object: &Object) -> Option<Transform> {

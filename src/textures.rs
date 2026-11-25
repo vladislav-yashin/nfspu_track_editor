@@ -33,6 +33,7 @@ struct TextureEntry {
     width: u32,
     height: u32,
     mip_count: u32,
+    has_alpha: bool,
     has_attachments: bool,
     original: Box<[u8]>,
 }
@@ -55,6 +56,7 @@ pub struct TexturePreview<'a> {
 
 pub struct TextureCatalog {
     source: Vec<u8>,
+    source_count: usize,
     entries: BTreeMap<usize, TextureEntry>,
     names: HashMap<String, usize>,
     meshes: HashMap<MeshKey, Vec<usize>>,
@@ -98,12 +100,14 @@ impl TextureCatalog {
         }
         let mut entries = BTreeMap::new();
         let mut names = HashMap::new();
-        for index in used {
-            let image = &images[index];
+        for (index, image) in images.iter().enumerate() {
             let Some(entry) = fsh.entries.get(index) else {
                 continue;
             };
             if entry.name != image.name || counts[entry.name.as_str()] != 1 {
+                continue;
+            }
+            if !used.contains(&index) && image.has_alpha {
                 continue;
             }
             names.insert(entry.name.clone(), index);
@@ -114,6 +118,7 @@ impl TextureCatalog {
                     width: image.width,
                     height: image.height,
                     mip_count: entry.blocks[0].mip_levels(),
+                    has_alpha: image.has_alpha,
                     has_attachments: crate::fsh_export::attachments(entry).next().is_some(),
                     original: image.mips[0].clone().into_boxed_slice(),
                 },
@@ -123,6 +128,7 @@ impl TextureCatalog {
             indices.retain(|index| entries.contains_key(index));
         }
         Ok(Self {
+            source_count: fsh.entries.len(),
             source,
             entries,
             names,
@@ -193,10 +199,72 @@ impl TextureCatalog {
     pub fn source(&self) -> &[u8] {
         &self.source
     }
+
+    pub fn source_count(&self) -> usize {
+        self.source_count
+    }
+
+    pub fn register_asset(&mut self, asset: &crate::object_import::Asset, start: usize) {
+        for (offset, (name, pixels)) in asset.textures.iter().enumerate() {
+            let index = start + offset;
+            let name = String::from_utf8_lossy(name).into_owned();
+            self.names.insert(name.clone(), index);
+            self.entries.insert(
+                index,
+                TextureEntry {
+                    name,
+                    width: pixels.width,
+                    height: pixels.height,
+                    mip_count: pixels.mips.len() as u32,
+                    has_alpha: pixels.has_alpha,
+                    has_attachments: false,
+                    original: pixels.mips[0].clone().into_boxed_slice(),
+                },
+            );
+        }
+        let mut indices: Vec<_> = asset
+            .materials
+            .values()
+            .filter_map(|material| {
+                self.names
+                    .get(std::str::from_utf8(&material.texture).ok()?)
+                    .copied()
+            })
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        self.meshes.insert(MeshKey::Scn(asset.library.tag), indices);
+    }
+
+    pub fn unregister_asset(&mut self, asset: &crate::object_import::Asset) {
+        self.meshes.remove(&MeshKey::Scn(asset.library.tag));
+        for name in asset.textures.keys() {
+            if let Some(index) = self.names.remove(String::from_utf8_lossy(name).as_ref()) {
+                self.entries.remove(&index);
+            }
+        }
+    }
+
+    pub fn opaque_bindings(&self, replacements: &Replacements) -> Vec<&str> {
+        let mut names: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(index, entry)| {
+                entry.name.len() == 4
+                    && entry.name.bytes().all(|b| b.is_ascii_graphic())
+                    && replacements
+                        .get(index)
+                        .map_or_else(|| !entry.has_alpha, |pixels| !pixels.has_alpha)
+            })
+            .map(|(_, entry)| entry.name.as_str())
+            .collect();
+        names.sort_unstable();
+        names
+    }
 }
 
 impl TexturePixels {
-    fn new(width: u32, height: u32, rgba: Vec<u8>, levels: u32) -> Self {
+    pub fn new(width: u32, height: u32, rgba: Vec<u8>, levels: u32) -> Self {
         let has_alpha = rgba.chunks_exact(4).any(|pixel| pixel[3] < 255);
         let mut mips = vec![rgba];
         let (mut w, mut h) = (width as usize, height as usize);
@@ -247,6 +315,14 @@ fn decode_png(bytes: &[u8], entry: &TextureEntry) -> Result<([u32; 2], Vec<u8>)>
     if entry.has_attachments {
         crate::fsh_export::check_image_block_size(width, height, entry.mip_count)?;
     }
+    read_png_pixels(decoder, width, height)
+}
+
+pub fn read_png_pixels(
+    mut decoder: png::Decoder<Cursor<&[u8]>>,
+    width: u32,
+    height: u32,
+) -> Result<([u32; 2], Vec<u8>)> {
     let pixel_count = usize::try_from(u64::from(width) * u64::from(height))?;
     decoder.set_limits(png::Limits {
         bytes: MAX_PNG_BYTES.saturating_add(pixel_count.saturating_mul(8)),
