@@ -30,7 +30,7 @@ cargo test --locked installed_alps_resources_save_round_trip -- --ignored
 
 ## Edit and save
 
-1. Open **Cameras** in the **Scene** panel and select a camera from the list or viewport. Use **Focus** above the viewport to center the view. With the pointer over the viewport, hold **W/S** to move along the view direction or **A/D** to strafe. Hold the right mouse button and move the mouse to look around.
+1. Switch the **Scene** panel to **Cameras** and select a camera from the list or viewport. Use **Focus** above the viewport to center the view. With the pointer over the viewport, hold **W/S** to move along the view direction or **A/D** to strafe. Hold the right mouse button and move the mouse to look around.
 2. Enter the X, Y, and Z coordinates in the **Inspector** and select **Apply position**. In a narrow window, use **Inspector** above the viewport to open the fields and **Close** to give the space back to the scene. Use **Undo** and **Redo** for both manual and MCP edits.
 3. Choose **Save changes** to overwrite the edited files under `GameData/Track` in the installation from which you opened the active track. The editor keeps the original filenames and skips unchanged files. The status bar lists saved files and any failures. Undo and Redo remain available after saving, and you can save a reverted edit.
 
@@ -40,7 +40,7 @@ Saving a camera scene changes only edited position tokens. Trigger data, camera 
 
 ### Edit objects and track geometry
 
-Open **Objects** and click an object's mesh in the viewport or select an item from the list. The list labels forward scene placements as **SCN** and drawable track articles as **CRP**. Filter by name or ID and use **Focus** to center the view on the selected object. Clicking empty viewport space clears the selection.
+The **Scene** panel opens on **Objects**; switch back to it if you are in **Cameras**. Click an object's mesh in the viewport or select an item from the list. The list labels forward scene placements as **SCN** and drawable track articles as **CRP**. Filter by name or ID and use **Focus** to center the view on the selected object. Clicking empty viewport space clears the selection.
 
 Choose **Add object…** above the object list to place another prop from the track library. Select an asset by name or tag, inspect it in the preview, adjust the initial X, Y, and Z position and rotation, and choose **Create**. The preview rotates the selected asset continuously so you can inspect it from all sides, and a long asset list scrolls in its own column. The fields start from the selected object's transform, or from the current view target when nothing is selected. The new placement uses the asset's native scale, becomes selected, and can be moved, rotated, deleted, undone, and redone like an imported object. Creation is unavailable for tracks without an editable forward scene or with no drawable library assets.
 

@@ -306,7 +306,7 @@ impl Editor {
             preview: None,
             view: View::near([0.0; 3]),
             draft: None,
-            objects_tab: false,
+            objects_tab: true,
             selected_object: None,
             object_draft: None,
             create_object_draft: None,
@@ -571,18 +571,18 @@ impl Editor {
         ui.heading("Scene");
         ui.horizontal(|ui| {
             if ui
+                .selectable_value(&mut self.objects_tab, true, "Objects")
+                .changed()
+            {
+                self.draft = None;
+            }
+            if ui
                 .selectable_value(&mut self.objects_tab, false, "Cameras")
                 .changed()
             {
                 self.object_drag = None;
                 self.delete_request = None;
                 self.create_object_draft = None;
-            }
-            if ui
-                .selectable_value(&mut self.objects_tab, true, "Objects")
-                .changed()
-            {
-                self.draft = None;
             }
         });
         ui.separator();

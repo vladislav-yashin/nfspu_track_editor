@@ -228,7 +228,13 @@ The Windows executable SHALL open the graphical editor without creating a consol
 
 ### Requirement: Navigate the active track from a scene list
 
-The editor SHALL provide a scene list alongside the 3D viewport with explicit Cameras and Objects modes. The list SHALL use the available panel height and reflect the selection for the active mode. Object rows SHALL show the name as the primary label and identify the source and ID. The Objects mode SHALL retain filtering by name or ID.
+The editor SHALL provide a scene list alongside the 3D viewport with explicit Objects and Cameras modes. The list SHALL present Objects before Cameras and SHALL open in Objects mode. The list SHALL use the available panel height and reflect the selection for the active mode. Object rows SHALL show the name as the primary label and identify the source and ID. The Objects mode SHALL retain filtering by name or ID.
+
+#### Scenario: Open the scene list
+
+- **WHEN** the editor shows the scene list
+- **THEN** the Objects mode is active and its label precedes the Cameras label
+- **AND** the Objects mode lists the active track's objects, or an empty list when no track is open
 
 #### Scenario: Find and focus a track object
 
