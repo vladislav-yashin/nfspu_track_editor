@@ -10,7 +10,7 @@ Use Rust 1.95 or later, a working Windows Rust linker toolchain, and a graphics 
 cargo run --locked
 ```
 
-Choose **Track… → Open installation…** and select the game folder containing `GameData`. The editor opens the first track in sorted order; use **Track…** to switch to another track. The header shows the loaded track. Use **Save changes** before switching tracks to keep your edits. Saving writes only the active track's installation; verify staged exports on a separate copy.
+Choose **Track… → Open installation…** and select the game folder containing `GameData`. The editor opens the first track in sorted order. Use **Track…** to switch to another track. The header shows the loaded track. Use **Save changes** for camera, object, and texture edits and **Stage track…** for collision edge edits. Verify staged exports on a separate copy.
 
 List track IDs or inspect a particular track from a terminal.
 
@@ -164,6 +164,24 @@ Send the same model to `import_object` with the document and revision from inspe
 ```
 
 The result includes `asset_tag`, `placement_id`, the new `revision`, and conversion `diagnostics`. Invalid input returns `invalid_import` with a message. A stale document or revision returns `conflict`. Use **Save changes** in the editor to write the imported resources to the active installation in one transaction, or **Stage track…** to export a separate snapshot.
+
+## Edit and stage track collision edges
+
+Open **Edges** in the Scene panel to turn on the collision overlay. Select a line in the viewport or an indexed record in the list. The inspector shows the ordered game-space XYZ endpoints and effective wall material. Endpoint 1 is teal and endpoint 2 is amber. Double-click a record or use **Focus** to center it. Switch to **Objects** or **Cameras** to hide the overlay.
+
+Enter an ID to locate a specific record, including a duplicate. Use **Diagnostics only** to find records that the loader collapses or filters. Collapsed records appear at their effective coordinates. Select filtered records from the list. A track without an EDG displays an unavailable message in the **Edges** tab.
+
+Change endpoint coordinates or choose a wall material, then click **Apply edge**. Each effective application is one Undo step. Coordinate changes must be finite, have a nondegenerate XZ direction, and span at most 100 units on each of X and Z. Choose **Keep** in the material menu to preserve the current material byte, including legacy values that fall back to rock.
+
+Choose **Stage track…** and select a folder outside the active installation. The snapshot directory contains the EDG alongside the CRP, FSH, and any available forward SCN under their original game-relative paths. Copy the staged `GameData` files over an isolated full installation, open that installation in the editor, and confirm the edited record. **Save changes** leaves the EDG untouched. Switching tracks requires confirmation whenever the current edge data differs from the loaded file, even after staging.
+
+## Verify a collision edge in OpenUnleashed
+
+Use a full isolated game-data copy and separate saves as in the [scene verification procedure](#verify-a-scene-in-openunleashed). Choose a replay that contacts the selected edge in the baseline. A useful test edge lies at a drivable boundary, where the car can cross it into an area without a drivable patch.
+
+1. Record the source and isolated EDG hashes with `Get-FileHash`. Keep a baseline copy of the isolated EDG. Set `RUST_LOG=info` for the `walls` counts in the autotest log and `NFS_PA_TRACE` to the path for the per-tick vehicle CSV. Run the replay and capture both around the selected edge.
+2. Change the endpoints, stage the track, and copy only the staged EDG over its game-relative path in the isolated copy. Rerun the same replay with the same executable, start state, duration, and settings. Compare contact timing and the vehicle trace with the baseline.
+3. Restore the isolated baseline EDG and rerun the replay. Verify that contacts and the trace return to baseline behavior and that the source hashes are unchanged.
 
 ## Verify a scene in OpenUnleashed
 

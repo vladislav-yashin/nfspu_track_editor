@@ -1,4 +1,4 @@
-use crate::{objects::MeshKey, textures::TextureCatalog};
+use crate::{collision_edges::CollisionEdges, objects::MeshKey, textures::TextureCatalog};
 use anyhow::{Context, Result, ensure};
 use nfs_assets::{
     GamePaths,
@@ -19,6 +19,7 @@ pub struct TrackFiles {
     pub object_scene: Option<PathBuf>,
     pub geometry: PathBuf,
     pub fsh: PathBuf,
+    pub edg: Option<PathBuf>,
 }
 
 pub struct Installation {
@@ -61,6 +62,7 @@ impl Installation {
                     object_scene: files.get(&format!("{id}_fstart.scn")).cloned(),
                     geometry: files.get(&format!("{id}.crp"))?.clone(),
                     fsh: files.get(&format!("{id}.fsh"))?.clone(),
+                    edg: files.get(&format!("{id}.edg")).cloned(),
                 })
             })
             .collect();
@@ -94,6 +96,7 @@ pub struct Track {
     pub texture_catalog: TextureCatalog,
     pub object_scene: Option<Vec<u8>>,
     pub track_geometry: Vec<u8>,
+    pub edges: Option<CollisionEdges>,
     pub objects: Vec<crate::objects::Object>,
     pub assets: Vec<crate::objects::LibraryAsset>,
     pub imported_tags: BTreeSet<u32>,
@@ -219,6 +222,7 @@ impl Track {
             .transpose()?;
         let track_geometry = fs::read(root.join(&files.geometry))
             .with_context(|| format!("Cannot read {geometry_name}"))?;
+        let edges = CollisionEdges::load(root, files.edg.as_deref())?;
         let mut objects = Vec::new();
         if let Some((path, source)) = files.object_scene.as_ref().zip(object_scene.as_ref()) {
             crate::objects::read_scn(source, &mut objects)
@@ -239,6 +243,7 @@ impl Track {
             texture_catalog,
             object_scene,
             track_geometry,
+            edges,
             objects,
             assets,
             imported_tags,
@@ -265,6 +270,9 @@ mod tests {
             }
         }
         fs::write(dir.join("Coastal_FStart.SCN"), []).unwrap();
+        let mut edg = 123u32.to_le_bytes().to_vec();
+        edg.extend([0; 56]);
+        fs::write(dir.join("Coastal.EdG"), &edg).unwrap();
         let installation = Installation::discover(root.path()).unwrap();
         let ids: Vec<_> = installation
             .tracks
@@ -273,7 +281,22 @@ mod tests {
             .collect();
         assert_eq!(ids, ["castle", "coastal"]);
         assert!(installation.tracks[0].object_scene.is_none());
+        assert!(
+            CollisionEdges::load(root.path(), installation.tracks[0].edg.as_deref())
+                .unwrap()
+                .is_none()
+        );
         let coastal = &installation.tracks[1];
+        assert_eq!(
+            coastal.edg.as_ref().unwrap().file_name().unwrap(),
+            "Coastal.EdG"
+        );
+        let edges = CollisionEdges::load(root.path(), coastal.edg.as_deref())
+            .unwrap()
+            .unwrap();
+        assert_eq!(edges.len(), 2);
+        assert_eq!(edges.get(0), edges.get(1));
+        assert_eq!(edges.serialize().unwrap(), edg);
         assert_eq!(
             coastal.camera_scene.file_name().unwrap(),
             "Coastal_Cameras.SCN"

@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod collision_edges;
 mod crp_export;
 mod document;
 mod file_transaction;

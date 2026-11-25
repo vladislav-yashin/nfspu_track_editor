@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use nfs_formats::edg::EdgeSegment;
 use nfs_formats::scn::{ElementKind, Scene};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +12,7 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
+    collision_edges::{self, CollisionEdges},
     file_transaction::{self, PendingWrite},
     import::TrackFiles,
     object_import::{self, Asset, Bindings, Prepared},
@@ -40,6 +42,11 @@ struct Move {
 
 enum Edit {
     Camera(Move),
+    Edge {
+        id: usize,
+        before: EdgeSegment,
+        after: EdgeSegment,
+    },
     Object {
         id: usize,
         before: Option<Transform>,
@@ -94,6 +101,7 @@ pub struct Document {
     import_generation: u64,
     object_scene: Option<Vec<u8>>,
     track_geometry: Vec<u8>,
+    pub edges: Option<CollisionEdges>,
     saved_cameras: Option<Saved<Vec<Position>>>,
     saved_scene: Option<Saved<Vec<Option<Transform>>>>,
     saved_geometry: Option<Saved<Vec<Option<Transform>>>>,
@@ -232,6 +240,7 @@ impl Document {
             import_generation: 0,
             object_scene: None,
             track_geometry: Vec::new(),
+            edges: None,
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
@@ -579,6 +588,25 @@ impl Document {
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
+
+    pub fn edit_edge(
+        &mut self,
+        id: usize,
+        endpoints: [Position; 2],
+        material: Option<u8>,
+    ) -> Result<bool> {
+        let before = self
+            .edges
+            .as_ref()
+            .and_then(|edges| edges.get(id))
+            .context("Select an existing collision edge")?;
+        let after = collision_edges::edited_edge(before, endpoints, material)?;
+        let changed = !collision_edges::record_eq(before, after);
+        if changed {
+            self.commit(Edit::Edge { id, before, after });
+        }
+        Ok(changed)
+    }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
@@ -608,6 +636,12 @@ impl Document {
 
     fn apply(&mut self, edit: &Edit, forward: bool) {
         match *edit {
+            Edit::Edge { id, before, after } => {
+                self.edges
+                    .as_mut()
+                    .expect("Edge history has an EDG")
+                    .set(id, if forward { after } else { before });
+            }
             Edit::Camera(ref movement) => {
                 self.cameras[movement.id].position = if forward {
                     movement.after
@@ -699,7 +733,11 @@ impl Document {
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
-        self.has_in_place_changes()
+        self.has_in_place_changes() || self.has_edge_changes()
+    }
+
+    pub fn has_edge_changes(&self) -> bool {
+        self.edges.as_ref().is_some_and(CollisionEdges::changed)
     }
 
     pub fn has_in_place_changes(&self) -> bool {
@@ -801,13 +839,16 @@ impl Document {
         Ok(path)
     }
 
+    pub fn can_stage_track(&self) -> bool {
+        self.can_import_objects()
+            || (self.edges.is_some() && self.files.edg.is_some() && self.textures.is_some())
+    }
+
     pub fn stage_track(&self, parent: &Path) -> Result<PathBuf> {
-        let (scene_path, _) = self
-            .files
-            .object_scene
-            .as_ref()
-            .zip(self.object_scene.as_ref())
-            .context("This track has no editable forward scene")?;
+        ensure!(
+            self.can_stage_track(),
+            "This track has no editable forward scene or EDG"
+        );
         let parent = parent
             .canonicalize()
             .context("Cannot open staging directory")?;
@@ -817,16 +858,23 @@ impl Document {
         );
         let crp = self.geometry_bytes()?;
         let fsh = self.texture_bytes()?;
-        let scn = self.scene_bytes()?;
         self.validate_import_textures(&fsh)?;
+        let mut resources = vec![(&self.files.geometry, crp), (&self.files.fsh, fsh)];
+        if let Some((path, _)) = self
+            .files
+            .object_scene
+            .as_ref()
+            .zip(self.object_scene.as_ref())
+        {
+            resources.push((path, self.scene_bytes()?));
+        }
+        if let Some((path, edges)) = self.files.edg.as_ref().zip(self.edges.as_ref()) {
+            resources.push((path, edges.serialize()?));
+        }
         let snapshot = tempfile::Builder::new()
             .prefix(".track-pending-")
             .tempdir_in(&parent)?;
-        for (relative, bytes) in [
-            (&self.files.geometry, crp),
-            (&self.files.fsh, fsh),
-            (scene_path, scn),
-        ] {
+        for (relative, bytes) in resources {
             let path = snapshot.path().join(relative);
             fs::create_dir_all(path.parent().context("Invalid staged track path")?)?;
             let mut file = fs::File::create(path)?;
@@ -1097,6 +1145,7 @@ pub fn track_fixture() -> TrackFiles {
         object_scene: Some("GameData/Track/Coastal_FStart.scn".into()),
         geometry: "GameData/Track/Coastal.crp".into(),
         fsh: "GameData/Track/Coastal.FSH".into(),
+        edg: None,
     }
 }
 
@@ -1209,6 +1258,106 @@ mod tests {
         document.undo();
         document.move_selected([5.0, 2.0, 3.0]).unwrap();
         assert!(!document.can_redo());
+    }
+
+    #[test]
+    fn collision_edges_stage_without_forward_scene_and_share_history() {
+        use crate::{collision_edges::EffectiveEdge, textures::test_support::catalog};
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let relative = PathBuf::from("GameData/Track/Coastal.EdG");
+        document.files.edg = Some(relative.clone());
+        document.files.object_scene = None;
+        document.load_objects(Vec::new(), None, minimal_crp());
+        document.load_textures(catalog());
+
+        let mut original = 29087_u32.to_le_bytes().to_vec();
+        let start = [-0.0_f32, 2.0, 3.0];
+        let end = [6.0_f32, 2.0, 3.0];
+        for finish in [end, end, [0.0, 9.0, 3.0], [120.0, 2.0, 3.0]] {
+            original.extend(0xccbb_aa00_u32.to_le_bytes());
+            for axis in start.into_iter().chain(finish) {
+                original.extend(axis.to_le_bytes());
+            }
+        }
+        let source_edg = write_resource(&document.installation, &relative, &original);
+        document.edges = CollisionEdges::load(&document.installation, Some(&relative)).unwrap();
+        assert!(!document.can_import_objects());
+        assert!(document.can_stage_track());
+        let baseline = document.stage_track(staging.path()).unwrap();
+        assert_eq!(fs::read(baseline.join(&relative)).unwrap(), original);
+        assert!(baseline.join(&document.files.geometry).is_file());
+        assert!(baseline.join(&document.files.fsh).is_file());
+
+        let filtered = document.edges.as_ref().unwrap().get(2).unwrap();
+        assert!(EffectiveEdge::new(filtered).filtered);
+        let collapsed = EffectiveEdge::new(document.edges.as_ref().unwrap().get(3).unwrap());
+        assert!(collapsed.collapsed && !collapsed.filtered);
+        assert_eq!(collapsed.endpoints, [[120.0, 2.0, 3.0], [121.0, 2.0, 3.0]]);
+        assert_eq!(
+            collision_edges::material_name(filtered.tag as u8),
+            "Rock (fallback)"
+        );
+        for finish in [
+            start,
+            [0.0001, 9.0, 3.0],
+            [101.0, 2.0, 3.0],
+            [f32::NAN, 2.0, 3.0],
+        ] {
+            assert!(document.edit_edge(1, [start, finish], Some(0x10)).is_err());
+        }
+        assert!(!document.edit_edge(1, [start, end], None).unwrap());
+        assert_eq!(document.revision(), 0);
+        assert!(!document.can_undo());
+
+        assert!(
+            document
+                .edit_edge(2, [filtered.p1, filtered.p2], Some(0x10))
+                .unwrap()
+        );
+        let material = document.stage_track(staging.path()).unwrap();
+        let mut expected = original.clone();
+        expected[4 + 2 * 28] = 0x10;
+        assert_eq!(fs::read(material.join(&relative)).unwrap(), expected);
+        assert_eq!(document.revision(), 1);
+        assert!(document.has_unsaved_changes());
+        assert!(!document.has_in_place_changes());
+        assert!(document.save_changes().saved.is_empty());
+
+        assert!(
+            document
+                .edit_edge(1, [[0.0, 2.0, 3.0], [7.0, 2.0, 3.0]], None)
+                .unwrap()
+        );
+        let moved = document.stage_track(staging.path()).unwrap();
+        let offset = 4 + 28 + 4 + 3 * 4;
+        expected[offset..offset + 4].copy_from_slice(&7.0_f32.to_le_bytes());
+        assert_eq!(fs::read(moved.join(&relative)).unwrap(), expected);
+        assert_eq!(document.revision(), 2);
+        document.undo();
+        assert_eq!(document.edges.as_ref().unwrap().get(1).unwrap().p2, end);
+        document.undo();
+        assert!(!document.has_unsaved_changes());
+        let restored = document.stage_track(staging.path()).unwrap();
+        assert_eq!(fs::read(restored.join(&relative)).unwrap(), original);
+        document.redo();
+        document.redo();
+        assert!(document.has_unsaved_changes());
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            expected
+        );
+        assert_eq!(fs::read(source_edg).unwrap(), original);
+        assert_eq!(fs::read(moved.join(&relative)).unwrap(), expected);
+
+        // Make EDG publication fail after CRP and FSH preparation and writing.
+        document.files.edg = Some(document.files.geometry.join("Coastal.EdG"));
+        let count = fs::read_dir(staging.path()).unwrap().count();
+        assert!(document.stage_track(staging.path()).is_err());
+        assert_eq!(fs::read_dir(staging.path()).unwrap().count(), count);
+        assert!(document.has_edge_changes());
     }
 
     #[test]

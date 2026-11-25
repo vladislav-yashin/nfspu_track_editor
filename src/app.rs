@@ -1,4 +1,5 @@
 use crate::{
+    collision_edges::{CollisionEdges, EffectiveEdge, MATERIALS, material_name},
     document::{Document, ObjectEdit, Position},
     import::{Installation, SurfaceMaterial, SurfaceTexture, drawable_articles},
     mcp::{Endpoint, SharedDocument},
@@ -42,6 +43,13 @@ const GIZMO_HIT_PIXELS: f32 = 9.0;
 const DRAG_THRESHOLD_PIXELS: f32 = 4.0;
 const DELETE_OFFSET_PIXELS: f32 = 108.0;
 const DELETE_HIT_PIXELS: f32 = 13.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum SceneTab {
+    Objects,
+    Cameras,
+    Edges,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GizmoMode {
@@ -150,6 +158,11 @@ struct Draft {
     revision: u64,
     position: Position,
     fields: [String; 3],
+}
+
+struct EdgeDraft {
+    fields: [[String; 3]; 2],
+    material: Option<u8>,
 }
 
 struct ObjectDraft {
@@ -369,7 +382,11 @@ struct Editor {
     retired_import_preview: Option<Arc<Preview>>,
     view: View,
     draft: Option<Draft>,
-    objects_tab: bool,
+    scene_tab: SceneTab,
+    selected_edge: Option<usize>,
+    edge_draft: Option<EdgeDraft>,
+    edge_diagnostics_only: bool,
+    edge_filter: String,
     selected_object: Option<usize>,
     object_draft: Option<ObjectDraft>,
     create_object_draft: Option<CreateObjectDraft>,
@@ -425,7 +442,11 @@ impl Editor {
             retired_import_preview: None,
             view: View::near([0.0; 3]),
             draft: None,
-            objects_tab: true,
+            scene_tab: SceneTab::Objects,
+            selected_edge: None,
+            edge_draft: None,
+            edge_diagnostics_only: false,
+            edge_filter: String::new(),
             selected_object: None,
             object_draft: None,
             create_object_draft: None,
@@ -480,6 +501,7 @@ impl Editor {
             let mut document =
                 Document::new(track.root, track.files, track.camera_bytes, &track.scene)?;
             document.load_objects(track.objects, track.object_scene, track.track_geometry);
+            document.edges = track.edges;
             document.load_assets(track.assets);
             document.load_textures(track.texture_catalog);
             let render_track = RenderTrack {
@@ -502,6 +524,10 @@ impl Editor {
             }
             *active = Some(document);
             self.draft = None;
+            self.selected_edge = None;
+            self.edge_draft = None;
+            self.edge_diagnostics_only = false;
+            self.edge_filter.clear();
             self.selected_object = None;
             self.texture_previews.select(None);
             self.object_draft = None;
@@ -589,6 +615,7 @@ impl Editor {
                 }
                 self.draft = None;
                 self.object_draft = None;
+                self.edge_draft = None;
                 self.object_drag = None;
                 self.delete_request = None;
                 let status = if undo_clicked {
@@ -605,7 +632,7 @@ impl Editor {
                         (
                             document.has_in_place_changes(),
                             document.has_pending_textures(),
-                            document.can_import_objects(),
+                            document.can_stage_track(),
                         )
                     },
                 );
@@ -626,7 +653,7 @@ impl Editor {
                         .clicked();
                     let stage = ui
                         .add_enabled(can_stage, egui::Button::new("Stage track…"))
-                        .on_hover_text("Export CRP, FSH and forward SCN together")
+                        .on_hover_text("Export CRP, FSH and any available forward SCN and EDG")
                         .clicked();
                     (save, export, stage)
                 })
@@ -722,30 +749,27 @@ impl Editor {
 
     fn scene_panel(&mut self, ui: &mut egui::Ui) {
         ui.heading("Scene");
+        let previous_tab = self.scene_tab;
         ui.horizontal(|ui| {
-            if ui
-                .selectable_value(&mut self.objects_tab, true, "Objects")
-                .changed()
-            {
-                self.draft = None;
-            }
-            if ui
-                .selectable_value(&mut self.objects_tab, false, "Cameras")
-                .changed()
-            {
-                self.object_drag = None;
-                self.delete_request = None;
-                self.create_object_draft = None;
-            }
+            ui.selectable_value(&mut self.scene_tab, SceneTab::Objects, "Objects");
+            ui.selectable_value(&mut self.scene_tab, SceneTab::Cameras, "Cameras");
+            ui.selectable_value(&mut self.scene_tab, SceneTab::Edges, "Edges")
+                .on_hover_text("Show and select collision edges in the viewport");
         });
+        if previous_tab != self.scene_tab {
+            self.draft = None;
+            self.object_drag = None;
+            self.delete_request = None;
+            self.create_object_draft = None;
+        }
         ui.separator();
         let document = self.document.clone();
         let mut state = document.lock().expect("editor state");
         if let Some(document) = state.as_mut() {
-            if self.objects_tab {
-                self.object_list(ui, document);
-            } else {
-                self.camera_list(ui, document);
+            match self.scene_tab {
+                SceneTab::Objects => self.object_list(ui, document),
+                SceneTab::Cameras => self.camera_list(ui, document),
+                SceneTab::Edges => self.edge_list(ui, document),
             }
         }
     }
@@ -950,6 +974,79 @@ impl Editor {
         }
     }
 
+    fn select_edge(&mut self, id: usize) {
+        if self.selected_edge != Some(id) {
+            self.selected_edge = Some(id);
+            self.edge_draft = None;
+        }
+    }
+
+    fn edge_list(&mut self, ui: &mut egui::Ui, document: &Document) {
+        let Some(edges) = &document.edges else {
+            ui.label("Collision edges unavailable. This track has no EDG file.");
+            return;
+        };
+        ui.label(format!("{} collision edges", edges.len()));
+        if document.has_edge_changes() {
+            ui.label(RichText::new("Edge edits are included in Stage track…").color(WARNING));
+        }
+        let mut filter_changed = ui
+            .checkbox(&mut self.edge_diagnostics_only, "Diagnostics only")
+            .changed();
+        filter_changed |= ui
+            .add(
+                egui::TextEdit::singleline(&mut self.edge_filter)
+                    .hint_text("Find by record ID")
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+        let filter = self.edge_filter.trim();
+        let matching_id = filter.parse::<usize>().ok();
+        let rows: Vec<_> = edges
+            .iter()
+            .filter(|(id, _)| filter.is_empty() || matching_id == Some(*id))
+            .filter_map(|(id, edge)| {
+                let effective = EffectiveEdge::new(edge);
+                let diagnostic = edge_diagnostic(&effective);
+                (!self.edge_diagnostics_only || diagnostic.is_some())
+                    .then_some((id, edge, effective, diagnostic))
+            })
+            .collect();
+        let mut scroll = egui::ScrollArea::vertical().id_salt("edge-list");
+        if filter_changed {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        if std::mem::take(&mut self.reveal_selection)
+            && let Some(index) = rows
+                .iter()
+                .position(|(id, _, _, _)| Some(*id) == self.selected_edge)
+        {
+            scroll = reveal_scene_row(scroll, ui, index);
+        }
+        if rows.is_empty() {
+            ui.label("No matching collision edges.");
+        }
+        scroll.show_rows(ui, SCENE_ROW_HEIGHT, rows.len(), |ui, range| {
+            for (id, edge, effective, diagnostic) in &rows[range] {
+                let response = scene_row(
+                    ui,
+                    *id,
+                    &format!("Edge #{id}"),
+                    diagnostic.unwrap_or_else(|| material_name(edge.tag as u8)),
+                    self.selected_edge == Some(*id),
+                );
+                if response.clicked() {
+                    self.select_edge(*id);
+                }
+                if response.double_clicked()
+                    && let Some(position) = edge_focus(effective)
+                {
+                    self.view.focus(position);
+                }
+            }
+        });
+    }
+
     fn inspector(&mut self, ui: &mut egui::Ui, compact: bool) {
         ui.horizontal(|ui| {
             ui.heading("Inspector");
@@ -967,12 +1064,10 @@ impl Editor {
         if let Some(document) = state.as_mut() {
             egui::ScrollArea::vertical()
                 .id_salt("inspector-properties")
-                .show(ui, |ui| {
-                    if self.objects_tab {
-                        self.object_inspector(ui, document);
-                    } else {
-                        self.camera_inspector(ui, document);
-                    }
+                .show(ui, |ui| match self.scene_tab {
+                    SceneTab::Objects => self.object_inspector(ui, document),
+                    SceneTab::Cameras => self.camera_inspector(ui, document),
+                    SceneTab::Edges => self.edge_inspector(ui, document),
                 });
         }
     }
@@ -1150,7 +1245,8 @@ impl Editor {
         let guard = self.document.lock().expect("editor state");
         let document = guard.as_ref();
         let selection = self.selected_object.filter(|&id| {
-            self.objects_tab && document.is_some_and(|document| document.object(id).is_some())
+            self.scene_tab == SceneTab::Objects
+                && document.is_some_and(|document| document.object(id).is_some())
         });
         self.texture_previews.select(selection);
         let Some(name) = self.texture_previews.open.as_deref() else {
@@ -1282,23 +1378,114 @@ impl Editor {
         }
     }
 
+    fn edge_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document) {
+        let Some(edges) = &document.edges else {
+            ui.label("Collision edges unavailable.");
+            return;
+        };
+        let Some((id, edge)) = self
+            .selected_edge
+            .and_then(|id| edges.get(id).map(|edge| (id, edge)))
+        else {
+            ui.label("Select an edge in the list or viewport.");
+            return;
+        };
+        ui.label(RichText::new(format!("Edge #{id}")).strong());
+        let effective = EffectiveEdge::new(edge);
+        if let Some(diagnostic) = edge_diagnostic(&effective) {
+            ui.label(RichText::new(diagnostic).color(WARNING));
+        }
+        if effective.collapsed {
+            let [a, b] = effective.endpoints;
+            ui.label("Effective endpoints (XYZ)");
+            ui.monospace(format!("1  {}, {}, {}", a[0], a[1], a[2]));
+            ui.monospace(format!("2  {}, {}, {}", b[0], b[1], b[2]));
+        }
+        if !effective.filtered {
+            let [a, b] = effective.endpoints.map(Vec3::from);
+            let delta = b - a;
+            ui.monospace(format!("1 → 2  ΔXZ ({:.3}, {:.3})", delta.x, delta.z));
+        }
+        let endpoints = [edge.p1, edge.p2];
+        let current_fields = endpoints.map(|point| point.map(|axis| axis.to_string()));
+        let draft = self.edge_draft.get_or_insert_with(|| EdgeDraft {
+            fields: current_fields.clone(),
+            material: None,
+        });
+        ui.label(RichText::new("Endpoint 1 (XYZ)").color(ACCENT));
+        coordinate_fields(ui, "edge-first", &mut draft.fields[0]);
+        ui.label(RichText::new("Endpoint 2 (XYZ)").color(WARNING));
+        coordinate_fields(ui, "edge-second", &mut draft.fields[1]);
+
+        let word = edge.tag as u8;
+        ui.label("Wall material");
+        egui::ComboBox::from_id_salt("edge-material")
+            .selected_text(material_name(draft.material.unwrap_or(word)))
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut draft.material,
+                    None,
+                    format!("Keep {} (0x{word:02X})", material_name(word)),
+                );
+                for (word, name) in MATERIALS {
+                    ui.selectable_value(&mut draft.material, Some(word), name);
+                }
+            });
+        if ui.button("Apply edge").clicked() {
+            // Preserve the exact source bits of every untouched field, even a legacy NaN.
+            let mut edited = endpoints;
+            let result = (|| {
+                for point in 0..2 {
+                    for axis in 0..3 {
+                        if draft.fields[point][axis] != current_fields[point][axis] {
+                            edited[point][axis] =
+                                draft.fields[point][axis].trim().parse().with_context(|| {
+                                    format!(
+                                        "Endpoint {} has an invalid {} coordinate",
+                                        point + 1,
+                                        ["X", "Y", "Z"][axis]
+                                    )
+                                })?;
+                        }
+                    }
+                }
+                document.edit_edge(id, edited, draft.material)
+            })();
+            if result.is_ok() {
+                self.edge_draft = None;
+                ui.ctx().request_repaint();
+            }
+            self.report(result.map(|changed| {
+                if changed {
+                    "Collision edge updated"
+                } else {
+                    "Collision edge is unchanged"
+                }
+                .to_owned()
+            }));
+        }
+    }
+
     fn viewport_toolbar(&mut self, ui: &mut egui::Ui, compact: bool) {
         let position = self
             .document
             .lock()
             .expect("editor state")
             .as_ref()
-            .and_then(|document| {
-                if self.objects_tab {
-                    self.selected_object
-                        .and_then(|id| document.object(id))
-                        .map(|object| object.transform.position)
-                } else {
-                    document.selected_camera().map(|camera| camera.position)
-                }
+            .and_then(|document| match self.scene_tab {
+                SceneTab::Objects => self
+                    .selected_object
+                    .and_then(|id| document.object(id))
+                    .map(|object| object.transform.position),
+                SceneTab::Cameras => document.selected_camera().map(|camera| camera.position),
+                SceneTab::Edges => document
+                    .edges
+                    .as_ref()
+                    .and_then(|edges| edges.get(self.selected_edge?))
+                    .and_then(|edge| edge_focus(&EffectiveEdge::new(edge))),
             });
         ui.horizontal(|ui| {
-            if self.objects_tab {
+            if self.scene_tab == SceneTab::Objects {
                 ui.add_enabled_ui(position.is_some(), |ui| {
                     let previous_mode = self.gizmo_mode;
                     ui.selectable_value(&mut self.gizmo_mode, GizmoMode::Move, "Move");
@@ -1901,7 +2088,7 @@ impl Editor {
 
         if let Some(drag) = &self.object_drag
             && (drag.revision != document.revision()
-                || !self.objects_tab
+                || self.scene_tab != SceneTab::Objects
                 || self.selected_object != Some(drag.id)
                 || drag.viewport != rect
                 || covered)
@@ -2010,7 +2197,26 @@ impl Editor {
                 .collect(),
         );
 
-        if !self.objects_tab {
+        if self.scene_tab == SceneTab::Edges {
+            if let Some(edges) = &document.edges {
+                let pointer = response
+                    .interact_pointer_pos()
+                    .filter(|_| !covered && response.clicked_by(egui::PointerButton::Primary));
+                if let Some(id) =
+                    paint_edges(&painter, rect, matrix, edges, self.selected_edge, pointer)
+                {
+                    self.select_edge(id);
+                    self.reveal_selection = true;
+                    self.edge_diagnostics_only = false;
+                    self.edge_filter.clear();
+                    ui.ctx().request_repaint();
+                }
+            }
+            paint_viewport_help(&painter, rect, "WASD move   Right drag look", 200.0);
+            return;
+        }
+
+        if self.scene_tab == SceneTab::Cameras {
             let pointer = response
                 .interact_pointer_pos()
                 .filter(|_| !covered && response.clicked_by(egui::PointerButton::Primary));
@@ -2630,6 +2836,85 @@ fn lighten(color: Color32) -> Color32 {
         color.g().saturating_add(50),
         color.b().saturating_add(50),
     )
+}
+
+fn edge_diagnostic(edge: &EffectiveEdge) -> Option<&'static str> {
+    match (edge.collapsed, edge.filtered) {
+        (true, true) => Some("Collapsed and filtered by the loader"),
+        (true, false) => Some("Collapsed by the loader"),
+        (false, true) => Some("Filtered by the loader"),
+        (false, false) => None,
+    }
+}
+
+fn edge_focus(edge: &EffectiveEdge) -> Option<Position> {
+    let [a, b] = edge.endpoints.map(Vec3::from);
+    let center = a * 0.5 + b * 0.5;
+    center.is_finite().then(|| center.to_array())
+}
+
+fn paint_edges(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    matrix: Mat4,
+    edges: &CollisionEdges,
+    selected: Option<usize>,
+    pointer: Option<egui::Pos2>,
+) -> Option<usize> {
+    let mut best = None;
+    let mut highlight = None;
+    for (id, edge) in edges.iter() {
+        let effective = EffectiveEdge::new(edge);
+        if effective.filtered {
+            continue;
+        }
+        let Some((line, depth)) = viewport::project_segment(effective.endpoints, matrix, rect)
+        else {
+            continue;
+        };
+        if selected == Some(id) {
+            highlight = Some((line, effective.endpoints));
+        } else {
+            let color = if effective.collapsed {
+                WARNING
+            } else {
+                ACCENT.gamma_multiply(0.65)
+            };
+            painter.line_segment(line, (1.25, color));
+        }
+        if let Some(pointer) = pointer {
+            let direction = line[1] - line[0];
+            let length = direction.length_sq();
+            let t = if length > 0.0 {
+                ((pointer - line[0]).dot(direction) / length).clamp(0.0, 1.0)
+            } else if depth[0] <= depth[1] {
+                0.0
+            } else {
+                1.0
+            };
+            let distance = pointer.distance_sq(line[0] + t * direction);
+            let key = (distance, egui::lerp(depth[0]..=depth[1], t), id);
+            if distance <= 8.0 * 8.0 && best.is_none_or(|previous| key < previous) {
+                best = Some(key);
+            }
+        }
+    }
+    if let Some((line, endpoints)) = highlight {
+        painter.line_segment(line, (3.0, ACCENT));
+        for (index, (point, color)) in endpoints.into_iter().zip([ACCENT, WARNING]).enumerate() {
+            if let Some(position) = viewport::project(point, matrix, rect) {
+                painter.circle_filled(position, 4.5, color);
+                painter.text(
+                    position + egui::vec2(5.0, -5.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    (index + 1).to_string(),
+                    egui::FontId::monospace(13.0),
+                    color,
+                );
+            }
+        }
+    }
+    best.map(|(_, _, id)| id)
 }
 
 fn paint_viewport_help(painter: &egui::Painter, rect: egui::Rect, text: &str, width: f32) {

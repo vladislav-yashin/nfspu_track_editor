@@ -793,6 +793,44 @@ pub fn project(position: [f32; 3], matrix: Mat4, rect: egui::Rect) -> Option<egu
     ))
 }
 
+pub fn project_segment(
+    endpoints: [[f32; 3]; 2],
+    matrix: Mat4,
+    rect: egui::Rect,
+) -> Option<([egui::Pos2; 2], [f32; 2])> {
+    let [a, b] = endpoints.map(|point| matrix * Vec3::from(point).extend(1.0));
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    // Clip against the homogeneous OpenGL frustum before dividing by W.
+    let (mut start, mut end) = (0.0_f32, 1.0_f32);
+    for axis in 0..3 {
+        for sign in [-1.0, 1.0] {
+            let (at_a, at_b) = (a.w + sign * a[axis], b.w + sign * b[axis]);
+            match (at_a < 0.0, at_b < 0.0) {
+                (true, true) => return None,
+                (true, false) => start = start.max(at_a / (at_a - at_b)),
+                (false, true) => end = end.min(at_a / (at_a - at_b)),
+                _ => {}
+            }
+        }
+    }
+    if start > end {
+        return None;
+    }
+    let clipped = [a.lerp(b, start), a.lerp(b, end)];
+    if clipped.iter().any(|point| point.w <= 0.0) {
+        return None;
+    }
+    let ndc = clipped.map(|point| point.truncate() / point.w);
+    Some((
+        ndc.map(|point| {
+            rect.center() + egui::vec2(point.x * rect.width(), -point.y * rect.height()) * 0.5
+        }),
+        ndc.map(|point| point.z),
+    ))
+}
+
 pub fn project_unclipped(position: [f32; 3], matrix: Mat4, rect: egui::Rect) -> Option<egui::Pos2> {
     let projected = matrix * Vec3::from(position).extend(1.0);
     if projected.w <= 0.0 {
