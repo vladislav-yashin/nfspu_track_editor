@@ -17,5 +17,6 @@
 
 ## Verification
 
+- Always build the release binary with `cargo build --release --locked` after completing a change and before reporting it as finished.
 - Run `cargo test --locked` for implementation changes. Run `openspec validate <change> --strict` before closing a change and `openspec validate --specs --strict` after syncing main specs.
 - Verify camera export changes in OpenUnleashed using isolated game data and the matched replay procedure in [the README](README.md#verify-a-scene-in-openunleashed).
