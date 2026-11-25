@@ -7,6 +7,7 @@ mod fsh_export;
 mod import;
 mod mcp;
 mod objects;
+mod settings;
 mod textures;
 mod viewport;
 

@@ -70,25 +70,24 @@ Choose **Export textures…** to create a separate snapshot outside the source i
 
 ## Connect an MCP client
 
-Open **MCP: Off** in the status bar and choose **Enable server**. Use **MCP: On** to copy the endpoint and bearer token into a trusted local client that supports Streamable HTTP and bearer authentication, or to disable the server. The editor binds a new loopback port and issues a new token each time you enable the server.
+Open **MCP: Off** in the status bar and choose **Enable server**. The editor binds a loopback port, remembers it in its local settings, and reuses it the next time you enable the server or restart the editor. Use **MCP: On** to copy the endpoint or disable the server.
 
-For example, in a local MCP client that reads MCP server JSON, use this configuration with the values copied from the editor:
+The first time you enable the server, the editor selects an available port automatically. To choose another port, disable the server, enter the port, and press Enter or leave the field; the value is saved and used when you enable the server again. If the saved port is unavailable, the editor reports an error and keeps it instead of choosing a different one. On Windows, the setting is stored in `%APPDATA%\PorscheTrackEditor\settings.json`.
+
+For example, in a local MCP client that reads MCP server JSON, use this configuration with the endpoint copied from the editor:
 
 ```json
 {
   "mcpServers": {
     "porsche-track-editor": {
       "type": "http",
-      "url": "<editor-endpoint>",
-      "headers": {
-        "Authorization": "Bearer <session-token>"
-      }
+      "url": "<editor-endpoint>"
     }
   }
 }
 ```
 
-Keep the token in the client's local configuration or secret store. Native clients can connect directly. Browser-origin requests are rejected.
+No credential is required. The endpoint accepts connections only from loopback, and browser-origin requests are rejected.
 
 Call `get_editor_context` after selecting a camera. Copy its `document_id`, `revision`, and `selected_camera.id` to the following `move_camera` arguments. Replace the sample position with game-space coordinates for the intended camera.
 

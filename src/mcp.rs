@@ -3,13 +3,7 @@ use crate::{
     textures::MAX_PNG_BYTES,
 };
 use anyhow::{Context, Result, ensure};
-use axum::{
-    Router,
-    extract::{Request, State},
-    http::{StatusCode, header},
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
-};
+use axum::Router;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use eframe::egui;
 use rmcp::{
@@ -28,7 +22,6 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::runtime::{Builder, Runtime};
-use uuid::Uuid;
 
 pub type SharedDocument = Arc<Mutex<Option<Document>>>;
 
@@ -246,17 +239,21 @@ impl ServerHandler for EditorTools {
 
 pub struct Endpoint {
     pub url: String,
-    pub token: String,
+    pub port: u16,
     runtime: Option<Runtime>,
 }
 
 impl Endpoint {
-    pub fn start(document: SharedDocument, ui: egui::Context) -> Result<Self> {
-        let listener =
-            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("Cannot bind MCP to loopback")?;
+    pub fn start(document: SharedDocument, ui: egui::Context, port: Option<u16>) -> Result<Self> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.unwrap_or(0))).with_context(
+            || match port {
+                Some(port) => format!("Cannot bind MCP to loopback port {port}"),
+                None => "Cannot bind MCP to loopback".to_owned(),
+            },
+        )?;
         listener.set_nonblocking(true)?;
-        let host = listener.local_addr()?.to_string();
-        let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+        let address = listener.local_addr()?;
+        let host = address.to_string();
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -276,13 +273,7 @@ impl Endpoint {
             Arc::new(LocalSessionManager::default()),
             config,
         );
-        let router =
-            Router::new()
-                .nest_service("/mcp", service)
-                .layer(middleware::from_fn_with_state(
-                    format!("Bearer {token}"),
-                    authorize,
-                ));
+        let router = Router::new().nest_service("/mcp", service);
         let listener = {
             let _runtime = runtime.enter();
             tokio::net::TcpListener::from_std(listener)?
@@ -294,7 +285,7 @@ impl Endpoint {
         });
         Ok(Self {
             url: format!("http://{host}/mcp"),
-            token,
+            port: address.port(),
             runtime: Some(runtime),
         })
     }
@@ -308,21 +299,6 @@ impl Drop for Endpoint {
     }
 }
 
-async fn authorize(State(expected): State<String>, request: Request, next: Next) -> Response {
-    let authorized = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .is_some_and(|header| header.as_bytes() == expected.as_bytes());
-    if !authorized {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::WWW_AUTHENTICATE, "Bearer")],
-        )
-            .into_response();
-    }
-    next.run(request).await
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,21 +309,16 @@ mod tests {
     };
 
     #[test]
-    fn local_endpoint_rejects_unauthorized_and_browser_requests() {
-        let endpoint = Endpoint::start(Default::default(), Default::default()).unwrap();
+    fn local_endpoint_rejects_browser_and_untrusted_host_requests() {
+        let endpoint = Endpoint::start(Default::default(), Default::default(), None).unwrap();
         let host = endpoint
             .url
             .trim_start_matches("http://")
             .trim_end_matches("/mcp");
         assert!(host.starts_with("127.0.0.1:"));
-        let bearer = format!("Authorization: Bearer {}\r\n", endpoint.token);
-        let origin = format!("{bearer}Origin: http://{host}\r\n");
+        let origin = format!("Origin: http://{host}\r\n");
 
-        for (request_host, headers, status) in [
-            (host, "", "401"),
-            (host, origin.as_str(), "403"),
-            ("untrusted.invalid", bearer.as_str(), "403"),
-        ] {
+        for (request_host, headers) in [(host, origin.as_str()), ("untrusted.invalid", "")] {
             let mut stream = TcpStream::connect(host).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
@@ -355,8 +326,18 @@ mod tests {
             write!(stream, "POST /mcp HTTP/1.1\r\nHost: {request_host}\r\n{headers}Content-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             let mut status_line = String::new();
             BufReader::new(stream).read_line(&mut status_line).unwrap();
-            assert_eq!(status_line.split_whitespace().nth(1), Some(status));
+            assert_eq!(status_line.split_whitespace().nth(1), Some("403"));
         }
+    }
+
+    #[test]
+    fn endpoint_uses_the_requested_port() {
+        let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let endpoint = Endpoint::start(Default::default(), Default::default(), Some(port)).unwrap();
+        assert_eq!(endpoint.port, port);
+        assert_eq!(endpoint.url, format!("http://127.0.0.1:{port}/mcp"));
     }
 
     #[test]
@@ -384,10 +365,9 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let credentials = &endpoint.token;
             let body = request.to_string();
             let length = body.len();
-            write!(stream, "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {credentials}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n{session}Connection: close\r\n\r\n{body}").unwrap();
+            write!(stream, "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n{session}Connection: close\r\n\r\n{body}").unwrap();
             let mut reply = String::new();
             stream.read_to_string(&mut reply).unwrap();
             let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
@@ -465,7 +445,7 @@ mod tests {
     fn object_tools_work_through_streamable_http() {
         let document = crate::textures::test_support::document(std::path::Path::new(""));
         let shared = Arc::new(Mutex::new(Some(document)));
-        let endpoint = Endpoint::start(shared.clone(), Default::default()).unwrap();
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
         let call = connect(&endpoint);
         let tools = call(2, "tools/list", json!({}));
         for name in [
@@ -661,7 +641,7 @@ mod tests {
         assert_eq!(common.len(), 2);
 
         let shared = Arc::new(Mutex::new(Some(document)));
-        let endpoint = Endpoint::start(shared.clone(), Default::default()).unwrap();
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
         let call = connect(&endpoint);
         let tool = |id, name, arguments| {
             call(

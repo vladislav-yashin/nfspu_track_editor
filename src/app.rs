@@ -3,6 +3,7 @@ use crate::{
     import::Installation,
     mcp::{Endpoint, SharedDocument},
     objects::{MeshKey, Transform},
+    settings::Settings,
     textures::{TexturePixels, TexturePreview, read_png},
     viewport::{self, Preview, View},
 };
@@ -246,6 +247,8 @@ struct Editor {
     texture_import: Option<(String, u64, String)>,
     texture_previews: TexturePreviews,
     mcp: Option<Endpoint>,
+    mcp_port: String,
+    settings: Settings,
     status: String,
     error: bool,
 }
@@ -270,6 +273,11 @@ impl Editor {
             style.spacing.button_padding = egui::vec2(9.0, 4.0);
             style.spacing.interact_size.y = 25.0;
         });
+        let settings = Settings::load();
+        let mcp_port = settings
+            .mcp_port
+            .map(|port| port.to_string())
+            .unwrap_or_default();
         Self {
             installation: None,
             pending_track_open: None,
@@ -289,6 +297,8 @@ impl Editor {
             texture_import: None,
             texture_previews: TexturePreviews::default(),
             mcp: None,
+            mcp_port,
+            settings,
             status: String::new(),
             error: false,
         }
@@ -568,18 +578,67 @@ impl Editor {
                 self.mcp = None;
             }
         } else if ui.button("Enable server").clicked() {
-            match Endpoint::start(self.document.clone(), ui.ctx().clone()) {
-                Ok(endpoint) => self.mcp = Some(endpoint),
+            let requested = match self.mcp_port.trim() {
+                "" => Ok(None),
+                value => value
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .map(Some)
+                    .ok_or_else(|| anyhow::anyhow!("MCP port must be between 1 and 65535")),
+            };
+            match requested
+                .and_then(|port| Endpoint::start(self.document.clone(), ui.ctx().clone(), port))
+            {
+                Ok(endpoint) => {
+                    self.mcp_port = endpoint.port.to_string();
+                    self.settings.mcp_port = Some(endpoint.port);
+                    self.mcp = Some(endpoint);
+                    if let Err(error) = self.settings.save() {
+                        self.report(Err(error));
+                    }
+                }
                 Err(error) => self.report(Err(error)),
             }
         }
+        let editable = self.mcp.is_none();
+        ui.horizontal(|ui| {
+            ui.label("Port");
+            let response = ui.add_enabled(
+                editable,
+                egui::TextEdit::singleline(&mut self.mcp_port)
+                    .hint_text("auto")
+                    .desired_width(64.0),
+            );
+            if response.lost_focus() {
+                self.save_mcp_port();
+            }
+        });
         if let Some(endpoint) = &self.mcp {
+            ui.label(
+                RichText::new("Disable the server to change the port.")
+                    .small()
+                    .color(MUTED),
+            );
             ui.label(RichText::new(&endpoint.url).monospace().color(ACCENT));
             if ui.button("Copy endpoint").clicked() {
                 ui.ctx().copy_text(endpoint.url.clone());
             }
-            if ui.button("Copy bearer token").clicked() {
-                ui.ctx().copy_text(endpoint.token.clone());
+        }
+    }
+
+    fn save_mcp_port(&mut self) {
+        let port = match self.mcp_port.trim() {
+            "" => None,
+            value => match value.parse::<u16>() {
+                Ok(port) if port != 0 => Some(port),
+                _ => return,
+            },
+        };
+        if self.settings.mcp_port != port {
+            self.settings.mcp_port = port;
+            if let Err(error) = self.settings.save() {
+                self.report(Err(error));
             }
         }
     }
