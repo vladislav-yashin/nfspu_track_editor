@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     import::TrackFiles,
-    objects::{MeshKey, Object, Transform},
+    objects::{LibraryAsset, MeshKey, Object, Transform},
     textures::{Replacements, TextureCatalog, TexturePixels, TexturePreview, TextureState},
 };
 
@@ -81,6 +81,7 @@ pub struct Document {
     files: TrackFiles,
     original: Vec<u8>,
     objects: Vec<Object>,
+    assets: Vec<LibraryAsset>,
     object_scene: Option<Vec<u8>>,
     track_geometry: Vec<u8>,
     saved_cameras: Option<Saved<Vec<Position>>>,
@@ -214,6 +215,7 @@ impl Document {
             files,
             original,
             objects: Vec::new(),
+            assets: Vec::new(),
             object_scene: None,
             track_geometry: Vec::new(),
             saved_cameras: None,
@@ -235,6 +237,28 @@ impl Document {
         self.objects = objects;
         self.object_scene = object_scene;
         self.track_geometry = track_geometry;
+    }
+
+    pub fn load_assets(&mut self, assets: Vec<LibraryAsset>) {
+        self.assets = assets;
+    }
+
+    pub fn assets(&self) -> &[LibraryAsset] {
+        &self.assets
+    }
+
+    pub fn can_create_objects(&self) -> bool {
+        self.creation_unavailable_reason().is_none()
+    }
+
+    pub fn creation_unavailable_reason(&self) -> Option<&'static str> {
+        if self.files.object_scene.is_none() || self.object_scene.is_none() {
+            Some("This track has no editable forward scene")
+        } else if self.assets.is_empty() {
+            Some("This track has no placeable library assets")
+        } else {
+            None
+        }
     }
 
     pub fn objects(&self) -> impl Iterator<Item = &Object> {
@@ -332,16 +356,7 @@ impl Document {
                     "Object rotation angles must be finite numbers"
                 );
                 Some(Transform {
-                    rotation_degrees: rotation.map(|axis| {
-                        let angle = axis % 360.0;
-                        if angle >= 180.0 {
-                            angle - 360.0
-                        } else if angle < -180.0 {
-                            angle + 360.0
-                        } else {
-                            angle
-                        }
-                    }),
+                    rotation_degrees: normalize_rotation(rotation),
                     ..before
                 })
             }
@@ -359,6 +374,52 @@ impl Document {
             revision: self.revision,
             object: self.object(id),
             changed,
+        })
+    }
+
+    pub fn create_object(
+        &mut self,
+        asset_tag: u32,
+        position: Position,
+        rotation_degrees: Position,
+    ) -> Result<ObjectEditResult<'_>> {
+        ensure!(
+            self.can_create_objects(),
+            self.creation_unavailable_reason()
+                .unwrap_or("Object creation is unavailable")
+        );
+        let asset = self
+            .assets
+            .iter()
+            .find(|asset| asset.tag == asset_tag)
+            .with_context(|| format!("Asset tag {asset_tag} is not placeable"))?
+            .clone();
+        ensure!(
+            position.iter().all(|axis| axis.is_finite()),
+            "Object coordinates must be finite numbers"
+        );
+        ensure!(
+            rotation_degrees.iter().all(|axis| axis.is_finite()),
+            "Object rotation angles must be finite numbers"
+        );
+        let transform = Transform {
+            position,
+            rotation_degrees: normalize_rotation(rotation_degrees),
+        };
+        let id = self.objects.len();
+        let name = format!("{} ({})", asset.name, asset.fourcc);
+        self.objects.push(Object::scene_placement(
+            id, name, asset.name, asset.tag, transform,
+        ));
+        self.commit(Edit::Object {
+            id,
+            before: None,
+            after: Some(transform),
+        });
+        Ok(ObjectEditResult {
+            revision: self.revision,
+            object: self.object(id),
+            changed: true,
         })
     }
 
@@ -702,6 +763,19 @@ fn save_resource<T>(
     Ok(Saved { state, bytes })
 }
 
+fn normalize_rotation(rotation: Position) -> Position {
+    rotation.map(|axis| {
+        let angle = axis % 360.0;
+        if angle >= 180.0 {
+            angle - 360.0
+        } else if angle < -180.0 {
+            angle + 360.0
+        } else {
+            angle
+        }
+    })
+}
+
 fn validate_position(position: Position) -> Result<()> {
     ensure!(
         position.iter().all(|axis| axis.is_finite()),
@@ -1022,6 +1096,88 @@ mod tests {
             [camera.as_path(), scene.as_path()]
         );
         assert_eq!(fs::read(scene).unwrap(), original);
+    }
+
+    #[test]
+    fn created_scene_objects_share_history_and_save_without_rewriting_records() {
+        const SCENE: &str = "GEOM_ELEMENT 5\r\n1 2 3\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 61.5 61.5 61.5\r\nBanner\r\n";
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let scene = write_resource(
+            &document.installation,
+            document.files.object_scene.as_deref().unwrap(),
+            SCENE.as_bytes(),
+        );
+        assert!(!document.can_create_objects());
+        assert!(
+            document
+                .creation_unavailable_reason()
+                .unwrap()
+                .contains("forward scene")
+        );
+        let mut objects = Vec::new();
+        crate::objects::read_scn(SCENE.as_bytes(), &mut objects).unwrap();
+        document.load_objects(objects, Some(SCENE.as_bytes().to_vec()), Vec::new());
+        assert!(!document.can_create_objects());
+        document.load_assets(vec![LibraryAsset {
+            tag: 1213419078,
+            name: "Banner".into(),
+            fourcc: "FNSH".into(),
+        }]);
+        assert!(document.can_create_objects());
+        assert!(!document.has_unsaved_changes());
+
+        assert!(
+            document
+                .create_object(1, [4.0, 5.0, 6.0], [0.0; 3])
+                .is_err()
+        );
+        assert_eq!(document.revision(), 0);
+        let created = document
+            .create_object(1213419078, [4.0, 5.0, 6.0], [0.0, 90.0, 0.0])
+            .unwrap();
+        assert_eq!(created.revision, 1);
+        let object = created.object.unwrap();
+        assert_eq!(object.id, 1);
+        assert!(object.created);
+        assert_eq!(object.transform.position, [4.0, 5.0, 6.0]);
+        assert_eq!(object.transform.rotation_degrees, [0.0, 90.0, 0.0]);
+        assert!(document.has_unsaved_changes());
+
+        document.undo();
+        assert_eq!(document.revision(), 2);
+        assert!(document.object(1).is_none());
+        assert!(!document.has_unsaved_changes());
+        document.redo();
+        assert_eq!(document.revision(), 3);
+        assert_eq!(
+            document.object(1).unwrap().transform.position,
+            [4.0, 5.0, 6.0]
+        );
+
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [scene.as_path()]);
+        let saved = std::fs::read_to_string(&scene).unwrap();
+        assert!(saved.starts_with(SCENE));
+        let parsed = Scene::parse(&saved).unwrap();
+        assert_eq!(parsed.elements.len(), 2);
+        assert_eq!(parsed.elements[1].position, [4.0, 5.0, 6.0]);
+        assert_eq!(parsed.elements[1].version, 5);
+        assert_eq!(parsed.elements[1].params[0].len(), 10);
+        assert_eq!(
+            Scene::param_u32(&parsed.elements[1], 0, 1),
+            Some(1213419078)
+        );
+        assert!(!document.has_unsaved_changes());
+
+        document.undo();
+        assert!(document.has_unsaved_changes());
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(std::fs::read(&scene).unwrap(), SCENE.as_bytes());
+        document.redo();
+        assert_eq!(document.save_changes().saved, [scene.as_path()]);
     }
 
     #[test]

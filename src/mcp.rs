@@ -65,6 +65,19 @@ struct ObjectTexturesRequest {
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+struct CreateObjectRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// Library asset tag from list_track_assets.
+    asset_tag: u32,
+    position: Position,
+    /// World-axis rotation offsets in degrees; omitted means zero.
+    #[serde(default)]
+    rotation_degrees: Position,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct ReplaceTextureRequest {
     document_id: String,
     expected_revision: u64,
@@ -147,6 +160,58 @@ impl EditorTools {
             "revision": context.revision,
             "objects": objects,
         }))
+    }
+
+    #[tool(
+        description = "List drawable library assets that can be placed in the active track's forward scene."
+    )]
+    fn list_track_assets(&self) -> CallToolResult {
+        let document = self.document.lock().expect("editor state");
+        let context = Document::context(document.as_ref());
+        let assets: Vec<_> = document
+            .iter()
+            .flat_map(|document| document.assets())
+            .collect();
+        CallToolResult::structured(json!({
+            "document_id": context.document_id,
+            "track_id": context.track_id,
+            "revision": context.revision,
+            "can_create_objects": document
+                .as_ref()
+                .is_some_and(|document| document.can_create_objects()),
+            "assets": assets,
+        }))
+    }
+
+    #[tool(
+        description = "Create a forward scene placement from a library asset tag using the document ID and revision from list_track_assets."
+    )]
+    fn create_object(
+        &self,
+        Parameters(request): Parameters<CreateObjectRequest>,
+    ) -> CallToolResult {
+        let mut document = self.document.lock().expect("editor state");
+        let result = (|| {
+            let document = document.as_mut().ok_or(EditConflict)?;
+            document.check_revision(&request.document_id, request.expected_revision)?;
+            document
+                .create_object(
+                    request.asset_tag,
+                    request.position,
+                    request.rotation_degrees,
+                )
+                .map(|result| json!(result))
+        })();
+        match result {
+            Ok(result) => {
+                self.ui.request_repaint();
+                CallToolResult::structured(result)
+            }
+            Err(error) => CallToolResult::structured_error(json!({
+                "code": if error.is::<EditConflict>() { "conflict" } else { "invalid_object_creation" },
+                "message": error.to_string(),
+            })),
+        }
     }
 
     #[tool(
@@ -450,6 +515,8 @@ mod tests {
         let tools = call(2, "tools/list", json!({}));
         for name in [
             "list_objects",
+            "list_track_assets",
+            "create_object",
             "move_object",
             "rotate_object",
             "delete_object",
@@ -585,6 +652,63 @@ mod tests {
         document.undo();
         assert!(document.replacements().is_empty());
         assert!(!document.object_textures(0).unwrap()[0].replaced);
+    }
+
+    #[test]
+    fn object_creation_tools_work_through_streamable_http() {
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]["structuredContent"]
+                .clone()
+        };
+        let listing = tool(2, "list_track_assets", json!({}));
+        assert_eq!(listing["track_id"], "coastal");
+        assert_eq!(listing["can_create_objects"], true);
+        assert_eq!(
+            listing["assets"],
+            json!([{"tag": 1213419078_u32, "name": "fixture", "fourcc": "FNSH"}])
+        );
+        let mut request = json!({
+            "document_id": listing["document_id"],
+            "expected_revision": 0,
+            "asset_tag": 1213419078_u32,
+            "position": [10, 20, 30],
+        });
+        let created = tool(3, "create_object", request.clone());
+        assert_eq!(created["revision"], 1);
+        let object = &created["object"];
+        assert_eq!(object["id"], 1);
+        assert_eq!(object["source"], json!({"scn": 1213419078_u32}));
+        assert_eq!(object["position"], json!([10.0, 20.0, 30.0]));
+        assert_eq!(object["rotation_degrees"], json!([0.0, 0.0, 0.0]));
+        assert_eq!(
+            tool(4, "create_object", request.clone())["code"],
+            "conflict"
+        );
+        request["expected_revision"] = json!(1);
+        request["asset_tag"] = json!(1);
+        assert_eq!(
+            tool(5, "create_object", request)["code"],
+            "invalid_object_creation"
+        );
+        let listing = tool(6, "list_objects", json!({}));
+        assert_eq!(listing["objects"].as_array().unwrap().len(), 2);
+        let mut state = shared.lock().unwrap();
+        let document = state.as_mut().unwrap();
+        document.undo();
+        assert!(document.object(1).is_none());
+        document.redo();
+        assert_eq!(
+            document.object(1).unwrap().transform.position,
+            [10.0, 20.0, 30.0]
+        );
     }
 
     #[test]

@@ -432,6 +432,11 @@ pub mod test_support {
         let mut objects = Vec::new();
         crate::objects::read_scn(SCENE.as_bytes(), &mut objects).unwrap();
         document.load_objects(objects, Some(SCENE.as_bytes().to_vec()), Vec::new());
+        document.load_assets(vec![crate::objects::LibraryAsset {
+            tag: 1213419078,
+            name: "fixture".into(),
+            fourcc: "FNSH".into(),
+        }]);
         document.load_textures(catalog());
         document
     }

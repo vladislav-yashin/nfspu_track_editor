@@ -42,6 +42,8 @@ Saving a camera scene changes only edited position tokens. Trigger data, camera 
 
 Open **Objects** and click an object's mesh in the viewport or select an item from the list. The list labels forward scene placements as **SCN** and drawable track articles as **CRP**. Filter by name or ID and use **Focus** to center the view on the selected object. Clicking empty viewport space clears the selection.
 
+Choose **Add object…** above the object list to place another prop from the track library. Select an asset by name or tag, inspect it in the preview, adjust the initial X, Y, and Z position and rotation, and choose **Create**. The preview rotates the selected asset continuously so you can inspect it from all sides, and a long asset list scrolls in its own column. The fields start from the selected object's transform, or from the current view target when nothing is selected. The new placement uses the asset's native scale, becomes selected, and can be moved, rotated, deleted, undone, and redone like an imported object. Creation is unavailable for tracks without an editable forward scene or with no drawable library assets.
+
 Choose **Move** or **Rotate** above the viewport, then drag the selected object's handles:
 
 - **Move** shows red, green, and blue arrows for the world X, Y, and Z axes. Dragging an arrow moves the object only along that axis.
@@ -54,7 +56,7 @@ An edit starts when you grab a visible handle. Move at least four pixels to acti
 - **Apply rotation** sets the offset from the imported orientation, in degrees around the world X, Y, and Z axes in that order. Enter zero for all three axes to restore the imported orientation.
 - **Delete object…** removes the placement or drawable track article after confirmation. **Undo** and **Redo** apply to UI and MCP edits.
 
-The same **Save changes** button saves edits to the forward scene (`<track-id>_fstart.scn`) and track geometry (`<track-id>.crp`) along with camera edits. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid.
+The same **Save changes** button saves edits to the forward scene (`<track-id>_fstart.scn`) and track geometry (`<track-id>.crp`) along with camera edits. New placements are appended as GEOM records in the forward scene; Undo followed by **Save changes** removes the added record. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid.
 
 ### Replace shared track textures
 
@@ -111,6 +113,20 @@ Call `list_objects` to get the current `document_id`, `revision`, and list of vi
 | `delete_object` | None |
 
 Object tools address the listed IDs directly. Use the returned revision for the next edit. A successful deletion returns `object: null`. If a call returns `conflict`, refresh the list and check that the intended object still exists before retrying.
+
+Call `list_track_assets` to get the active `document_id`, `revision`, `can_create_objects`, and the drawable library assets with their `tag`, `name`, and `fourcc`. Create a placement with one of those tags. `rotation_degrees` is optional and defaults to zero. The new object uses the asset's native scale.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 0,
+  "asset_tag": 1213419078,
+  "position": [10.0, 2.0, -15.0],
+  "rotation_degrees": [0.0, 90.0, 0.0]
+}
+```
+
+The response returns the resulting revision and created object with its new ID. Creation appears as one Undo step. A stale revision returns `conflict`; an unavailable asset or invalid transform returns `invalid_object_creation`. Use **Save changes** in the editor to append the GEOM records to the forward scene.
 
 Use `list_object_textures` with the `document_id` and `object_id` from `list_objects`. The result includes the current revision and the object's replaceable FSH names and replacement state. The fields `width` and `height` give the current size, and `original_width` and `original_height` give the size loaded with the track. To apply a shared replacement, call `replace_track_texture` with the exact entry name and the PNG's standard Base64-encoded bytes. The same PNG limits apply in the editor and through MCP.
 

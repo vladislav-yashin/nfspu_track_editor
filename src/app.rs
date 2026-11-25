@@ -12,7 +12,7 @@ use eframe::{
     egui::{self, AtomExt as _, Color32, RichText},
     glow,
 };
-use glam::{Mat4, Vec3};
+use glam::{Mat3, Mat4, Vec3};
 use std::{
     collections::HashMap,
     f32::consts::{PI, TAU},
@@ -173,6 +173,26 @@ impl ObjectDraft {
     }
 }
 
+struct CreateObjectDraft {
+    filter: String,
+    selected: Option<u32>,
+    position: [String; 3],
+    rotation: [String; 3],
+    error: Option<String>,
+}
+
+impl CreateObjectDraft {
+    fn new(transform: Transform) -> Self {
+        Self {
+            filter: String::new(),
+            selected: None,
+            position: transform.position.map(|axis| axis.to_string()),
+            rotation: transform.rotation_degrees.map(|axis| axis.to_string()),
+            error: None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct TexturePreviews {
     object: Option<usize>,
@@ -238,6 +258,7 @@ struct Editor {
     objects_tab: bool,
     selected_object: Option<usize>,
     object_draft: Option<ObjectDraft>,
+    create_object_draft: Option<CreateObjectDraft>,
     object_filter: String,
     reveal_selection: bool,
     compact_inspector_open: bool,
@@ -288,6 +309,7 @@ impl Editor {
             objects_tab: false,
             selected_object: None,
             object_draft: None,
+            create_object_draft: None,
             object_filter: String::new(),
             reveal_selection: false,
             compact_inspector_open: false,
@@ -338,6 +360,7 @@ impl Editor {
             let mut document =
                 Document::new(track.root, track.files, track.camera_bytes, &track.scene)?;
             document.load_objects(track.objects, track.object_scene, track.track_geometry);
+            document.load_assets(track.assets);
             document.load_textures(track.texture_catalog);
             let preview = Arc::new(Preview::new(
                 gl,
@@ -356,6 +379,7 @@ impl Editor {
             self.selected_object = None;
             self.texture_previews.select(None);
             self.object_draft = None;
+            self.create_object_draft = None;
             self.object_drag = None;
             self.delete_request = None;
             self.object_filter.clear();
@@ -552,6 +576,7 @@ impl Editor {
             {
                 self.object_drag = None;
                 self.delete_request = None;
+                self.create_object_draft = None;
             }
             if ui
                 .selectable_value(&mut self.objects_tab, true, "Objects")
@@ -654,6 +679,29 @@ impl Editor {
     }
 
     fn object_list(&mut self, ui: &mut egui::Ui, document: &Document) {
+        let mut create = false;
+        ui.horizontal(|ui| {
+            let response = ui.add_enabled(
+                document.can_create_objects(),
+                egui::Button::new("Add object…"),
+            );
+            let response = if let Some(reason) = document.creation_unavailable_reason() {
+                response.on_hover_text(reason)
+            } else {
+                response
+            };
+            create = response.clicked();
+        });
+        if create {
+            let transform = self
+                .selected_object
+                .and_then(|id| document.object(id))
+                .map_or_else(
+                    || Transform::new(self.view.target(70.0)),
+                    |object| object.transform,
+                );
+            self.create_object_draft = Some(CreateObjectDraft::new(transform));
+        }
         let filter_changed = ui
             .add(
                 egui::TextEdit::singleline(&mut self.object_filter)
@@ -1201,6 +1249,196 @@ impl Editor {
             self.report(result);
         } else if cancel {
             self.delete_request = None;
+        }
+    }
+
+    fn create_object_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.create_object_draft.take() else {
+            return;
+        };
+        let (assets, unavailable) = {
+            let guard = self.document.lock().expect("editor state");
+            match guard.as_ref() {
+                Some(document) => (
+                    document.assets().to_vec(),
+                    document
+                        .creation_unavailable_reason()
+                        .map(std::string::ToString::to_string),
+                ),
+                None => (Vec::new(), Some("Open a track first".to_owned())),
+            }
+        };
+        let can_create = unavailable.is_none();
+        let filter = draft.filter.trim().to_lowercase();
+        let visible: Vec<_> = assets
+            .iter()
+            .filter(|asset| {
+                filter.is_empty()
+                    || asset.name.to_lowercase().contains(&filter)
+                    || asset.fourcc.to_lowercase().contains(&filter)
+                    || asset.tag.to_string().contains(&filter)
+            })
+            .collect();
+        let preview = self.preview.clone();
+        let preview_selected = draft.selected;
+        let list_height = (ctx.content_rect().height() * 0.45).clamp(220.0, 400.0);
+        let mut create = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("create-object")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.heading("Add object");
+            ui.label(
+                RichText::new("Choose a track library asset and set its initial transform.")
+                    .color(MUTED),
+            );
+            if let Some(reason) = &unavailable {
+                ui.label(RichText::new(reason).color(WARNING));
+            }
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(330.0);
+                    ui.set_min_height(list_height + 32.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.filter)
+                            .hint_text("Filter by name or tag")
+                            .desired_width(f32::INFINITY),
+                    );
+                    egui::ScrollArea::vertical()
+                        .id_salt("create-object-assets")
+                        .max_height(list_height)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if visible.is_empty() {
+                                ui.label(RichText::new("No matching library assets").color(MUTED));
+                            }
+                            for asset in &visible {
+                                let selected = draft.selected == Some(asset.tag);
+                                let label = format!("{} · {}", asset.name, asset.fourcc);
+                                if ui
+                                    .selectable_label(selected, label)
+                                    .on_hover_text(format!("{}\nTag {}", asset.name, asset.tag))
+                                    .clicked()
+                                {
+                                    draft.selected = Some(asset.tag);
+                                }
+                            }
+                        });
+                });
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.set_width(170.0);
+                    if let Some(asset) = preview_selected
+                        .and_then(|tag| assets.iter().find(|asset| asset.tag == tag))
+                    {
+                        ui.label(RichText::new(&asset.name).strong());
+                        ui.label(
+                            RichText::new(&asset.fourcc)
+                                .monospace()
+                                .small()
+                                .color(MUTED),
+                        );
+                    } else {
+                        ui.label(RichText::new("Preview").strong());
+                    }
+                    ui.label(RichText::new("Auto-rotating view").small().color(MUTED));
+                    let (response, painter) =
+                        ui.allocate_painter(egui::vec2(160.0, 180.0), egui::Sense::hover());
+                    painter.rect_filled(response.rect, 4.0, RECESSED);
+                    if let Some(tag) = preview_selected {
+                        let spin = (ui.input(|input| input.time) as f32 * 0.65) % TAU;
+                        let rotation = Mat3::from_rotation_y(spin);
+                        if let Some(preview) = &preview
+                            && let Some((view_projection, model)) =
+                                preview.frame(MeshKey::Scn(tag), response.rect, rotation)
+                        {
+                            ui.ctx().request_repaint();
+                            preview.paint(
+                                &painter,
+                                response.rect,
+                                view_projection,
+                                vec![(MeshKey::Scn(tag), model)],
+                            );
+                        } else {
+                            painter.text(
+                                response.rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "No drawable preview",
+                                egui::FontId::proportional(13.0),
+                                MUTED,
+                            );
+                        }
+                    } else {
+                        painter.text(
+                            response.rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Select an asset",
+                            egui::FontId::proportional(13.0),
+                            MUTED,
+                        );
+                    }
+                    painter.rect_stroke(
+                        response.rect,
+                        4.0,
+                        (1.0, BORDER),
+                        egui::StrokeKind::Inside,
+                    );
+                });
+            });
+            ui.add_space(5.0);
+            ui.label(RichText::new("Position").strong());
+            ui.label(RichText::new("Game-space XYZ").small().color(MUTED));
+            coordinate_fields(ui, "create-object-position", &mut draft.position);
+            ui.add_space(5.0);
+            ui.label(RichText::new("Rotation").strong());
+            ui.label(
+                RichText::new("World axes · degrees from import")
+                    .small()
+                    .color(MUTED),
+            );
+            coordinate_fields(ui, "create-object-rotation", &mut draft.rotation);
+            if let Some(error) = &draft.error {
+                ui.label(RichText::new(error).color(DANGER));
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                create = ui
+                    .add_enabled(can_create, egui::Button::new("Create"))
+                    .clicked();
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if modal.should_close() {
+            cancel = true;
+        }
+        if create {
+            let outcome = (|| {
+                let tag = draft.selected.context("Choose an asset")?;
+                let position = parse_fields(&draft.position)?;
+                let rotation = parse_fields(&draft.rotation)?;
+                let mut guard = self.document.lock().expect("editor state");
+                let document = guard.as_mut().context("Open a track first")?;
+                document
+                    .create_object(tag, position, rotation)
+                    .map(|result| result.object.map(|object| object.id))
+            })();
+            match outcome {
+                Ok(id) => {
+                    if let Some(id) = id {
+                        self.selected_object = Some(id);
+                    }
+                    self.object_draft = None;
+                    self.object_drag = None;
+                    self.object_filter.clear();
+                    self.reveal_selection = true;
+                    self.report(Ok("Object created".to_owned()));
+                }
+                Err(error) => {
+                    draft.error = Some(format!("{error:#}"));
+                    self.create_object_draft = Some(draft);
+                }
+            }
+        } else if !cancel {
+            self.create_object_draft = Some(draft);
         }
     }
 
@@ -2037,6 +2275,7 @@ impl eframe::App for Editor {
                 self.viewport(ui, overlay, frame.gl().map(Arc::as_ref));
             });
         self.delete_dialog(ui.ctx());
+        self.create_object_dialog(ui.ctx());
         self.import_texture(ui.ctx());
         self.texture_preview_dialog(ui.ctx());
     }
@@ -2085,6 +2324,17 @@ mod tests {
         check_preview(&document, 2);
         document.redo();
         check_preview(&document, 4);
+    }
+
+    #[test]
+    fn create_draft_starts_from_the_context_transform() {
+        let draft = CreateObjectDraft::new(Transform {
+            position: [1.0, 2.0, 3.0],
+            rotation_degrees: [15.0, 0.0, -30.0],
+        });
+        assert_eq!(draft.position, ["1", "2", "3"]);
+        assert_eq!(draft.rotation, ["15", "0", "-30"]);
+        assert_eq!(draft.selected, None);
     }
 
     #[test]

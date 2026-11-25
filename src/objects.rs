@@ -3,10 +3,10 @@ use glam::{EulerRot, Mat3, Mat4, Vec3};
 use nfs_assets::track::{TrackGeometry, geom_scale, scn_transform};
 use nfs_formats::{
     crp::{Base, Crp, tags},
-    scn::{ElementKind, Scene},
+    scn::{ElementKind, Scene, SceneElement},
 };
 use serde::Serialize;
-use std::{io::Write, ops::Range};
+use std::{collections::BTreeMap, io::Write, ops::Range};
 
 use crate::document::Position;
 
@@ -15,6 +15,13 @@ use crate::document::Position;
 pub enum MeshKey {
     Scn(u32),
     Crp(usize),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct LibraryAsset {
+    pub tag: u32,
+    pub name: String,
+    pub fourcc: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -47,6 +54,10 @@ pub struct Object {
     #[serde(skip)]
     pub deleted: bool,
     #[serde(skip)]
+    pub created: bool,
+    #[serde(skip)]
+    created_name: Option<String>,
+    #[serde(skip)]
     original: Transform,
     #[serde(skip)]
     basis: Mat4,
@@ -65,6 +76,28 @@ struct ScnRecord {
 }
 
 impl Object {
+    pub fn scene_placement(
+        id: usize,
+        name: String,
+        record_name: String,
+        tag: u32,
+        transform: Transform,
+    ) -> Self {
+        Self {
+            id,
+            name,
+            source: MeshKey::Scn(tag),
+            transform,
+            deleted: false,
+            created: true,
+            created_name: Some(record_name),
+            original: transform,
+            basis: Mat4::IDENTITY,
+            scale: Vec3::ONE,
+            record: None,
+        }
+    }
+
     pub fn world_edit(&self) -> Mat4 {
         self.world_edit_with(self.transform)
     }
@@ -101,12 +134,49 @@ impl Object {
     }
 
     pub fn changed(&self) -> bool {
-        self.deleted || self.transform != self.original
+        if self.created {
+            !self.deleted
+        } else {
+            self.deleted || self.transform != self.original
+        }
     }
 
     pub fn rotated(&self) -> bool {
         self.transform.rotation_degrees != [0.0; 3]
     }
+}
+
+pub fn read_assets(geometry: &TrackGeometry) -> Vec<LibraryAsset> {
+    let mut assets = BTreeMap::new();
+    for article in &geometry.library {
+        if article.tag == 0
+            || article
+                .meshes()
+                .iter()
+                .all(|mesh| mesh.mesh.indices.is_empty())
+        {
+            continue;
+        }
+        let fourcc = String::from_utf8_lossy(&article.tag.to_le_bytes()).into_owned();
+        let name = if article.name.trim().is_empty() {
+            fourcc.clone()
+        } else {
+            article.name.clone()
+        };
+        assets.entry(article.tag).or_insert(LibraryAsset {
+            tag: article.tag,
+            name,
+            fourcc,
+        });
+    }
+    let mut assets: Vec<_> = assets.into_values().collect();
+    assets.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then(left.tag.cmp(&right.tag))
+    });
+    assets
 }
 
 pub fn read_scn(source: &[u8], objects: &mut Vec<Object>) -> Result<()> {
@@ -152,6 +222,8 @@ pub fn read_scn(source: &[u8], objects: &mut Vec<Object>) -> Result<()> {
             source: MeshKey::Scn(tag),
             transform: original,
             deleted: false,
+            created: false,
+            created_name: None,
             original,
             basis: scn_transform(record),
             scale: geom_scale(record),
@@ -209,6 +281,8 @@ pub fn read_crp(
             source: MeshKey::Crp(mesh.index),
             transform: original,
             deleted: false,
+            created: false,
+            created_name: None,
             original,
             basis: mesh.transform,
             scale: Vec3::ONE,
@@ -221,11 +295,18 @@ pub fn read_crp(
 pub fn write_scn(source: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
     let mut output = Vec::with_capacity(source.len());
     let mut cursor = 0;
-    let mut original = Scene::parse(std::str::from_utf8(source)?)?
+    let scene = Scene::parse(std::str::from_utf8(source)?)?;
+    let version = scene
         .elements
-        .into_iter()
-        .enumerate()
-        .peekable();
+        .iter()
+        .find(|element| element.kind == ElementKind::Geom)
+        .map_or(5, |element| element.version);
+    let line_ending = if source.windows(2).any(|window| window == b"\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut original = scene.elements.into_iter().enumerate().peekable();
     let mut expected = Vec::new();
     for object in objects {
         let Some(record) = &object.record else {
@@ -262,6 +343,17 @@ pub fn write_scn(source: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
     }
     expected.extend(original.map(|(_, element)| element));
     output.extend_from_slice(&source[cursor..]);
+    for object in objects
+        .iter()
+        .filter(|object| object.created && !object.deleted)
+    {
+        let (record, element) = created_geom(object, version, line_ending)?;
+        if !output.ends_with(b"\n") {
+            output.extend_from_slice(line_ending.as_bytes());
+        }
+        output.extend_from_slice(record.as_bytes());
+        expected.push(element);
+    }
     let mut parsed = Scene::parse(std::str::from_utf8(&output)?)?.elements;
     ensure!(
         parsed.len() == expected.len(),
@@ -271,8 +363,187 @@ pub fn write_scn(source: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
         element.line = expected.line;
         ensure!(
             *element == expected,
-            "A staged scene element did not round-trip"
+            "A staged scene element did not round-trip: expected {expected:?}, found {element:?}"
         );
     }
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nfs_assets::{
+        mesh::article_parts,
+        track::{ArticleMeshes, TrackGeometry},
+    };
+    use nfs_formats::crp::{ArticleGeometry, Primitive};
+
+    fn article(name: &str, tag: u32, index: usize, drawable: bool) -> ArticleMeshes {
+        let geometry = ArticleGeometry {
+            name: name.into(),
+            base: None,
+            transform: None,
+            transforms: vec![],
+            primitives: if drawable {
+                vec![Primitive {
+                    lod: 0,
+                    prim_type: 3,
+                    flags: 0,
+                    material: 0,
+                    key_hi: 0,
+                    sphere: [0.0; 4],
+                    positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
+                    normals: vec![],
+                    uvs: vec![],
+                    colors: vec![],
+                    vertex_indices: vec![],
+                    uv_indices: vec![],
+                    vt_first: 0,
+                }]
+            } else {
+                vec![]
+            },
+        };
+        ArticleMeshes {
+            name: name.into(),
+            lods: vec![(0, article_parts(&geometry, 0, &mut 0))],
+            transform: Mat4::IDENTITY,
+            tag,
+            animation: None,
+            index,
+            collides: false,
+        }
+    }
+
+    #[test]
+    fn created_geom_uses_the_existing_version_and_line_ending() {
+        let object = Object::scene_placement(
+            1,
+            "Talker (TALK)".into(),
+            "Talker".into(),
+            123,
+            Transform {
+                position: [4.0, 5.0, 6.0],
+                rotation_degrees: [0.0, 90.0, 0.0],
+            },
+        );
+        let v4 = b"GEOM_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\n0 1213419078 0 0 -1 1 1 100\nProp";
+        let saved = write_scn(v4, std::slice::from_ref(&object)).unwrap();
+        assert!(saved.starts_with(v4));
+        let parsed = Scene::parse(std::str::from_utf8(&saved).unwrap()).unwrap();
+        assert_eq!(parsed.elements.len(), 2);
+        assert_eq!(parsed.elements[1].version, 4);
+        assert_eq!(parsed.elements[1].params[0].len(), 8);
+        assert_eq!(parsed.elements[1].name.as_deref(), Some("Talker"));
+        assert_eq!(Scene::param_u32(&parsed.elements[1], 0, 1), Some(123));
+
+        let v5 = b"GEOM_ELEMENT 5\r\n1 2 3\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nProp\r\n";
+        let saved = write_scn(v5, std::slice::from_ref(&object)).unwrap();
+        assert!(saved.starts_with(v5));
+        assert!(saved.windows(2).any(|window| window == b"\r\n"));
+        let parsed = Scene::parse(std::str::from_utf8(&saved).unwrap()).unwrap();
+        assert_eq!(parsed.elements[1].version, 5);
+        assert_eq!(parsed.elements[1].params[0].len(), 10);
+    }
+
+    #[test]
+    fn library_assets_skip_empty_entries_and_keep_the_first_duplicate_name() {
+        let prop = u32::from_le_bytes(*b"PROP");
+        let geometry = TrackGeometry {
+            world: vec![],
+            library: vec![
+                article("Zulu", 1, 0, true),
+                article("Duplicate", 1, 1, true),
+                article("", prop, 2, true),
+                article("Empty", 3, 3, false),
+                article("Zero", 0, 4, true),
+            ],
+            instances: vec![],
+            skipped_primitives: 0,
+        };
+        let assets = read_assets(&geometry);
+        assert_eq!(
+            assets,
+            [
+                LibraryAsset {
+                    tag: prop,
+                    name: "PROP".into(),
+                    fourcc: "PROP".into(),
+                },
+                LibraryAsset {
+                    tag: 1,
+                    name: "Zulu".into(),
+                    fourcc: "\u{1}\0\0\0".into(),
+                },
+            ]
+        );
+    }
+}
+
+fn created_geom(
+    object: &Object,
+    version: u32,
+    line_ending: &str,
+) -> Result<(String, SceneElement)> {
+    let MeshKey::Scn(tag) = object.source else {
+        anyhow::bail!("A created object is not an SCN placement");
+    };
+    let orientation = object.orientation(object.transform).to_cols_array();
+    let rows = [
+        [orientation[0], orientation[1], orientation[2]],
+        [orientation[3], orientation[4], orientation[5]],
+        [orientation[6], orientation[7], orientation[8]],
+    ];
+    let mut params = vec![
+        "0".to_owned(),
+        tag.to_string(),
+        "0".to_owned(),
+        "0".to_owned(),
+        "-1".to_owned(),
+        "1".to_owned(),
+        "1".to_owned(),
+        "100".to_owned(),
+    ];
+    if version >= 5 {
+        params.extend(["100".to_owned(), "100".to_owned()]);
+    }
+    let [x, y, z] = object.transform.position;
+    let name = object
+        .created_name
+        .as_deref()
+        .unwrap_or(&object.name)
+        .replace(['\r', '\n'], " ");
+    let mut record = format!("GEOM_ELEMENT {version}{line_ending}{x} {y} {z}{line_ending}");
+    record.push_str(&format!(
+        "{} {} {} {} {} {} {} {} {}{line_ending}",
+        orientation[0],
+        orientation[1],
+        orientation[2],
+        orientation[3],
+        orientation[4],
+        orientation[5],
+        orientation[6],
+        orientation[7],
+        orientation[8]
+    ));
+    record.push_str(&params.join(" "));
+    record.push_str(line_ending);
+    record.push_str(&name);
+    record.push_str(line_ending);
+    let element = SceneElement {
+        kind: ElementKind::Geom,
+        version,
+        position: object.transform.position,
+        orientation: Some(rows),
+        params: vec![
+            params
+                .iter()
+                .map(|token| token.parse::<f32>())
+                .collect::<std::result::Result<_, _>>()?,
+        ],
+        params_text: vec![params],
+        name: Some(name),
+        line: 0,
+    };
+    Ok((record, element))
 }

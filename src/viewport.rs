@@ -9,7 +9,7 @@ use eframe::{
     egui, egui_glow,
     glow::{self, HasContext},
 };
-use glam::{Mat4, Vec3, camera::rh};
+use glam::{Mat3, Mat4, Vec3, camera::rh};
 use nfs_assets::{
     texture::TextureImage,
     track::{ArticleMeshes, TrackGeometry},
@@ -322,6 +322,35 @@ impl Preview {
                 }
             })),
         });
+    }
+
+    pub fn frame(&self, key: MeshKey, rect: egui::Rect, rotation: Mat3) -> Option<(Mat4, Mat4)> {
+        let triangles = self.triangles.get(&key)?;
+        let mut min = Vec3::splat(f32::INFINITY);
+        let mut max = Vec3::splat(f32::NEG_INFINITY);
+        for triangle in triangles {
+            for point in triangle {
+                let point = rotation * *point;
+                min = min.min(point);
+                max = max.max(point);
+            }
+        }
+        if !min.is_finite() || !max.is_finite() {
+            return None;
+        }
+        let center = (min + max) * 0.5;
+        let radius = ((max - min).length() * 0.5).max(0.1);
+        let fov = 40_f32.to_radians();
+        let distance = radius / (fov * 0.5).tan() * 1.35;
+        let eye = center + Vec3::new(0.7, 0.45, 0.9).normalize() * distance;
+        let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+        let view_projection = rh::proj::opengl::perspective(
+            fov,
+            aspect,
+            (radius * 0.02).max(0.01),
+            distance + radius * 20.0,
+        ) * rh::view::look_to_mat4(eye, (center - eye).normalize(), Vec3::Y);
+        Some((view_projection, Mat4::from_mat3(rotation)))
     }
 
     pub fn pick(
@@ -658,6 +687,10 @@ impl View {
 
     pub fn focus(&mut self, position: [f32; 3]) {
         self.eye = Vec3::from(position) - self.forward() * 70.0;
+    }
+
+    pub fn target(&self, distance: f32) -> [f32; 3] {
+        (self.eye + self.forward() * distance).to_array()
     }
 
     pub fn navigate(&mut self, response: &egui::Response) {

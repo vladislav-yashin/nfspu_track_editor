@@ -95,6 +95,7 @@ pub struct Track {
     pub object_scene: Option<Vec<u8>>,
     pub track_geometry: Vec<u8>,
     pub objects: Vec<crate::objects::Object>,
+    pub assets: Vec<crate::objects::LibraryAsset>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -137,10 +138,10 @@ pub fn drawable_articles(track: &TrackGeometry) -> impl Iterator<Item = (MeshKey
                 .library
                 .iter()
                 .filter(|article| {
-                    track
-                        .instances
+                    article
+                        .meshes()
                         .iter()
-                        .any(|instance| instance.tag == article.tag)
+                        .any(|mesh| !mesh.mesh.indices.is_empty())
                 })
                 .map(|article| (MeshKey::Scn(article.tag), article)),
         )
@@ -216,6 +217,7 @@ impl Track {
         }
         crate::objects::read_crp(&track.crp, &track.crp_data, &geometry, &mut objects)
             .context("Cannot import CRP articles")?;
+        let assets = crate::objects::read_assets(&geometry);
         Ok(Self {
             root: paths.root,
             files: files.clone(),
@@ -228,6 +230,7 @@ impl Track {
             object_scene,
             track_geometry,
             objects,
+            assets,
         })
     }
 }
