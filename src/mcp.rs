@@ -56,6 +56,8 @@ struct GenerateCircuitRequest {
     template_track_id: String,
     staging_directory: PathBuf,
     circuit: Circuit,
+    #[serde(default)]
+    registration_targets: Vec<crate::circuit_registration::Target>,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -70,6 +72,8 @@ struct StageCircuitRequest {
     document_id: String,
     expected_revision: u64,
     staging_directory: PathBuf,
+    #[serde(default)]
+    registration_targets: Vec<crate::circuit_registration::Target>,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -217,8 +221,10 @@ impl EditorTools {
                 &request.source_installation,
                 &request.template_track_id,
                 &request.staging_directory,
+                &request.registration_targets,
             )?;
-            Ok(json!({ "package": path, "track_id": request.circuit.id }))
+            let registration = crate::circuit_registration::registrations(&path)?;
+            Ok(json!({ "package": path, "track_id": request.circuit.id, "track_resources": "GameData/Track", "registration": registration }))
         })
         .await
         .context("Circuit generator stopped")
@@ -270,8 +276,9 @@ impl EditorTools {
             let active = document.lock().expect("editor state");
             let doc = active.as_ref().ok_or(EditConflict)?;
             doc.check_revision(&request.document_id, request.expected_revision)?;
-            let path = doc.stage_track(&request.staging_directory)?;
-            Ok(json!({ "package": path, "track_id": doc.track_id(), "revision": doc.revision() }))
+            let path = doc.stage_track_for(&request.staging_directory, &request.registration_targets)?;
+            let registration = crate::circuit_registration::registrations(&path)?;
+            Ok(json!({ "package": path, "track_id": doc.track_id(), "revision": doc.revision(), "track_resources": "GameData/Track", "registration": registration }))
         })
         .await
         .context("Staging stopped")
@@ -1047,18 +1054,25 @@ mod tests {
         )
         .unwrap();
         let raw_geometry = staged_asset.build_geometry().unwrap();
-        assert!(raw_geometry.world.iter().all(|article| {
-            article
-                .meshes()
+        assert!(
+            raw_geometry
+                .world
                 .iter()
-                .all(|mesh| mesh.flags & circuit::ROAD_DRAW_FLAGS == 0)
-        }));
-        assert!(!raw_geometry.instances.is_empty());
+                .filter(|article| circuit::is_generated_road(&article.name, article.tag))
+                .all(|article| {
+                    article
+                        .meshes()
+                        .iter()
+                        .all(|mesh| mesh.flags & circuit::ROAD_DRAW_FLAGS == 0)
+                })
+        );
+        assert!(raw_geometry.instances.is_empty());
         let materials = staged_asset.materials().unwrap();
         assert!(
             raw_geometry
-                .library
+                .world
                 .iter()
+                .filter(|article| !circuit::is_generated_road(&article.name, article.tag))
                 .flat_map(|article| article.meshes())
                 .all(|mesh| materials[usize::from(mesh.material)].flags & 0xf == 0)
         );
@@ -1069,12 +1083,12 @@ mod tests {
             staged_collision.find_patch_height(glam::Vec3::new(119.5, 1.0, 3.0))
         );
         let reopened = Installation::discover(staged).unwrap().load(&id).unwrap();
-        assert!(reopened.geometry.world.is_empty());
+        assert!(!reopened.geometry.world.is_empty());
         assert!(
             reopened
                 .objects
                 .iter()
-                .any(|object| matches!(object.source, crate::objects::MeshKey::Scn(_)))
+                .any(|object| matches!(object.source, crate::objects::MeshKey::Crp(_)))
         );
         for path in [
             circuit::marker(&id),
@@ -1102,9 +1116,8 @@ mod tests {
         let root = local_path("TRACK_EDITOR_TEST_INSTALLATION");
         let stage = local_path("TRACK_EDITOR_TEST_STAGE");
         let route = Circuit::read(&local_path("TRACK_EDITOR_TEST_ROUTE")).unwrap();
-        assert!(route.use_imported_road);
+        let textured = route.use_imported_road;
         let id = route.id.clone();
-        let model = std::fs::read(local_path("TRACK_EDITOR_TEST_GLB")).unwrap();
         let active = Arc::new(Mutex::new(None));
         let endpoint = Endpoint::start(active.clone(), Default::default(), None).unwrap();
         let call = connect_with_timeout(&endpoint, Duration::from_secs(60));
@@ -1139,40 +1152,71 @@ mod tests {
         document.load_textures(track.texture_catalog);
         document.edges = track.edges;
         *active.lock().unwrap() = Some(document);
-        let glb_base64 = STANDARD.encode(model);
-        let inspected = tool(
-            3,
-            "inspect_object_import",
-            json!({"glb_base64": glb_base64}),
-        );
-        let imported = tool(
-            4,
-            "import_object",
-            json!({
-                "document_id": inspected["document_id"], "expected_revision": inspected["revision"],
-                "position": [0.0, 0.0, 0.0], "glb_base64": glb_base64
-            }),
-        );
+        let context = tool(3, "get_editor_context", json!({}));
+        let mut revision = context["revision"].clone();
+        if textured {
+            let model = std::fs::read(local_path("TRACK_EDITOR_TEST_GLB")).unwrap();
+            let imported = tool(
+                4,
+                "import_object",
+                json!({
+                    "document_id": context["document_id"], "expected_revision": revision,
+                    "position": [0.0, 0.0, 0.0], "glb_base64": STANDARD.encode(model)
+                }),
+            );
+            revision = imported["revision"].clone();
+        }
+        let targets: Vec<_> = [
+            "TRACK_EDITOR_TEST_OPEN_TARGET",
+            "TRACK_EDITOR_TEST_ENHANCED_TARGET",
+        ]
+        .into_iter()
+        .filter_map(std::env::var_os)
+        .map(|root| json!({"installation": PathBuf::from(root)}))
+        .collect();
         let staged = tool(
             5,
             "stage_track",
             json!({
-                "document_id": inspected["document_id"], "expected_revision": imported["revision"],
-                "staging_directory": stage
+                "document_id": context["document_id"], "expected_revision": revision,
+                "staging_directory": stage, "registration_targets": targets
             }),
         );
         println!("MCP package {}", staged["package"].as_str().unwrap());
         let staged_path = std::path::Path::new(staged["package"].as_str().unwrap());
+        assert_eq!(
+            staged["registration"].as_array().unwrap().len(),
+            1 + targets.len()
+        );
+        let direct = active
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .stage_track(&stage)
+            .unwrap();
+        for path in [
+            format!("GameData/Track/{id}.crp"),
+            format!("GameData/Track/{id}.fsh"),
+            format!("GameData/Track/{id}.edg"),
+        ] {
+            assert_eq!(
+                std::fs::read(staged_path.join(&path)).unwrap(),
+                std::fs::read(direct.join(path)).unwrap()
+            );
+        }
         let reopened = Installation::discover(staged_path)
             .unwrap()
             .load(&id)
             .unwrap();
-        assert!(reopened.geometry.world.is_empty());
-        assert!(!reopened.geometry.instances.is_empty());
-        assert!(
-            reopened.textures.len() > track.textures.len(),
-            "The GLB textures must be staged"
-        );
+        assert!(!reopened.geometry.world.is_empty());
+        assert!(reopened.geometry.instances.is_empty());
+        if textured {
+            assert!(
+                reopened.textures.len() > track.textures.len(),
+                "The GLB textures must be staged"
+            );
+        }
     }
 
     #[test]

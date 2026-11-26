@@ -2,6 +2,7 @@
 
 mod app;
 mod circuit;
+mod circuit_registration;
 mod collision_edges;
 mod crp_export;
 mod document;

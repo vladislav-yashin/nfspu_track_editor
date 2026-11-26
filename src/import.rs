@@ -191,9 +191,8 @@ impl Track {
             "{geometry_name} contains no world geometry"
         );
         if root.join(crate::circuit::marker(&files.id)).is_file() {
-            let road_tag = u32::from_le_bytes(crate::circuit::ROAD_TAG);
             geometry.world.retain(|article| {
-                article.tag != road_tag
+                !crate::circuit::is_generated_road(&article.name, article.tag)
                     || article
                         .meshes()
                         .iter()

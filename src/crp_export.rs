@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
 use nfs_formats::{
-    crp::{Base, Crp, CrpEntry, Material, Primitive, tags},
+    crp::{Base, Crp, CrpEntry, Material, Primitive, prim_type, tags},
     refpack::maybe_decompress,
 };
 
@@ -9,43 +9,308 @@ use crate::{
     object_import::Asset,
     objects::{MeshKey, Object},
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const IMPORTED_BASE_FLAGS: u32 = 0x8650;
+const STATIC_VISUAL_NAME: &str = "Circuit model ";
+const GENERATED_VISUAL_NAME: &str = "Circuit surface ";
+const CORNERS_PER_DRAW: usize = 96;
+const DRAWS_PER_ARTICLE: usize = 8;
 
-pub fn use_imported_road(
-    mut bytes: Vec<u8>,
-    objects: impl Iterator<Item = u32>,
-) -> Result<Vec<u8>> {
-    let crp = Crp::parse(&bytes)?;
-    let tags = imported_asset_tags(&crp, &bytes)?;
-    ensure!(
-        objects.into_iter().any(|tag| tags.contains(&tag)),
-        "Import and place the visual road as GLB before staging this circuit"
-    );
-    let mut road_parts = BTreeSet::new();
-    for article in crp.articles(&bytes)? {
-        let Some(base) = article.level(tags::BASE) else {
-            continue;
-        };
-        let data = crp.entry_data(&bytes, base)?;
-        if Base::parse(data, base.data_offset())?.tag == crate::circuit::ROAD_TAG {
-            for part in article.parts.iter().filter(|part| part.is_part(tags::PR)) {
-                ensure!(part.data_len() >= 4, "Invalid generated road primitive");
-                road_parts.insert(part.data_offset() + 2);
-            }
+pub fn static_circuit(
+    original: &[u8],
+    id: &str,
+    objects: &[Object],
+    imported_road: bool,
+) -> Result<(Vec<u8>, BTreeSet<u32>)> {
+    let source = maybe_decompress(original)?;
+    let crp = Crp::parse(&source)?;
+    let imported = imported_asset_tags(&crp, &source)?;
+    let mut placements = BTreeMap::<u32, Vec<Mat4>>::new();
+    for object in objects.iter().filter(|object| !object.deleted) {
+        if let MeshKey::Scn(tag) = object.source
+            && imported.contains(&tag)
+        {
+            placements.entry(tag).or_default().push(object.model());
         }
     }
-    ensure!(
-        !road_parts.is_empty(),
-        "The generated circuit has no road collision geometry"
-    );
-    for offset in road_parts {
-        let flags = u16::from_le_bytes(bytes[offset..offset + 2].try_into()?);
-        bytes[offset..offset + 2]
-            .copy_from_slice(&(flags & !crate::circuit::ROAD_DRAW_FLAGS).to_le_bytes());
+    let mut runs = Vec::new();
+    let mut visuals = Vec::new();
+    let mut road_display_material = None;
+    let materials = crp.materials(&source)?;
+    let mut baked_visual = false;
+    let mut road_found = false;
+    for article in crp.articles(&source)? {
+        let geometry = crp.article_geometry(&source, &article)?;
+        let Some(base) = geometry.base else {
+            anyhow::bail!("Circuit CRP article has no Base record");
+        };
+        let tag = base.tag_u32();
+        if let Some(transforms) = placements.get(&tag) {
+            let base_entry = article
+                .level(tags::BASE)
+                .context("Missing imported Base record")?;
+            for &transform in transforms {
+                static_runs(
+                    crp.entry_data(&source, base_entry)?,
+                    &format!("{STATIC_VISUAL_NAME}{}", geometry.name),
+                    &geometry.primitives,
+                    transform,
+                    &mut visuals,
+                )?;
+            }
+            continue;
+        }
+        let road = crate::circuit::is_generated_road(&geometry.name, tag);
+        road_found |= road;
+        let mut road_primitives = geometry.primitives;
+        if road && tag != 0 {
+            for primitive in &mut road_primitives {
+                ensure!(
+                    primitive.prim_type == prim_type::STRIP
+                        && primitive.vertex_indices.len() == 4
+                        && primitive.uv_indices.len() == 4
+                        && primitive.colors.len() == 4,
+                    "Legacy circuit does not contain the expected indexed road strip"
+                );
+                primitive.prim_type = prim_type::LIST;
+                let order = [2, 0, 1, 2, 1, 3];
+                primitive.vertex_indices = order.map(|i| primitive.vertex_indices[i]).to_vec();
+                primitive.uv_indices = order.map(|i| primitive.uv_indices[i]).to_vec();
+                primitive.colors = order.map(|i| primitive.colors[i]).to_vec();
+            }
+        }
+        if road
+            && !imported_road
+            && road_primitives
+                .iter()
+                .any(|primitive| primitive.flags & crate::circuit::ROAD_DRAW_FLAGS != 0)
+        {
+            let collision_material = road_primitives[0].material;
+            let display_index =
+                u16::try_from(materials.len()).context("Circuit material table is full")?;
+            let entry = materials
+                .get(usize::from(collision_material))
+                .context("Missing road material")?;
+            if let Some(texture) = road_display_material {
+                ensure!(
+                    texture == entry.texture,
+                    "Generated road uses unexpected material bindings"
+                );
+            }
+            road_display_material = Some(entry.texture);
+            let mut display = road_primitives.clone();
+            for primitive in &mut display {
+                ensure!(
+                    primitive.material == collision_material,
+                    "Generated road has inconsistent materials"
+                );
+                primitive.material = display_index;
+            }
+            let base_entry = article
+                .level(tags::BASE)
+                .context("Missing generated road Base record")?;
+            static_runs(
+                crp.entry_data(&source, base_entry)?,
+                &format!("{GENERATED_VISUAL_NAME}{}", geometry.name),
+                &display,
+                Mat4::IDENTITY,
+                &mut visuals,
+            )?;
+        }
+        baked_visual |= base.flags == crate::circuit::VISUAL_FLAGS
+            && geometry.name.starts_with(STATIC_VISUAL_NAME)
+            && !road_primitives.is_empty();
+        let mut parts = Vec::new();
+        for entry in &article.parts {
+            let mut part = NewPart::copy(&crp, &source, entry)?;
+            if road && entry.is_level(tags::BASE) {
+                write_u32(&mut part.data, 0, crate::circuit::ROAD_FLAGS);
+                write_u32(&mut part.data, 68, 0);
+            }
+            if road && entry.is_part(tags::PR) && tag != 0 {
+                continue;
+            }
+            if road && entry.is_part(tags::PR) {
+                let flags = u16::from_le_bytes(part.data[2..4].try_into()?);
+                part.data[2..4]
+                    .copy_from_slice(&(flags & !crate::circuit::ROAD_DRAW_FLAGS).to_le_bytes());
+            }
+            parts.push(part);
+        }
+        if road && tag != 0 {
+            parts.retain(|part| {
+                ![tags::VT, tags::NM, tags::UV, tags::DF]
+                    .iter()
+                    .any(|tag| part.tag[2..] == [tag[1], tag[0]])
+            });
+            for primitive in &mut road_primitives {
+                primitive.flags &= !crate::circuit::ROAD_DRAW_FLAGS;
+            }
+            parts.extend(primitive_parts(&road_primitives)?);
+            sort_parts(&mut parts[2..]);
+        }
+        runs.push(parts);
     }
-    Ok(bytes)
+    ensure!(road_found, "Circuit CRP has no generated road");
+    ensure!(
+        !imported_road || baked_visual || !visuals.is_empty(),
+        "Import and place the visual road as GLB before staging this circuit"
+    );
+    let (visual_runs, expected_visuals): (Vec<_>, Vec<_>) = visuals.into_iter().unzip();
+    let first_visual = runs.len();
+    runs.extend(visual_runs);
+    let mut level = Vec::new();
+    for entry in crp.level.iter().filter(|entry| !entry.is_level(tags::ARTI)) {
+        let mut part = NewPart::copy(&crp, &source, entry)?;
+        if entry.is_level(b"SimD") || entry.is_level(b"SimT") {
+            part.kind = 0xfa;
+        }
+        level.push(part);
+    }
+    for entry in crp
+        .material_entries
+        .iter()
+        .filter(|entry| !entry.is_part(tags::SN))
+    {
+        level.push(NewPart::copy(&crp, &source, entry)?);
+    }
+    if let Some(texture) = road_display_material {
+        let template = opaque_material_index(&materials)?;
+        let entry = crp
+            .material_entries
+            .iter()
+            .filter(|entry| entry.is_part(tags::MT))
+            .nth(template)
+            .context("Missing opaque road display material")?;
+        let mut data = crp.entry_data(&source, entry)?.to_vec();
+        write_u32(&mut data, 0, materials[template].flags & !0xf);
+        data[40..44].copy_from_slice(&texture);
+        level.push(
+            NewPart::part(tags::MT, u16::try_from(materials.len())?, entry.b(), data)
+                .with_metadata(entry.kind_byte(), entry.b()),
+        );
+    }
+    let mut texture = NewPart::copy(
+        &crp,
+        &source,
+        crp.material_entries
+            .iter()
+            .find(|entry| entry.is_part(tags::SN))
+            .context("Circuit CRP has no FSH reference")?,
+    )?;
+    texture.data = format!("{id}.fsh\0").into_bytes();
+    level.push(texture);
+    let output = write_circuit(runs, level)?;
+    let staged = Crp::parse(&output)?;
+    let articles = staged.articles(&output)?;
+    ensure!(
+        articles.len() == first_visual + expected_visuals.len()
+            && staged.texture_file_name(&output)?.as_deref() == Some(&format!("{id}.fsh")),
+        "Circuit CRP article table or FSH reference did not round-trip"
+    );
+    for (article, expected) in articles[first_visual..].iter().zip(expected_visuals) {
+        let decoded = staged.article_geometry(&output, article)?;
+        ensure!(
+            decoded.transform.is_none()
+                && decoded
+                    .base
+                    .is_some_and(|base| base.flags == crate::circuit::VISUAL_FLAGS)
+                && decoded.primitives.len() == expected.len()
+                && decoded
+                    .primitives
+                    .iter()
+                    .zip(expected)
+                    .all(|(actual, expected)| {
+                        actual.material == expected.material
+                            && actual.positions == expected.positions
+                            && actual.uvs == expected.uvs
+                            && actual.colors == expected.colors
+                            && actual.vertex_indices == expected.vertex_indices
+                            && actual.uv_indices == expected.uv_indices
+                    }),
+            "Static circuit geometry or material bindings did not round-trip"
+        );
+    }
+    Ok((output, placements.into_keys().collect()))
+}
+
+fn static_runs(
+    source_base: &[u8],
+    asset_name: &str,
+    primitives: &[Primitive],
+    transform: Mat4,
+    runs: &mut Vec<(Vec<NewPart>, Vec<Primitive>)>,
+) -> Result<()> {
+    let mut base = source_base.to_vec();
+    write_u32(&mut base, 0, crate::circuit::VISUAL_FLAGS);
+    write_u32(&mut base, 68, 0);
+    transform_bounds(&mut base, transform)?;
+    let mut draws = Vec::new();
+    for primitive in primitives {
+        ensure!(
+            primitive.prim_type == prim_type::LIST
+                && !primitive.vertex_indices.is_empty()
+                && primitive.vertex_indices.len().is_multiple_of(3)
+                && primitive.vertex_indices.len() == primitive.uv_indices.len()
+                && primitive.vertex_indices.len() == primitive.colors.len(),
+            "Circuit model {asset_name:?} has unsupported triangle streams"
+        );
+        for start in (0..primitive.vertex_indices.len()).step_by(CORNERS_PER_DRAW) {
+            let end = (start + CORNERS_PER_DRAW).min(primitive.vertex_indices.len());
+            let mut positions = Vec::with_capacity(end - start);
+            let mut uvs = Vec::with_capacity(end - start);
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = Vec3::splat(f32::NEG_INFINITY);
+            for i in start..end {
+                let point = primitive
+                    .positions
+                    .get(usize::from(primitive.vertex_indices[i]))
+                    .context("Circuit position index outside stream")?;
+                let point = transform.transform_point3(Vec3::from_array(*point));
+                ensure!(
+                    point.is_finite(),
+                    "Circuit model {asset_name:?} has a non-finite position"
+                );
+                min = min.min(point);
+                max = max.max(point);
+                positions.push(point.to_array());
+                uvs.push(
+                    *primitive
+                        .uvs
+                        .get(usize::from(primitive.uv_indices[i]))
+                        .context("Circuit UV index outside stream")?,
+                );
+            }
+            let centre = (min + max) * 0.5;
+            let indices: Vec<_> = (0..u8::try_from(end - start)?).collect();
+            draws.push(Primitive {
+                lod: 0,
+                prim_type: prim_type::LIST,
+                flags: primitive.flags,
+                material: primitive.material,
+                key_hi: primitive.key_hi,
+                sphere: [centre.x, centre.y, centre.z, max.distance(centre)],
+                positions,
+                uvs,
+                normals: Vec::new(),
+                colors: primitive.colors[start..end].to_vec(),
+                vertex_indices: indices.clone(),
+                uv_indices: indices,
+                vt_first: 0,
+            });
+        }
+    }
+    for group in draws.chunks(DRAWS_PER_ARTICLE) {
+        let mut parts = vec![
+            NewPart::level(tags::BASE, base.clone()),
+            NewPart::level(tags::NAME, format!("{asset_name}\0").into_bytes()),
+        ];
+        parts.extend(primitive_parts(group)?);
+        sort_parts(&mut parts[2..]);
+        runs.push((parts, group.to_vec()));
+    }
+    Ok(())
 }
 
 pub fn write(original: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
@@ -272,6 +537,15 @@ pub(crate) struct NewPart {
 }
 
 impl NewPart {
+    fn copy(crp: &Crp, source: &[u8], entry: &CrpEntry) -> Result<Self> {
+        let offset = table_offset(entry);
+        Ok(Self {
+            tag: source[offset..offset + 4].try_into()?,
+            kind: entry.kind_byte(),
+            count: entry.b(),
+            data: crp.entry_data(source, entry)?.to_vec(),
+        })
+    }
     pub(crate) fn part(tag: &[u8; 2], index: u16, count: u32, data: Vec<u8>) -> Self {
         let [lo, hi] = index.to_le_bytes();
         Self {
@@ -309,6 +583,36 @@ impl NewPart {
         write_u32(output, offset + 12, u32::try_from(start - offset)?);
         Ok(())
     }
+}
+
+pub(crate) fn write_circuit(articles: Vec<Vec<NewPart>>, level: Vec<NewPart>) -> Result<Vec<u8>> {
+    ensure!(
+        articles.len() <= usize::from(u16::MAX),
+        "Circuit CRP exceeds 65,535 articles"
+    );
+    let mut run = 16 + (articles.len() + level.len()) * 16;
+    let mut output = vec![0; run + articles.iter().map(Vec::len).sum::<usize>() * 16];
+    output[..4].copy_from_slice(b"karT");
+    write_u32(&mut output, 4, (u32::try_from(articles.len())? << 5) | 26);
+    write_u32(&mut output, 8, u32::try_from(level.len())?);
+    write_u32(&mut output, 12, 1);
+    let mut entry = 16;
+    for parts in articles {
+        output[entry..entry + 4].copy_from_slice(b"itrA");
+        write_u32(&mut output, entry + 4, 26);
+        write_u32(&mut output, entry + 8, u32::try_from(parts.len())?);
+        write_u32(&mut output, entry + 12, u32::try_from((run - entry) / 16)?);
+        for part in parts {
+            part.write(&mut output, run)?;
+            run += 16;
+        }
+        entry += 16;
+    }
+    for part in level {
+        part.write(&mut output, entry)?;
+        entry += 16;
+    }
+    Ok(output)
 }
 
 pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Vec<u8>> {

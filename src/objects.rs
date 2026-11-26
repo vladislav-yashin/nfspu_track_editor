@@ -301,6 +301,14 @@ pub fn write_scn_objects<'a>(
     source: &[u8],
     objects: impl Iterator<Item = &'a Object> + Clone,
 ) -> Result<Vec<u8>> {
+    write_scn_without(source, objects, |_| false)
+}
+
+pub fn write_scn_without<'a>(
+    source: &[u8],
+    objects: impl Iterator<Item = &'a Object> + Clone,
+    omit: impl Fn(&Object) -> bool,
+) -> Result<Vec<u8>> {
     let mut output = Vec::with_capacity(source.len());
     let mut cursor = 0;
     let scene = Scene::parse(std::str::from_utf8(source)?)?;
@@ -327,7 +335,7 @@ pub fn write_scn_objects<'a>(
             expected.push(original.next().unwrap().1);
         }
         let (_, mut element) = original.next().context("Missing original GEOM element")?;
-        if object.deleted {
+        if object.deleted || omit(object) {
             output.extend_from_slice(&source[cursor..record.bytes.start]);
             cursor = record.bytes.end;
             continue;
@@ -351,7 +359,7 @@ pub fn write_scn_objects<'a>(
     }
     expected.extend(original.map(|(_, element)| element));
     output.extend_from_slice(&source[cursor..]);
-    for object in objects.filter(|object| object.created && !object.deleted) {
+    for object in objects.filter(|object| object.created && !object.deleted && !omit(object)) {
         let (record, element) = created_geom(object, version, line_ending)?;
         if !output.ends_with(b"\n") {
             output.extend_from_slice(line_ending.as_bytes());

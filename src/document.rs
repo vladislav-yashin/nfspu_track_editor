@@ -845,6 +845,21 @@ impl Document {
     }
 
     pub fn stage_track(&self, parent: &Path) -> Result<PathBuf> {
+        self.stage_track_for(parent, &[])
+    }
+
+    pub fn is_generated_circuit(&self) -> bool {
+        self.installation
+            .join(crate::circuit::marker(&self.files.id))
+            .is_file()
+    }
+
+    pub fn stage_track_for(
+        &self,
+        parent: &Path,
+        targets: &[crate::circuit_registration::Target],
+    ) -> Result<PathBuf> {
+        use crate::circuit_registration as registration;
         ensure!(
             self.can_stage_track(),
             "This track has no editable forward scene or EDG"
@@ -859,18 +874,29 @@ impl Document {
         let marker = crate::circuit::marker(&self.files.id);
         let manifest_path = self.installation.join(&marker);
         let generated = manifest_path.is_file();
-        let mut crp = self.geometry_bytes()?;
-        if generated && crate::circuit::Circuit::read(&manifest_path)?.use_imported_road {
-            crp = crate::crp_export::use_imported_road(
-                crp,
-                self.objects().filter_map(|object| match object.source {
-                    MeshKey::Scn(tag) => Some(tag),
-                    MeshKey::Crp(_) => None,
-                }),
-            )?;
-        }
-        let fsh = self.texture_bytes()?;
+        ensure!(
+            generated || targets.is_empty(),
+            "Registration requires a generated circuit"
+        );
+        let crp = self.geometry_bytes()?;
+        let (crp, baked) = if generated {
+            let circuit = crate::circuit::Circuit::read(&manifest_path)?;
+            crate::crp_export::static_circuit(
+                &crp,
+                &self.files.id,
+                &self.objects,
+                circuit.use_imported_road,
+            )
+            .with_context(|| format!("Circuit geometry {}", self.files.geometry.display()))?
+        } else {
+            (crp, Default::default())
+        };
+        let mut fsh = self.texture_bytes()?;
         self.validate_import_textures(&fsh)?;
+        if generated {
+            fsh = crate::fsh_export::circuit_archive(&fsh)
+                .with_context(|| format!("Circuit textures {}", self.files.fsh.display()))?;
+        }
         let mut resources = vec![
             (self.files.geometry.clone(), crp),
             (self.files.fsh.clone(), fsh),
@@ -881,7 +907,13 @@ impl Document {
             .as_ref()
             .zip(self.object_scene.as_ref())
         {
-            let scene = self.scene_bytes()?;
+            let scene = crate::objects::write_scn_without(
+                self.object_scene
+                    .as_deref()
+                    .context("Missing forward scene")?,
+                self.scene_objects(),
+                |object| matches!(object.source, MeshKey::Scn(tag) if baked.contains(&tag)),
+            )?;
             if generated {
                 resources.push((
                     path.with_file_name(format!("{}_bstart.scn", self.files.id)),
@@ -895,7 +927,28 @@ impl Document {
         }
         if generated {
             resources.push((self.files.camera_scene.clone(), self.camera_bytes()?));
-            let mut paths = vec![marker, PathBuf::from(crate::circuit::TRACK_TABLE)];
+            let mut registrations = registration::registrations(&self.installation)?;
+            if !targets.is_empty() {
+                registrations.retain(|entry| entry.directory.as_os_str().is_empty());
+            }
+            let mut paths = vec![marker];
+            if registrations.is_empty() {
+                paths.push(PathBuf::from(crate::circuit::TRACK_TABLE));
+            }
+            resources.extend(registration::saved_files(
+                &self.installation,
+                &registrations,
+            )?);
+            registration::add_targets(
+                &mut resources,
+                &mut registrations,
+                targets,
+                &self.files.id,
+                &parent,
+            )?;
+            if !registrations.is_empty() {
+                resources.push(registration::manifest(&registrations)?);
+            }
             paths.extend(
                 [false, true].map(|reverse| crate::circuit::line_path(&self.files.id, reverse)),
             );
@@ -932,7 +985,8 @@ impl Document {
             file.sync_all()?;
         }
         let path = parent.join(format!("track-{}-{}", self.files.id, Uuid::new_v4()));
-        fs::rename(snapshot.path(), &path).context("Cannot publish track snapshot")?;
+        crate::file_transaction::publish_snapshot(snapshot.path(), &path)
+            .context("Cannot publish track snapshot")?;
         Ok(path)
     }
 
@@ -976,7 +1030,7 @@ impl Document {
         Ok(())
     }
 
-    fn scene_objects(&self) -> impl Iterator<Item = &Object> {
+    fn scene_objects(&self) -> impl Iterator<Item = &Object> + Clone {
         self.objects
             .iter()
             .filter(|object| matches!(object.source, MeshKey::Scn(_)))

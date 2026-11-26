@@ -1,5 +1,6 @@
 use crate::{
-    crp_export::{NewPart, floats, primitive_parts, sort_parts},
+    circuit_registration::{self as registration, Target},
+    crp_export::{NewPart, floats, primitive_parts, sort_parts, write_circuit},
     import::Installation,
 };
 use anyhow::{Context, Result, ensure};
@@ -7,7 +8,6 @@ use glam::{Vec2, Vec3};
 use nfs_assets::{GamePaths, track::TrackAssets};
 use nfs_formats::{
     ais::RacingLine,
-    career::{TRACK_RECORD_SIZE, parse_track_table},
     crp::{Crp, Primitive, prim_type, tags},
     edg::EdgeFile,
 };
@@ -19,8 +19,19 @@ use std::{
 
 const SLICE_SPACING: f32 = 6.0;
 const MAX_POINTS: usize = 8_192;
-pub const ROAD_TAG: [u8; 4] = *b"RGEN";
+const LEGACY_ROAD_TAG: [u8; 4] = *b"RGEN";
+pub const ROAD_FLAGS: u32 = 0x10610;
+const ROAD_NAME: &str = "Road ";
+pub const VISUAL_FLAGS: u32 = 0x10650;
 pub const ROAD_DRAW_FLAGS: u16 = 0x0007;
+
+pub fn is_generated_road(name: &str, tag: u32) -> bool {
+    tag == u32::from_le_bytes(LEGACY_ROAD_TAG)
+        || (tag == 0
+            && name
+                .strip_prefix(ROAD_NAME)
+                .is_some_and(|start| start.parse::<usize>().is_ok()))
+}
 
 #[derive(Deserialize, Serialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -249,7 +260,7 @@ fn validate_ribbon(slices: &[Slice]) -> Result<()> {
 }
 
 const TRACK_DIR: &str = "GameData/Track";
-pub const TRACK_TABLE: &str = "FEData/Data/nfs5.trk";
+pub use registration::CATALOGUE as TRACK_TABLE;
 pub const EXTRA_FILES: &[&str] = &[".map", ".env"];
 pub const SKY_EXTENSIONS: &[&str] = &["bin", "fsh", "txt"];
 
@@ -287,7 +298,13 @@ pub fn sky_path(id: &str, extension: &str) -> PathBuf {
         .join(format!("{id}.{extension}"))
 }
 
-pub fn generate(circuit: &Circuit, root: &Path, template: &str, parent: &Path) -> Result<PathBuf> {
+pub fn generate(
+    circuit: &Circuit,
+    root: &Path,
+    template: &str,
+    parent: &Path,
+    targets: &[Target],
+) -> Result<PathBuf> {
     let slices = circuit.slices()?;
     let source = Installation::discover(root)?;
     let parent = parent
@@ -323,28 +340,38 @@ pub fn generate(circuit: &Circuit, root: &Path, template: &str, parent: &Path) -
     let scratch = tempfile::Builder::new()
         .prefix(".circuit-pending-")
         .tempdir_in(&parent)?;
-    let table = track_table(
-        &fs::read(source.root.join(TRACK_TABLE))
-            .context("Cannot read the source track catalogue")?,
+    let (primary, mut files) = registration::prepare(
+        &Target {
+            installation: source.root.clone(),
+            save_directory: None,
+        },
         id,
+        PathBuf::new(),
     )?;
-    let table_path = scratch.path().join(TRACK_TABLE);
-    fs::create_dir_all(
-        table_path
-            .parent()
-            .context("Invalid track catalogue path")?,
-    )?;
-    fs::write(table_path, table)?;
+    let mut registrations = vec![primary];
+    registration::add_targets(&mut files, &mut registrations, targets, id, &parent)?;
+    files.push(registration::manifest(&registrations)?);
+    for (relative, bytes) in files {
+        let path = scratch.path().join(relative);
+        fs::create_dir_all(path.parent().context("Invalid registration path")?)?;
+        fs::write(path, bytes)?;
+    }
     let track_dir = scratch.path().join(TRACK_DIR);
     fs::create_dir_all(track_dir.join("racer/work"))?;
     let geom = road_crp(
         &fs::read(source.root.join(&template_file.geometry))?,
         &slices,
+        id,
     )?;
+    let geom = if circuit.use_imported_road {
+        geom
+    } else {
+        crate::crp_export::static_circuit(&geom, id, &[], false)?.0
+    };
     fs::write(track_dir.join(format!("{id}.crp")), geom)?;
-    fs::copy(
-        source.root.join(&template_file.fsh),
+    fs::write(
         track_dir.join(format!("{id}.fsh")),
+        crate::fsh_export::circuit_archive(&fs::read(source.root.join(&template_file.fsh))?)?,
     )?;
     fs::copy(template_env, track_dir.join(format!("{id}.env")))?;
     let source_sky = source_dir.join("Sky");
@@ -400,55 +427,32 @@ pub fn generate(circuit: &Circuit, root: &Path, template: &str, parent: &Path) -
         scratch.path().join(marker(id)),
         serde_json::to_vec(circuit)?,
     )?;
-    let generated = Installation::discover(scratch.path())?.load(id)?;
-    ensure!(
-        generated
-            .geometry
-            .world
-            .iter()
-            .any(|article| article.collides && !article.meshes().is_empty()),
-        "Generated track has no collidable road geometry"
-    );
+    let generated_assets = TrackAssets::load(
+        &GamePaths {
+            root: scratch.path().to_owned(),
+        },
+        id,
+    )?;
+    let geometry = generated_assets.build_geometry()?;
+    let materials = generated_assets.materials()?;
+    let grid = geometry.collision_grid(30.0, &|material| materials[usize::from(material)].flags);
+    for (index, slice) in slices.iter().enumerate() {
+        ensure!(
+            grid.find_patch_height(slice.center + Vec3::Y)
+                .is_some_and(
+                    |(flags, height)| flags & 0xf == 1 && (height - slice.center.y).abs() < 0.05
+                ),
+            "Generated road does not cover route and start sample {index}"
+        );
+    }
+    Installation::discover(scratch.path())?.load(id)?;
     let published = parent.join(format!("track-{id}-{}", uuid::Uuid::new_v4()));
-    fs::rename(scratch.path(), &published).context("Cannot publish circuit")?;
+    crate::file_transaction::publish_snapshot(scratch.path(), &published)
+        .context("Cannot publish circuit")?;
     Ok(published)
 }
 
-fn track_table(source: &[u8], id: &str) -> Result<Vec<u8>> {
-    let entries = parse_track_table(source)?;
-    ensure!(
-        !entries
-            .iter()
-            .any(|entry| entry.file.eq_ignore_ascii_case(id)),
-        "The source track catalogue already includes {id}"
-    );
-    let reference = entries
-        .iter()
-        .position(|entry| entry.circuit && entry.lock_mode == 0)
-        .context("The source track catalogue has no unlocked circuit")?;
-    let number = (1..=i16::MAX as u32)
-        .find(|number| !entries.iter().any(|entry| entry.id == *number))
-        .context("No free race catalogue ID")?;
-    let mut entry = source[reference * TRACK_RECORD_SIZE..][..TRACK_RECORD_SIZE].to_vec();
-    entry[0..4].copy_from_slice(&number.to_le_bytes());
-    entry[0x08..0x30].fill(0);
-    entry[0x08..0x08 + id.len()].copy_from_slice(id.as_bytes());
-    entry[0x30..0x44].fill(0);
-    let display = id.replace('_', " ");
-    entry[0x30..0x30 + display.len()].copy_from_slice(display.as_bytes());
-    entry[0x1ae..].fill(0);
-    let mut output = source.to_vec();
-    output.extend(entry);
-    ensure!(
-        parse_track_table(&output)?
-            .last()
-            .is_some_and(|entry| entry.file == id && entry.circuit),
-        "Generated circuit could not be registered"
-    );
-    Ok(output)
-}
-
-fn road_crp(template: &[u8], slices: &[Slice]) -> Result<Vec<u8>> {
+fn road_crp(template: &[u8], slices: &[Slice], id: &str) -> Result<Vec<u8>> {
     let source = nfs_formats::refpack::maybe_decompress(template)?;
     let crp = Crp::parse(&source)?;
     let materials = crp.materials(&source)?;
@@ -479,21 +483,20 @@ fn road_crp(template: &[u8], slices: &[Slice]) -> Result<Vec<u8>> {
         simd.extend([3u32, 1, 1].into_iter().flat_map(u32::to_le_bytes));
         simd.extend(floats([slice.half_width(); 4]));
     }
-    levels.push(NewPart::level(b"SimD", simd).with_metadata(0xea, u32::try_from(slices.len())?));
+    levels.push(NewPart::level(b"SimD", simd).with_metadata(0xfa, u32::try_from(slices.len())?));
     levels.push(
         NewPart::level(b"SimT", u32::try_from(slices.len())?.to_le_bytes().to_vec())
-            .with_metadata(0xea, 1),
+            .with_metadata(0xfa, 1),
     );
     let mut material_parts = Vec::new();
-    for entry in &crp.material_entries {
-        let tag = if entry.is_part(tags::MT) {
-            tags::MT
-        } else {
-            tags::SN
-        };
+    for entry in crp
+        .material_entries
+        .iter()
+        .filter(|entry| entry.is_part(tags::MT))
+    {
         material_parts.push(
             NewPart::part(
-                tag,
+                tags::MT,
                 entry.part_index(),
                 entry.b(),
                 crp.entry_data(&source, entry)?.to_vec(),
@@ -501,6 +504,20 @@ fn road_crp(template: &[u8], slices: &[Slice]) -> Result<Vec<u8>> {
             .with_metadata(entry.kind_byte(), entry.b()),
         );
     }
+    let texture_reference = crp
+        .material_entries
+        .iter()
+        .find(|entry| entry.is_part(tags::SN))
+        .context("Source CRP has no track texture reference")?;
+    material_parts.push(
+        NewPart::part(
+            tags::SN,
+            0,
+            texture_reference.b(),
+            format!("{id}.fsh\0").into_bytes(),
+        )
+        .with_metadata(texture_reference.kind_byte(), texture_reference.b()),
+    );
     let mut articles = Vec::new();
     for start in (0..slices.len()).step_by(24) {
         let end = (start + 24).min(slices.len());
@@ -518,7 +535,7 @@ fn road_crp(template: &[u8], slices: &[Slice]) -> Result<Vec<u8>> {
             let center = (a.center + b.center) * 0.5;
             primitives.push(Primitive {
                 lod: 0,
-                prim_type: prim_type::STRIP,
+                prim_type: prim_type::LIST,
                 // Static road parts enter the renderer's near list.
                 flags: 0x0202,
                 material: u16::try_from(road)?,
@@ -532,15 +549,15 @@ fn road_crp(template: &[u8], slices: &[Slice]) -> Result<Vec<u8>> {
                 positions: corners.map(|p| p.to_array()).to_vec(),
                 uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
                 normals: [a.up, b.up, a.up, b.up].map(|p| p.to_array()).to_vec(),
-                colors: vec![0xffff_ffff; 4],
+                colors: vec![0xffff_ffff; 6],
                 // CRP fronts are clockwise as seen from above.
-                vertex_indices: vec![0, 2, 1, 3],
-                uv_indices: vec![0, 2, 1, 3],
+                vertex_indices: vec![1, 0, 2, 1, 2, 3],
+                uv_indices: vec![1, 0, 2, 1, 2, 3],
                 vt_first: 0,
             });
         }
         let mut base = vec![0; 112];
-        base[..4].copy_from_slice(&0x40u32.to_le_bytes());
+        base[..4].copy_from_slice(&ROAD_FLAGS.to_le_bytes());
         base[12..16].copy_from_slice(&1u32.to_le_bytes());
         base[16..20].copy_from_slice(&1u32.to_le_bytes());
         let center = (min + max) * 0.5;
@@ -551,42 +568,18 @@ fn road_crp(template: &[u8], slices: &[Slice]) -> Result<Vec<u8>> {
                 .chain([1.0, max.distance(center), 1.0]),
         ));
         base[100..104].copy_from_slice(&1u32.to_le_bytes());
-        base[68..72].copy_from_slice(&ROAD_TAG);
         base[106..108].copy_from_slice(&0xfffu16.to_le_bytes());
         base[110..112].copy_from_slice(&u16::MAX.to_le_bytes());
         let mut parts = vec![
             NewPart::level(tags::BASE, base),
-            NewPart::level(tags::NAME, format!("Road {start}\0").into_bytes()),
+            NewPart::level(tags::NAME, format!("{ROAD_NAME}{start}\0").into_bytes()),
         ];
         parts.extend(primitive_parts(&primitives)?);
         sort_parts(&mut parts[2..]);
         articles.push(parts);
     }
-    let mut offset = 16 + (articles.len() + levels.len() + material_parts.len()) * 16;
-    let mut output = vec![0; offset + articles.iter().map(Vec::len).sum::<usize>() * 16];
-    output[..4].copy_from_slice(b"karT");
-    output[4..8].copy_from_slice(&((u32::try_from(articles.len())? << 5) | 26).to_le_bytes());
-    output[8..12]
-        .copy_from_slice(&u32::try_from(levels.len() + material_parts.len())?.to_le_bytes());
-    output[12..16].copy_from_slice(&1u32.to_le_bytes());
-    let mut entry = 16;
-    for parts in articles {
-        output[entry..entry + 4].copy_from_slice(b"itrA");
-        output[entry + 4..entry + 8].copy_from_slice(&26u32.to_le_bytes());
-        output[entry + 8..entry + 12].copy_from_slice(&u32::try_from(parts.len())?.to_le_bytes());
-        output[entry + 12..entry + 16]
-            .copy_from_slice(&u32::try_from((offset - entry) / 16)?.to_le_bytes());
-        for part in parts {
-            part.write(&mut output, offset)?;
-            offset += 16;
-        }
-        entry += 16;
-    }
-    for part in levels.into_iter().chain(material_parts) {
-        part.write(&mut output, entry)?;
-        entry += 16;
-    }
-    Ok(output)
+    levels.extend(material_parts);
+    write_circuit(articles, levels)
 }
 
 #[cfg(test)]

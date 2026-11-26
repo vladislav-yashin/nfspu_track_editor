@@ -1,0 +1,77 @@
+# Spec Delta
+
+## MODIFIED Requirements
+
+### Requirement: Build a circuit package from a route
+
+The editor SHALL accept a user-authored closed route in game-space metres and stage one set of track resources under a unique track ID that is playable in the original PC v3.5 game with NFS5 Enhanced and in OpenUnleashed. Both UI and MCP SHALL use the same generator and compatibility checks.
+
+#### Scenario: Generate a playable circuit
+
+- **WHEN** the user submits a valid circuit route, an installed source and a separate staging directory
+- **THEN** the editor creates a package with visible road geometry, drivable collision, barriers, start data, and opponent routing
+- **AND** the circuit opens in the editor and can be selected and raced in both engines after applying the staged registration data for each installation
+
+#### Scenario: Reject invalid generation without publishing
+
+- **WHEN** the input is invalid, the ID conflicts with an installed circuit, or a required resource fails validation
+- **THEN** the editor reports a diagnostic and leaves the installation and existing packages unchanged
+
+#### Scenario: Match a banked model using measured edges
+
+- **WHEN** the route defines corresponding left and right road edges in race order
+- **THEN** the editor derives the racing line from their midpoint and preserves the road width and banking in the collision mesh
+- **AND** the barriers follow the supplied edges
+
+### Requirement: Preserve gameplay data when staging edits
+
+The editor SHALL preserve the generated circuit's gameplay resources and compatibility with both engines when staging its scene edits.
+
+#### Scenario: Stage an edited circuit
+
+- **WHEN** a generated circuit with scene edits is staged
+- **THEN** the staged package includes the edited scene resources, road collision and opponent routing
+
+#### Scenario: Stage a circuit with an imported visual road
+
+- **WHEN** a route requests an imported road and the user stages it with a placed GLB asset
+- **THEN** both engines render the imported scene with its bound textures and keep the generated road for collision and routing
+- **AND** the editor omits the generated road from the viewport for the staged circuit
+
+#### Scenario: The imported visual road is missing
+
+- **WHEN** a route requests an imported road and the user stages it without any placed GLB assets
+- **THEN** the editor reports the missing visual model and leaves existing packages unchanged
+
+## ADDED Requirements
+
+### Requirement: Prepare circuit registration for each installation
+
+The editor SHALL stage target-specific registration from the selected installation data while preserving existing track records and localized strings.
+
+#### Scenario: Select a registered circuit in either engine
+
+- **WHEN** the staged registration is applied to its matching installation
+- **THEN** the track list and selector heading display the circuit name and the selected entry starts the intended circuit
+- **AND** existing tracks and saved records remain available
+
+#### Scenario: Register a circuit with a locale override
+
+- **WHEN** the selected installation uses a supported locale override for the active language
+- **THEN** the staged registration includes the name entries used by the track list and selector heading in that override
+- **AND** the override's existing translations are preserved
+
+### Requirement: Validate dual-engine circuit exports
+
+The editor SHALL identify the affected resource and report a compatibility error before publishing a circuit if a known engine constraint cannot be satisfied.
+
+#### Scenario: Complete a race on a textured circuit
+
+- **WHEN** the same staged textured circuit is raced in each supported engine with opponents
+- **THEN** the road and barriers are visible around the full lap without missing sections or stretched triangles
+- **AND** cars start on the road, barriers constrain the player, and an opponent completes a counted lap in each supported direction
+
+#### Scenario: A resource exceeds a supported limit
+
+- **WHEN** a resource cannot be converted to fit the shared geometry or texture limits
+- **THEN** the editor reports the resource and the limit and leaves installations and existing staged packages intact

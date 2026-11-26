@@ -208,7 +208,13 @@ For a model with varying width or banking, provide `road_edges` instead of `cent
 
 To do the same through MCP, call `create_circuit` with `source_installation`, `template_track_id`, `staging_directory` and `circuit` containing the JSON route as an object. Call `open_circuit` with the returned `package` path, then use scene tools such as `inspect_object_import`, `import_object` and `move_camera`. Call `stage_track` with the latest `document_id`, `expected_revision` and `staging_directory`. The result is a fresh playable snapshot.
 
-Overlay the snapshot's `GameData` and `FEData` on a separate copy of the game data used to create it. Use fresh saves so the game reads the updated circuit catalogue. To generate another circuit for the same copy, use that copy with the previous circuit already installed as the source so the new catalogue includes both tracks.
+The original PC v3.5 renderer sets the common export profile. Imported placements become static geometry in the snapshot, and circuit textures are reduced to fit a 256-pixel maximum dimension and a 64 MiB decoded texture budget. The same `GameData/Track` files go to both engines.
+
+Use **Track… → Stage circuit for installations…** to select additional game-data roots and, optionally, their existing save directories. For OpenUnleashed, select the directory containing `GameData` and `FEData`, then select the profile folder containing its `nfs5.trk` when preserving existing records. MCP accepts the same inputs as an optional `registration_targets` array on `create_circuit` and `stage_track`. Each item contains `installation` and an optional `save_directory`. Omit the array on later staging calls to carry forward the registration in the open package.
+
+Copy the package's `GameData` into each isolated verification installation. Apply the corresponding registration paths from `registration/targets.json`. Registration at the package root belongs to the source installation, and `registration/target-N` corresponds to the Nth selected target. Copy that target's `FEData` and any `GameplayFixes` files over its isolated game data. If the package includes `SaveData/nfs5.trk`, copy it into the matching isolated save folder. Start with an empty save folder if there was no existing records file when staging. To register a second new circuit for the same installation, use the copy with the first circuit installed so the next catalogue includes both.
+
+Start the original v3.5 executable with NFS5 Enhanced from its isolated installation and select the circuit in Single Race. Verify the list name, selector heading, start grid, full-lap visibility, barrier contact and counted opponent lap in both directions. Repeat in OpenUnleashed using its matching registration. Record SHA-256 hashes of the staged and installed track resources when comparing the two engines.
 
 ```powershell
 $env:NFS5_GAME_PATH = "<isolated-game-data>"

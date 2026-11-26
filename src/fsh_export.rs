@@ -8,6 +8,64 @@ use std::{collections::BTreeMap, ops::Range};
 use crate::textures::{Replacements, TexturePixels};
 
 const MAX_BLOCK_SIZE: u64 = 0xFF_FFFF;
+const CIRCUIT_TEXTURE_DIMENSION: u32 = 256;
+const CIRCUIT_TEXTURE_BUDGET: u64 = 64 * 1024 * 1024;
+
+pub fn circuit_archive(source: &[u8]) -> Result<Vec<u8>> {
+    let bytes = maybe_decompress(source)?;
+    let archive = Fsh::parse(&bytes).context("Cannot parse circuit FSH")?;
+    let mut replacements = Replacements::new();
+    let mut total = 0;
+    for (index, entry) in archive.entries.iter().enumerate() {
+        let image = entry
+            .blocks
+            .first()
+            .context("Circuit FSH entry has no payload")?;
+        let (mut width, mut height) = (u32::from(image.width), u32::from(image.height));
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let mut reduction = 0;
+        while width.max(height) > CIRCUIT_TEXTURE_DIMENSION {
+            reduction += 1;
+            width = (width / 2).max(1);
+            height = (height / 2).max(1);
+        }
+        let levels = if reduction > 0 {
+            width.max(height).ilog2() + 1
+        } else {
+            image.mip_levels()
+        };
+        let (mut w, mut h) = (width, height);
+        for _ in 0..levels {
+            total += u64::from(w) * u64::from(h) * 4;
+            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        }
+        ensure!(
+            total <= CIRCUIT_TEXTURE_BUDGET,
+            "Circuit FSH exceeds the 64 MiB decoded texture budget at {}",
+            entry.name
+        );
+        if reduction > 0 {
+            ensure!(
+                u32::from(image.width).max(u32::from(image.height)) <= 2048,
+                "Circuit texture {} exceeds the 2048 px resampling input limit",
+                entry.name
+            );
+            let first = archive
+                .decode_levels(&bytes, index, 1)
+                .with_context(|| format!("Cannot resample circuit texture {}", entry.name))?
+                .remove(0);
+            let pixels = TexturePixels::new(first.width, first.height, first.rgba, reduction + 1);
+            let rgba = pixels.mips.into_iter().last().unwrap();
+            replacements.insert(
+                index,
+                std::sync::Arc::new(TexturePixels::new(width, height, rgba, levels)),
+            );
+        }
+    }
+    write_archive(&bytes, &replacements, true)
+}
 
 pub fn attachments(entry: &FshEntry) -> impl Iterator<Item = &FshBlock> {
     entry.blocks.iter().skip(1).filter(|block| {
@@ -37,6 +95,14 @@ pub fn check_image_block_size(mut width: u32, mut height: u32, levels: u32) -> R
 }
 
 pub fn write(original: &[u8], replacements: &Replacements) -> Result<Vec<u8>> {
+    write_archive(original, replacements, false)
+}
+
+fn write_archive(
+    original: &[u8],
+    replacements: &Replacements,
+    align_replacements: bool,
+) -> Result<Vec<u8>> {
     if replacements.is_empty() {
         return Ok(original.to_vec());
     }
@@ -67,13 +133,26 @@ pub fn write(original: &[u8], replacements: &Replacements) -> Result<Vec<u8>> {
 
     for (&index, image) in replacements {
         let entry = fsh.entries.get(index).context("Missing source FSH entry")?;
+        if align_replacements {
+            output.resize(output.len().next_multiple_of(16), 0);
+        }
         set_entry_offset(&mut output, index)?;
         let end = ranges[&(entry.offset as usize)].end;
         write_entry(&mut output, &source, entry, end, image)?;
     }
+    if align_replacements {
+        output.resize(output.len().next_multiple_of(16), 0);
+    }
     let size = u32::try_from(output.len())?;
     output[4..8].copy_from_slice(&size.to_le_bytes());
-    verify(&source, &fsh, &output, replacements, &ranges)?;
+    verify(
+        &source,
+        &fsh,
+        &output,
+        replacements,
+        &ranges,
+        align_replacements,
+    )?;
     Ok(output)
 }
 
@@ -111,7 +190,7 @@ pub fn append_entries<'a>(
     let fsh = Fsh::parse(&source)?;
     let count = fsh.entries.len();
     let directory_end = 16 + count * 8;
-    let shift = images.len() * 8;
+    let shift = (images.len() * 8).next_multiple_of(16);
     let mut names: std::collections::BTreeSet<_> = fsh
         .entries
         .iter()
@@ -136,6 +215,7 @@ pub fn append_entries<'a>(
         );
         let field = directory_end + i * 8;
         output[field..field + 4].copy_from_slice(&name[..]);
+        output.resize(output.len().next_multiple_of(16), 0);
         set_entry_offset(&mut output, count + i)?;
         let mut header = [0; 16];
         header[0] = block_code::ARGB8888;
@@ -157,6 +237,7 @@ pub fn append_entries<'a>(
             }
         }
     }
+    output.resize(output.len().next_multiple_of(16), 0);
     let size = u32::try_from(output.len())?;
     output[4..8].copy_from_slice(&size.to_le_bytes());
     output[8..12].copy_from_slice(&u32::try_from(count + images.len())?.to_le_bytes());
@@ -189,17 +270,21 @@ fn write_entry(
     image: &TexturePixels,
 ) -> Result<()> {
     let header = &entry.blocks[0];
-    ensure!(
-        image.mips.len() as u32 == header.mip_levels(),
-        "Replacement layout differs for {}",
-        entry.name
-    );
     let offset = output.len();
     output.extend_from_slice(&source[header.offset..header.offset + 16]);
     output[offset] = block_code::ARGB8888;
     output[offset + 1..offset + 4].fill(0);
     output[offset + 4..offset + 6].copy_from_slice(&u16::try_from(image.width)?.to_le_bytes());
     output[offset + 6..offset + 8].copy_from_slice(&u16::try_from(image.height)?.to_le_bytes());
+    let levels = u16::try_from(image.mips.len())?;
+    ensure!(
+        (1..=16).contains(&levels),
+        "Invalid mip count for {}",
+        entry.name
+    );
+    let properties = u16::from_le_bytes(output[offset + 14..offset + 16].try_into()?);
+    output[offset + 14..offset + 16]
+        .copy_from_slice(&((properties & 0x0fff) | ((levels - 1) << 12)).to_le_bytes());
     for mip in &image.mips {
         for pixel in mip.chunks_exact(4) {
             output.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
@@ -235,6 +320,7 @@ fn verify(
     output: &[u8],
     replacements: &Replacements,
     ranges: &BTreeMap<usize, Range<usize>>,
+    allow_padding: bool,
 ) -> Result<()> {
     let staged = Fsh::parse(output).context("Cannot reparse staged FSH")?;
     ensure!(
@@ -262,8 +348,15 @@ fn verify(
         } else {
             let a = ranges[&(before.offset as usize)].clone();
             let b = staged_ranges[&(after.offset as usize)].clone();
+            let source_payload = &source[a];
+            let staged_payload = &output[b];
             ensure!(
-                source[a] == output[b],
+                source_payload == staged_payload
+                    || (allow_padding
+                        && staged_payload
+                            .strip_prefix(source_payload)
+                            .is_some_and(|padding| padding.len() <= 15
+                                && padding.iter().all(|&byte| byte == 0))),
                 "Unrelated texture {} changed",
                 before.name
             );
@@ -277,6 +370,23 @@ mod tests {
     use super::*;
     use crate::{document::track_fixture, textures::test_support::*};
     use std::fs;
+
+    #[test]
+    fn circuit_textures_fit_stock_dimensions_and_keep_a_complete_mip_chain() {
+        let rgba = [40, 80, 120, 255];
+        let source = archive();
+        let large = TexturePixels::new(1024, 512, rgba.repeat(1024 * 512), 1);
+        let source = append_entries(&source, [(b"test", &large)]).unwrap();
+        let output = circuit_archive(&source).unwrap();
+        let parsed = Fsh::parse(&output).unwrap();
+        let index = parsed.entries.len() - 1;
+        let levels = parsed.decode_levels(&output, index, 9).unwrap();
+        assert_eq!(parsed.entries[index].offset % 16, 0);
+        assert_eq!((levels[0].width, levels[0].height), (256, 128));
+        assert_eq!(levels[0].rgba, rgba.repeat(256 * 128));
+        assert_eq!(levels[8].rgba, rgba);
+        assert_eq!(circuit_archive(&output).unwrap(), output);
+    }
 
     #[test]
     fn export_preserves_untouched_payload_aliases_and_round_trips_mips() {

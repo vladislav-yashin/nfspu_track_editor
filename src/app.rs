@@ -598,6 +598,9 @@ impl Editor {
             );
             let mut browse = false;
             let mut create_circuit = false;
+            let mut register_circuit = false;
+            let generated = self.document.lock().expect("editor state").as_ref()
+                .is_some_and(Document::is_generated_circuit);
             let mut requested_track = None;
             ui.menu_button("Track…", |ui| {
                 ui.set_min_width(210.0);
@@ -617,7 +620,9 @@ impl Editor {
                 browse = ui.button("Open installation…").clicked();
                 create_circuit = ui.add_enabled(track_id.is_some() && self.installation.is_some(),
                     egui::Button::new("Create circuit from JSON…")).clicked();
-                if browse || create_circuit || requested_track.is_some() {
+                register_circuit = ui.add_enabled(generated,
+                    egui::Button::new("Stage circuit for installations…")).clicked();
+                if browse || create_circuit || register_circuit || requested_track.is_some() {
                     ui.close();
                 }
             });
@@ -629,7 +634,7 @@ impl Editor {
                 && let Some(parent) = rfd::FileDialog::new().set_title("Choose circuit staging folder").pick_folder()
             {
                 let result = Circuit::read(&path).and_then(|circuit| {
-                    circuit::generate(&circuit, &source.root, template, &parent)
+                    circuit::generate(&circuit, &source.root, template, &parent, &[])
                 });
                 match result {
                     Ok(package) => {
@@ -762,7 +767,18 @@ impl Editor {
                     .map(|path| format!("Exported {}", path.display()));
                 self.report(outcome);
             }
-            if stage_clicked
+            let targets = if register_circuit {
+                rfd::FileDialog::new().set_title("Select target game installations").pick_folders()
+                    .map(|roots| roots.into_iter().map(|installation| {
+                        let save_directory = rfd::FileDialog::new()
+                            .set_title(format!("Select a save folder for {} or cancel to use its SaveData", installation.display()))
+                            .pick_folder();
+                        crate::circuit_registration::Target { installation, save_directory }
+                    }).collect::<Vec<_>>())
+            } else {
+                stage_clicked.then(Vec::new)
+            };
+            if let Some(targets) = targets
                 && let Some(parent) = rfd::FileDialog::new()
                     .set_title("Select a track staging folder")
                     .pick_folder()
@@ -773,7 +789,13 @@ impl Editor {
                     .expect("editor state")
                     .as_ref()
                     .context("No track open")
-                    .and_then(|document| document.stage_track(&parent))
+                    .and_then(|document| {
+                        if targets.is_empty() {
+                            document.stage_track(&parent)
+                        } else {
+                            document.stage_track_for(&parent, &targets)
+                        }
+                    })
                     .map(|path| format!("Staged track at {}", path.display()));
                 self.report(outcome);
             }
