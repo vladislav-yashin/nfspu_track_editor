@@ -13,6 +13,41 @@ use std::collections::BTreeSet;
 
 const IMPORTED_BASE_FLAGS: u32 = 0x8650;
 
+pub fn use_imported_road(
+    mut bytes: Vec<u8>,
+    objects: impl Iterator<Item = u32>,
+) -> Result<Vec<u8>> {
+    let crp = Crp::parse(&bytes)?;
+    let tags = imported_asset_tags(&crp, &bytes)?;
+    ensure!(
+        objects.into_iter().any(|tag| tags.contains(&tag)),
+        "Import and place the visual road as GLB before staging this circuit"
+    );
+    let mut road_parts = BTreeSet::new();
+    for article in crp.articles(&bytes)? {
+        let Some(base) = article.level(tags::BASE) else {
+            continue;
+        };
+        let data = crp.entry_data(&bytes, base)?;
+        if Base::parse(data, base.data_offset())?.tag == crate::circuit::ROAD_TAG {
+            for part in article.parts.iter().filter(|part| part.is_part(tags::PR)) {
+                ensure!(part.data_len() >= 4, "Invalid generated road primitive");
+                road_parts.insert(part.data_offset() + 2);
+            }
+        }
+    }
+    ensure!(
+        !road_parts.is_empty(),
+        "The generated circuit has no road collision geometry"
+    );
+    for offset in road_parts {
+        let flags = u16::from_le_bytes(bytes[offset..offset + 2].try_into()?);
+        bytes[offset..offset + 2]
+            .copy_from_slice(&(flags & !crate::circuit::ROAD_DRAW_FLAGS).to_le_bytes());
+    }
+    Ok(bytes)
+}
+
 pub fn write(original: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
     let edits = objects.iter().filter_map(|object| match object.source {
         MeshKey::Crp(index) if object.changed() => Some((index, object)),
@@ -229,7 +264,7 @@ fn opaque_material_index(materials: &[Material]) -> Result<usize> {
         .context("Track has no compatible opaque material")
 }
 
-struct NewPart {
+pub(crate) struct NewPart {
     tag: [u8; 4],
     kind: u8,
     count: u32,
@@ -237,7 +272,7 @@ struct NewPart {
 }
 
 impl NewPart {
-    fn part(tag: &[u8; 2], index: u16, count: u32, data: Vec<u8>) -> Self {
+    pub(crate) fn part(tag: &[u8; 2], index: u16, count: u32, data: Vec<u8>) -> Self {
         let [lo, hi] = index.to_le_bytes();
         Self {
             tag: [lo, hi, tag[1], tag[0]],
@@ -247,7 +282,7 @@ impl NewPart {
         }
     }
 
-    fn level(tag: &[u8; 4], data: Vec<u8>) -> Self {
+    pub(crate) fn level(tag: &[u8; 4], data: Vec<u8>) -> Self {
         Self {
             tag: [tag[3], tag[2], tag[1], tag[0]],
             kind: 0xea,
@@ -256,7 +291,13 @@ impl NewPart {
         }
     }
 
-    fn write(self, output: &mut Vec<u8>, offset: usize) -> Result<()> {
+    pub(crate) fn with_metadata(mut self, kind: u8, count: u32) -> Self {
+        self.kind = kind;
+        self.count = count;
+        self
+    }
+
+    pub(crate) fn write(self, output: &mut Vec<u8>, offset: usize) -> Result<()> {
         let data_len = u32::try_from(self.data.len())?;
         ensure!(data_len <= 0xff_ffff, "CRP part exceeds the format limit");
         let start = output.len().next_multiple_of(16);
@@ -297,6 +338,7 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
                 u16::try_from(offset + indices.len()).context("Track material table is full")?;
             indices.insert(slot, index);
             let mut data = material_template.to_vec();
+            write_u32(&mut data, 0, materials[template_index].flags & !0xF);
             data[40..44].copy_from_slice(&material.texture);
             write_u32(&mut data, 68, material.address[0]);
             write_u32(&mut data, 72, material.address[1]);
@@ -453,11 +495,38 @@ fn build_parts(asset: &Asset, material_index: impl Fn(usize) -> u16) -> Result<V
         NewPart::level(tags::BASE, base),
         NewPart::level(tags::NAME, name),
     ];
+    parts.push(NewPart::part(
+        tags::TR,
+        0,
+        1,
+        floats(Mat4::IDENTITY.to_cols_array()),
+    ));
+    parts.extend(primitive_parts(&geometry.primitives)?);
+    sort_parts(&mut parts[2..]);
+    Ok(parts)
+}
+
+pub(crate) fn floats(values: impl IntoIterator<Item = f32>) -> Vec<u8> {
+    values.into_iter().flat_map(f32::to_le_bytes).collect()
+}
+
+pub(crate) fn sort_parts(parts: &mut [NewPart]) {
+    parts.sort_by_key(|part| {
+        (
+            part.tag[3],
+            part.tag[2],
+            u16::from_le_bytes([part.tag[0], part.tag[1]]),
+        )
+    });
+}
+
+pub(crate) fn primitive_parts(primitives: &[Primitive]) -> Result<Vec<NewPart>> {
+    let mut parts = Vec::new();
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut uvs = Vec::new();
     let mut colors = Vec::new();
-    for (index, primitive) in geometry.primitives.iter().enumerate() {
+    for (index, primitive) in primitives.iter().enumerate() {
         let offsets = [colors.len(), uvs.len(), positions.len(), normals.len()];
         colors.extend(primitive.colors.iter().flat_map(|v| v.to_le_bytes()));
         uvs.extend(
@@ -485,12 +554,6 @@ fn build_parts(asset: &Asset, material_index: impl Fn(usize) -> u16) -> Result<V
             primitive_bytes(primitive, offsets)?,
         ));
     }
-    let transform = Mat4::IDENTITY
-        .to_cols_array()
-        .into_iter()
-        .flat_map(f32::to_le_bytes)
-        .collect();
-    parts.push(NewPart::part(tags::TR, 0, 1, transform));
     for (tag, bytes, stride) in [
         (tags::VT, positions, 16),
         (tags::NM, normals, 16),
@@ -501,14 +564,6 @@ fn build_parts(asset: &Asset, material_index: impl Fn(usize) -> u16) -> Result<V
             parts.push(NewPart::part(tag, 0, (bytes.len() / stride) as u32, bytes));
         }
     }
-    // Other Alps runs order the two-character records by tag, then by part index.
-    parts[2..].sort_by_key(|part| {
-        (
-            part.tag[3],
-            part.tag[2],
-            u16::from_le_bytes([part.tag[0], part.tag[1]]),
-        )
-    });
     Ok(parts)
 }
 

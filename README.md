@@ -185,6 +185,37 @@ Send the same model to `import_object` with the document and revision from inspe
 
 The result includes `asset_tag`, `placement_id`, the new `revision`, and conversion `diagnostics`. Invalid input returns `invalid_import` with a message. A stale document or revision returns `conflict`. Use **Save changes** in the editor to write the imported resources to the active installation in one transaction, or **Stage track…** to export a separate snapshot.
 
+## Create a playable circuit
+
+Prepare a JSON route with an `id`, a road `width` in metres and a `centerline` of XYZ coordinates in game metres. Y is up. Put the first point on the start straight and list points in forward racing order. The editor closes the loop between the last and first points. Sample bends densely enough to represent a smooth road. The builder accepts closed circuits with a constant width between 8 and 24 metres and no crossings.
+
+For example, this PowerShell snippet writes a test oval.
+
+```powershell
+$points = 0..119 | ForEach-Object {
+    $angle = 2 * [Math]::PI * $_ / 120
+    ,@((120 * [Math]::Cos($angle)), 0, (80 * [Math]::Sin($angle)))
+}
+@{id = "test_oval"; width = 14; centerline = $points} |
+    ConvertTo-Json -Depth 4 | Set-Content "<route.json>" -Encoding utf8NoBOM
+```
+
+In the editor, open the installation and select a track with an opaque asphalt material, such as Alps. Choose **Track… → Create circuit from JSON…**, select the route and choose an external staging folder. The editor derives road geometry, collision barriers, the start grid and both racing lines from the route. It uses the selected track's material and environment resources. Import self-contained GLB sections with the same units and coordinate origin. Use **Stage track…** to publish pending edits together with the gameplay files and catalogue.
+
+Set `"use_imported_road": true` in the route JSON when your GLB sections include the road surface. The initial package shows the generated road to help you align the model. Once a GLB is placed, staging exports its visible geometry and keeps the generated road for driving physics.
+
+For a model with varying width or banking, provide `road_edges` instead of `centerline` and `width`. Each section is a pair of XYZ points in model-aligned game metres, left edge first in the driving direction. Supply the pairs in racing order. The game package uses the midpoint for the racing line and the full measured cross section for the road collision and barriers.
+
+To do the same through MCP, call `create_circuit` with `source_installation`, `template_track_id`, `staging_directory` and `circuit` containing the JSON route as an object. Call `open_circuit` with the returned `package` path, then use scene tools such as `inspect_object_import`, `import_object` and `move_camera`. Call `stage_track` with the latest `document_id`, `expected_revision` and `staging_directory`. The result is a fresh playable snapshot.
+
+Overlay the snapshot's `GameData` and `FEData` on a separate copy of the game data used to create it. Use fresh saves so the game reads the updated circuit catalogue. To generate another circuit for the same copy, use that copy with the previous circuit already installed as the source so the new catalogue includes both tracks.
+
+```powershell
+$env:NFS5_GAME_PATH = "<isolated-game-data>"
+$env:NFS5_SAVE_DIR = "<temporary-saves>"
+& "<OpenUnleashed.exe>" test_oval --opponents 2
+```
+
 ## Edit and stage track collision edges
 
 Open **Edges** in the Scene panel to turn on the collision overlay. Select a line in the viewport or an indexed record in the list. The inspector shows the ordered game-space XYZ endpoints and effective wall material. Endpoint 1 is teal and endpoint 2 is amber. Double-click a record or use **Focus** to center it. Switch to **Objects** or **Cameras** to hide the overlay.

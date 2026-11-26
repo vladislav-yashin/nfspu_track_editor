@@ -183,13 +183,23 @@ impl Track {
         );
         let track = TrackAssets::load(&paths, &files.id)
             .with_context(|| format!("Cannot load the {} resource bundle", files.id))?;
-        let geometry = track
+        let mut geometry = track
             .build_geometry()
             .with_context(|| format!("Cannot decode geometry from {geometry_name}"))?;
         ensure!(
             !geometry.world.is_empty(),
             "{geometry_name} contains no world geometry"
         );
+        if root.join(crate::circuit::marker(&files.id)).is_file() {
+            let road_tag = u32::from_le_bytes(crate::circuit::ROAD_TAG);
+            geometry.world.retain(|article| {
+                article.tag != road_tag
+                    || article
+                        .meshes()
+                        .iter()
+                        .any(|mesh| mesh.flags & crate::circuit::ROAD_DRAW_FLAGS != 0)
+            });
+        }
         let images: HashMap<_, _> = track
             .textures
             .iter()

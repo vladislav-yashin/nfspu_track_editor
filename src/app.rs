@@ -1,4 +1,5 @@
 use crate::{
+    circuit::{self, Circuit},
     collision_edges::{CollisionEdges, EffectiveEdge, MATERIALS, material_name},
     document::{Document, ObjectEdit, Position},
     import::{Installation, SurfaceMaterial, SurfaceTexture, drawable_articles},
@@ -406,6 +407,35 @@ struct Editor {
 }
 
 impl Editor {
+    fn open_circuit(
+        &mut self,
+        package: &Path,
+        gl: Option<&glow::Context>,
+    ) -> Result<serde_json::Value> {
+        anyhow::ensure!(
+            !self
+                .document
+                .lock()
+                .expect("editor state")
+                .as_ref()
+                .is_some_and(Document::has_unsaved_changes),
+            "Resolve unsaved changes before opening a circuit"
+        );
+        let (installation, id) = circuit::open_package(package)?;
+        let previous = self.installation.replace(installation);
+        self.open_track(&id, gl, true);
+        if self.error {
+            self.installation = previous;
+            anyhow::bail!("{}", self.status);
+        }
+        self.pending_track_open = None;
+        let mut active = self.document.lock().expect("editor state");
+        if let Some(document) = active.as_mut() {
+            document.select(0);
+        }
+        Ok(serde_json::to_value(Document::context(active.as_ref()))?)
+    }
+
     fn new(creation: &eframe::CreationContext<'_>) -> Self {
         let mut visuals = egui::Visuals::dark();
         visuals.panel_fill = GRAPHITE;
@@ -567,6 +597,7 @@ impl Editor {
                     .color(if track_id.is_some() { ACCENT } else { MUTED }),
             );
             let mut browse = false;
+            let mut create_circuit = false;
             let mut requested_track = None;
             ui.menu_button("Track…", |ui| {
                 ui.set_min_width(210.0);
@@ -584,10 +615,34 @@ impl Editor {
                     ui.separator();
                 }
                 browse = ui.button("Open installation…").clicked();
-                if browse || requested_track.is_some() {
+                create_circuit = ui.add_enabled(track_id.is_some() && self.installation.is_some(),
+                    egui::Button::new("Create circuit from JSON…")).clicked();
+                if browse || create_circuit || requested_track.is_some() {
                     ui.close();
                 }
             });
+            if create_circuit
+                && let Some(template) = track_id.as_deref()
+                && let Some(source) = &self.installation
+                && let Some(path) = rfd::FileDialog::new().set_title("Open circuit route")
+                    .add_filter("Circuit JSON", &["json"]).pick_file()
+                && let Some(parent) = rfd::FileDialog::new().set_title("Choose circuit staging folder").pick_folder()
+            {
+                let result = Circuit::read(&path).and_then(|circuit| {
+                    circuit::generate(&circuit, &source.root, template, &parent)
+                });
+                match result {
+                    Ok(package) => {
+                        let busy = self.document.lock().expect("editor state").as_ref()
+                            .is_some_and(Document::has_unsaved_changes);
+                        let result = if busy { Ok(serde_json::Value::Null) } else {
+                            self.open_circuit(&package, frame.gl().map(Arc::as_ref))
+                        };
+                        self.report(result.map(|_| format!("Circuit staged at {}", package.display())));
+                    }
+                    Err(error) => self.report(Err(error)),
+                }
+            }
             if browse
                 && let Some(path) = rfd::FileDialog::new()
                     .set_title("Select the game installation")
@@ -2934,6 +2989,12 @@ fn paint_viewport_help(painter: &egui::Painter, rect: egui::Rect, text: &str, wi
 
 impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if let Some(request) = self.mcp.as_ref().and_then(Endpoint::take_open_request)
+            && !request.result.is_closed()
+        {
+            let result = self.open_circuit(&request.package, frame.gl().map(Arc::as_ref));
+            let _ = request.result.send(result);
+        }
         self.refresh_import_meshes(frame.gl().map(Arc::as_ref));
         let compact = ui.available_width() < COMPACT_WIDTH;
         egui::Panel::top("toolbar")

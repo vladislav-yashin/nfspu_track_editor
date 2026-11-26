@@ -856,20 +856,70 @@ impl Document {
             !parent.starts_with(self.installation.canonicalize()?),
             "Choose a staging directory outside the source installation"
         );
-        let crp = self.geometry_bytes()?;
+        let marker = crate::circuit::marker(&self.files.id);
+        let manifest_path = self.installation.join(&marker);
+        let generated = manifest_path.is_file();
+        let mut crp = self.geometry_bytes()?;
+        if generated && crate::circuit::Circuit::read(&manifest_path)?.use_imported_road {
+            crp = crate::crp_export::use_imported_road(
+                crp,
+                self.objects().filter_map(|object| match object.source {
+                    MeshKey::Scn(tag) => Some(tag),
+                    MeshKey::Crp(_) => None,
+                }),
+            )?;
+        }
         let fsh = self.texture_bytes()?;
         self.validate_import_textures(&fsh)?;
-        let mut resources = vec![(&self.files.geometry, crp), (&self.files.fsh, fsh)];
+        let mut resources = vec![
+            (self.files.geometry.clone(), crp),
+            (self.files.fsh.clone(), fsh),
+        ];
         if let Some((path, _)) = self
             .files
             .object_scene
             .as_ref()
             .zip(self.object_scene.as_ref())
         {
-            resources.push((path, self.scene_bytes()?));
+            let scene = self.scene_bytes()?;
+            if generated {
+                resources.push((
+                    path.with_file_name(format!("{}_bstart.scn", self.files.id)),
+                    scene.clone(),
+                ));
+            }
+            resources.push((path.clone(), scene));
         }
         if let Some((path, edges)) = self.files.edg.as_ref().zip(self.edges.as_ref()) {
-            resources.push((path, edges.serialize()?));
+            resources.push((path.clone(), edges.serialize()?));
+        }
+        if generated {
+            resources.push((self.files.camera_scene.clone(), self.camera_bytes()?));
+            let mut paths = vec![marker, PathBuf::from(crate::circuit::TRACK_TABLE)];
+            paths.extend(
+                [false, true].map(|reverse| crate::circuit::line_path(&self.files.id, reverse)),
+            );
+            let dir = self
+                .files
+                .geometry
+                .parent()
+                .context("Invalid track resource directory")?;
+            for suffix in crate::circuit::EXTRA_FILES {
+                paths.push(dir.join(format!("{}{suffix}", self.files.id)));
+            }
+            paths.extend(
+                crate::circuit::SKY_EXTENSIONS
+                    .iter()
+                    .filter_map(|extension| {
+                        let path = crate::circuit::sky_path(&self.files.id, extension);
+                        self.installation.join(&path).is_file().then_some(path)
+                    }),
+            );
+            for path in paths {
+                let bytes = fs::read(self.installation.join(&path))
+                    .with_context(|| format!("Missing circuit resource {}", path.display()))?;
+                resources.push((path, bytes));
+            }
         }
         let snapshot = tempfile::Builder::new()
             .prefix(".track-pending-")

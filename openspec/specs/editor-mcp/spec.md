@@ -197,3 +197,13 @@ The local MCP endpoint SHALL offer `import_object` using Base64-encoded GLB data
 - **WHEN** the request is stale or import validation fails
 - **THEN** the tool returns a structured error and preserves the library, textures, placements, revision, and history
 - **AND** reusing the original revision of a successful import returns a conflict without creating another asset
+
+### Requirement: Create and stage a circuit through MCP
+
+The MCP server SHALL expose tools that generate a circuit package from structured route data, open the generated track for editing, and stage the resulting edits.
+
+#### Scenario: Author a circuit through MCP
+
+- **WHEN** a client submits a valid route and staging path
+- **THEN** the editor returns the staged path and track ID
+- **AND** the client can use existing scene editing tools on the generated track and stage the result using the current document revision

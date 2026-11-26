@@ -1,4 +1,5 @@
 use crate::{
+    circuit::{self, Circuit},
     document::{Document, EditConflict, MoveRequest, ObjectEdit, Position},
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     textures::MAX_PNG_BYTES,
@@ -27,17 +28,48 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     net::{Ipv4Addr, TcpListener},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 use tokio::runtime::{Builder, Runtime};
 
 pub type SharedDocument = Arc<Mutex<Option<Document>>>;
+type PendingOpen = Arc<Mutex<Option<OpenCircuit>>>;
+
+pub struct OpenCircuit {
+    pub package: PathBuf,
+    pub result: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
+}
 
 #[derive(Clone)]
 struct EditorTools {
     document: SharedDocument,
+    pending_open: PendingOpen,
     ui: egui::Context,
     tool_router: ToolRouter<Self>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct GenerateCircuitRequest {
+    source_installation: PathBuf,
+    template_track_id: String,
+    staging_directory: PathBuf,
+    circuit: Circuit,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct OpenCircuitRequest {
+    package: PathBuf,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct StageCircuitRequest {
+    document_id: String,
+    expected_revision: u64,
+    staging_directory: PathBuf,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -172,6 +204,84 @@ impl EditorTools {
 
 #[tool_router]
 impl EditorTools {
+    #[tool(
+        description = "Build a playable circuit from an ordered XYZ centerline. Use an installed track for road textures and stage the result outside the source installation."
+    )]
+    async fn create_circuit(
+        &self,
+        Parameters(request): Parameters<GenerateCircuitRequest>,
+    ) -> CallToolResult {
+        let result = tokio::task::spawn_blocking(move || {
+            let path = circuit::generate(
+                &request.circuit,
+                &request.source_installation,
+                &request.template_track_id,
+                &request.staging_directory,
+            )?;
+            Ok(json!({ "package": path, "track_id": request.circuit.id }))
+        })
+        .await
+        .context("Circuit generator stopped")
+        .and_then(|result| result);
+        match result {
+            Ok(result) => CallToolResult::structured(result),
+            Err(error) => texture_error(error, "invalid_circuit"),
+        }
+    }
+
+    #[tool(
+        description = "Open a staged circuit as the active editor document. Resolve any unsaved changes first."
+    )]
+    async fn open_circuit(
+        &self,
+        Parameters(request): Parameters<OpenCircuitRequest>,
+    ) -> CallToolResult {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        {
+            let mut pending = self.pending_open.lock().expect("editor state");
+            if pending.is_some() {
+                return texture_error(anyhow::anyhow!("Another circuit is opening"), "editor_busy");
+            }
+            *pending = Some(OpenCircuit {
+                package: request.package,
+                result: send,
+            });
+        }
+        self.ui.request_repaint();
+        match receive
+            .await
+            .context("Editor stopped opening the circuit")
+            .and_then(|result| result)
+        {
+            Ok(result) => CallToolResult::structured(result),
+            Err(error) => texture_error(error, "cannot_open_circuit"),
+        }
+    }
+
+    #[tool(
+        description = "Stage the active track and its pending edits in a separate directory. Includes gameplay data for generated circuits."
+    )]
+    async fn stage_track(
+        &self,
+        Parameters(request): Parameters<StageCircuitRequest>,
+    ) -> CallToolResult {
+        let document = self.document.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let active = document.lock().expect("editor state");
+            let doc = active.as_ref().ok_or(EditConflict)?;
+            doc.check_revision(&request.document_id, request.expected_revision)?;
+            let path = doc.stage_track(&request.staging_directory)?;
+            Ok(json!({ "package": path, "track_id": doc.track_id(), "revision": doc.revision() }))
+        })
+        .await
+        .context("Staging stopped")
+        .and_then(|result| result);
+        match result {
+            Ok(result) => CallToolResult::structured(result),
+            Err(error) => texture_error(error, "cannot_stage_track"),
+        }
+    }
+
     #[tool(
         description = "Read the active track document, revision, and selected camera in game coordinates."
     )]
@@ -446,6 +556,7 @@ pub struct Endpoint {
     pub url: String,
     pub port: u16,
     runtime: Option<Runtime>,
+    pending_open: PendingOpen,
 }
 
 impl Endpoint {
@@ -467,10 +578,13 @@ impl Endpoint {
             .with_allowed_hosts([host.as_str()])
             .enforce_origin_validation()
             .with_json_response(true);
+        let pending_open: PendingOpen = Default::default();
+        let requests = pending_open.clone();
         let service = StreamableHttpService::new(
             move || {
                 Ok(EditorTools {
                     document: document.clone(),
+                    pending_open: requests.clone(),
                     ui: ui.clone(),
                     tool_router: EditorTools::tool_router(),
                 })
@@ -494,7 +608,12 @@ impl Endpoint {
             url: format!("http://{host}/mcp"),
             port: address.port(),
             runtime: Some(runtime),
+            pending_open,
         })
+    }
+
+    pub fn take_open_request(&self) -> Option<OpenCircuit> {
+        self.pending_open.lock().expect("editor state").take()
     }
 }
 
@@ -551,6 +670,7 @@ mod tests {
     fn context_without_a_document_reports_missing_fields() {
         let tools = EditorTools {
             document: Default::default(),
+            pending_open: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
         };
@@ -563,15 +683,20 @@ mod tests {
     fn connect(
         endpoint: &Endpoint,
     ) -> impl Fn(u32, &str, serde_json::Value) -> serde_json::Value + '_ {
+        connect_with_timeout(endpoint, Duration::from_secs(5))
+    }
+
+    fn connect_with_timeout(
+        endpoint: &Endpoint,
+        timeout: Duration,
+    ) -> impl Fn(u32, &str, serde_json::Value) -> serde_json::Value + '_ {
         let host = endpoint
             .url
             .trim_start_matches("http://")
             .trim_end_matches("/mcp");
         let send = move |session: &str, request: serde_json::Value| {
             let mut stream = TcpStream::connect(host).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
             let body = request.to_string();
             let length = body.len();
             write!(stream, "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n{session}Connection: close\r\n\r\n{body}").unwrap();
@@ -665,6 +790,9 @@ mod tests {
             "move_camera",
             "list_object_textures",
             "replace_track_texture",
+            "create_circuit",
+            "open_circuit",
+            "stage_track",
         ] {
             assert!(
                 tools["result"]["tools"]
@@ -794,6 +922,257 @@ mod tests {
         document.undo();
         assert!(document.replacements().is_empty());
         assert!(!document.object_textures(0).unwrap()[0].replaced);
+    }
+
+    #[test]
+    #[ignore = "requires installed Porsche Unleashed data and a standalone GLB fixture"]
+    fn circuit_package_created_through_mcp() {
+        use crate::import::Installation;
+        let root = PathBuf::from(std::env::var_os("TRACK_EDITOR_TEST_INSTALLATION").unwrap());
+        let stage = tempfile::tempdir().unwrap();
+        let active = Arc::new(Mutex::new(None));
+        let endpoint = Endpoint::start(active.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let centerline: Vec<_> = (0..120)
+            .map(|i| {
+                let angle = std::f32::consts::TAU * i as f32 / 120.0;
+                [120.0 * angle.cos(), 0.0, 80.0 * angle.sin()]
+            })
+            .collect();
+        let mut arguments = json!({
+            "source_installation": root, "template_track_id": "alps", "staging_directory": stage.path(),
+            "circuit": {"id": "test_circuit", "width": 14.0, "centerline": centerline, "use_imported_road": true}
+        });
+        let result = tool(2, "create_circuit", arguments.clone());
+        assert_ne!(result["isError"], true, "{result:#}");
+        let package =
+            std::path::Path::new(result["structuredContent"]["package"].as_str().unwrap());
+        arguments["circuit"]["id"] = json!("alps");
+        assert_eq!(tool(3, "create_circuit", arguments)["isError"], true);
+        assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 1);
+        let (_, id) = circuit::open_package(package).unwrap();
+        let track = Installation::discover(package).unwrap().load(&id).unwrap();
+        let road = &track.geometry.world[0].meshes()[0];
+        let position = |index: usize| glam::Vec3::from(road.mesh.vertices[index].position);
+        let [a, b, c] = std::array::from_fn(|i| position(road.mesh.indices[i] as usize));
+        assert_ne!(road.flags & 2, 0, "Road must be queued for drawing");
+        assert!(
+            (b - a).cross(c - a).y > 0.0,
+            "Road top must face the camera"
+        );
+        let assets = nfs_assets::track::TrackAssets::load(
+            &nfs_assets::GamePaths {
+                root: track.root.clone(),
+            },
+            &id,
+        )
+        .unwrap();
+        let materials = assets.materials().unwrap();
+        let collision = track
+            .geometry
+            .collision_grid(30.0, &|material| materials[usize::from(material)].flags);
+        let surface = collision.find_patch_height(glam::Vec3::new(119.5, 1.0, 3.0));
+        assert!(
+            surface.is_some_and(|(flags, height)| flags & 0xF == 1 && height.abs() < 0.001),
+            "{surface:?}"
+        );
+        let forward = assets
+            .racing_line(
+                &nfs_assets::GamePaths {
+                    root: track.root.clone(),
+                },
+                false,
+            )
+            .unwrap();
+        assert!(forward.points.len() > 90);
+        let mut document =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        document.load_objects(track.objects, track.object_scene, track.track_geometry);
+        document.load_assets(track.assets);
+        document.load_textures(track.texture_catalog);
+        document.edges = track.edges;
+        document.select(0);
+        *active.lock().unwrap() = Some(document);
+
+        let context = tool(4, "get_editor_context", json!({}))["structuredContent"].clone();
+        let revised = tool(
+            5,
+            "move_camera",
+            json!({
+                "document_id": context["document_id"], "expected_revision": context["revision"],
+                "camera_id": 0, "position": [110, 11, 10]
+            }),
+        );
+        assert_ne!(revised["isError"], true, "{revised:#}");
+        let stage_arguments = json!({
+            "document_id": context["document_id"], "expected_revision": revised["structuredContent"]["revision"],
+            "staging_directory": stage.path()
+        });
+        let missing = tool(6, "stage_track", stage_arguments.clone());
+        assert_eq!(missing["isError"], true);
+        assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 1);
+        let glb = std::fs::read(std::env::var_os("TRACK_EDITOR_TEST_GLB").unwrap()).unwrap();
+        let imported = tool(
+            7,
+            "import_object",
+            json!({
+                "document_id": context["document_id"], "expected_revision": revised["structuredContent"]["revision"],
+                "position": [120.0, 0.0, 3.0], "glb_base64": STANDARD.encode(glb)
+            }),
+        );
+        assert_ne!(imported["isError"], true, "{imported:#}");
+        let staged = tool(
+            8,
+            "stage_track",
+            json!({
+                "document_id": context["document_id"], "expected_revision": imported["structuredContent"]["revision"],
+                "staging_directory": stage.path()
+            }),
+        );
+        assert_ne!(staged["isError"], true, "{staged:#}");
+        let staged = std::path::Path::new(staged["structuredContent"]["package"].as_str().unwrap());
+        let staged_asset = nfs_assets::track::TrackAssets::load(
+            &nfs_assets::GamePaths {
+                root: staged.to_owned(),
+            },
+            &id,
+        )
+        .unwrap();
+        let raw_geometry = staged_asset.build_geometry().unwrap();
+        assert!(raw_geometry.world.iter().all(|article| {
+            article
+                .meshes()
+                .iter()
+                .all(|mesh| mesh.flags & circuit::ROAD_DRAW_FLAGS == 0)
+        }));
+        assert!(!raw_geometry.instances.is_empty());
+        let materials = staged_asset.materials().unwrap();
+        assert!(
+            raw_geometry
+                .library
+                .iter()
+                .flat_map(|article| article.meshes())
+                .all(|mesh| materials[usize::from(mesh.material)].flags & 0xf == 0)
+        );
+        let staged_collision =
+            raw_geometry.collision_grid(30.0, &|material| materials[usize::from(material)].flags);
+        assert_eq!(
+            surface,
+            staged_collision.find_patch_height(glam::Vec3::new(119.5, 1.0, 3.0))
+        );
+        let reopened = Installation::discover(staged).unwrap().load(&id).unwrap();
+        assert!(reopened.geometry.world.is_empty());
+        assert!(
+            reopened
+                .objects
+                .iter()
+                .any(|object| matches!(object.source, crate::objects::MeshKey::Scn(_)))
+        );
+        for path in [
+            circuit::marker(&id),
+            circuit::line_path(&id, false),
+            circuit::line_path(&id, true),
+            std::path::PathBuf::from(circuit::TRACK_TABLE),
+            circuit::sky_path(&id, "fsh"),
+        ] {
+            assert_eq!(
+                std::fs::read(package.join(&path)).unwrap(),
+                std::fs::read(staged.join(&path)).unwrap()
+            );
+        }
+        assert_ne!(
+            std::fs::read(package.join("GameData/Track/test_circuit_cameras.scn")).unwrap(),
+            std::fs::read(staged.join("GameData/Track/test_circuit_cameras.scn")).unwrap()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an external route, textured GLB, game data and a staging directory"]
+    fn external_textured_circuit_through_mcp() {
+        use crate::import::Installation;
+        let local_path = |key| PathBuf::from(std::env::var_os(key).unwrap());
+        let root = local_path("TRACK_EDITOR_TEST_INSTALLATION");
+        let stage = local_path("TRACK_EDITOR_TEST_STAGE");
+        let route = Circuit::read(&local_path("TRACK_EDITOR_TEST_ROUTE")).unwrap();
+        assert!(route.use_imported_road);
+        let id = route.id.clone();
+        let model = std::fs::read(local_path("TRACK_EDITOR_TEST_GLB")).unwrap();
+        let active = Arc::new(Mutex::new(None));
+        let endpoint = Endpoint::start(active.clone(), Default::default(), None).unwrap();
+        let call = connect_with_timeout(&endpoint, Duration::from_secs(60));
+        let tool = |id, name, arguments| {
+            let response = call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            );
+            assert_ne!(response["result"]["isError"], true, "{response:#}");
+            let result = response["result"]["structuredContent"].clone();
+            assert!(result.is_object(), "{response:#}");
+            result
+        };
+        let created = tool(
+            2,
+            "create_circuit",
+            json!({
+                "source_installation": root, "template_track_id": "alps",
+                "staging_directory": stage, "circuit": route
+            }),
+        );
+        let created_path = std::path::Path::new(created["package"].as_str().unwrap());
+        let track = Installation::discover(created_path)
+            .unwrap()
+            .load(&id)
+            .unwrap();
+        let mut document =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        document.load_objects(track.objects, track.object_scene, track.track_geometry);
+        document.load_assets(track.assets);
+        document.load_textures(track.texture_catalog);
+        document.edges = track.edges;
+        *active.lock().unwrap() = Some(document);
+        let glb_base64 = STANDARD.encode(model);
+        let inspected = tool(
+            3,
+            "inspect_object_import",
+            json!({"glb_base64": glb_base64}),
+        );
+        let imported = tool(
+            4,
+            "import_object",
+            json!({
+                "document_id": inspected["document_id"], "expected_revision": inspected["revision"],
+                "position": [0.0, 0.0, 0.0], "glb_base64": glb_base64
+            }),
+        );
+        let staged = tool(
+            5,
+            "stage_track",
+            json!({
+                "document_id": inspected["document_id"], "expected_revision": imported["revision"],
+                "staging_directory": stage
+            }),
+        );
+        println!("MCP package {}", staged["package"].as_str().unwrap());
+        let staged_path = std::path::Path::new(staged["package"].as_str().unwrap());
+        let reopened = Installation::discover(staged_path)
+            .unwrap()
+            .load(&id)
+            .unwrap();
+        assert!(reopened.geometry.world.is_empty());
+        assert!(!reopened.geometry.instances.is_empty());
+        assert!(
+            reopened.textures.len() > track.textures.len(),
+            "The GLB textures must be staged"
+        );
     }
 
     #[test]
