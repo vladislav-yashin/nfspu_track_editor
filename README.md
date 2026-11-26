@@ -28,6 +28,26 @@ $env:TRACK_EDITOR_TEST_INSTALLATION = "<game-installation>"
 cargo test --locked installed_alps_resources_save_round_trip -- --ignored
 ```
 
+## Build a release
+
+```powershell
+cargo build --release --locked
+```
+
+The result is `target/release/porsche-track-editor.exe`, about 7 MB. The release profile in `Cargo.toml` optimizes the shipped payload rather than build time:
+
+- `opt-level = "s"`, `lto = "fat"`, and `codegen-units = 1` trade compile time for a smaller image. A clean release build recompiles every dependency and takes a few minutes; a rebuild that changes only the editor relinks in seconds.
+- `strip = "symbols"` removes the COFF symbol and string table that the GNU linker otherwise writes into the image. That table was most of the old 46 MB payload.
+- `panic = "abort"` drops the unwind tables. A panic ends the process instead of unwinding.
+
+A shipped binary carries no symbol table, so a backtrace or crash address from a release build cannot be symbolized. To diagnose one, rebuild without stripping:
+
+```powershell
+cargo build --release --locked --config 'profile.release.strip=false'
+```
+
+Development and test builds keep the default unwinding behavior, so `cargo test --locked` still reports panic messages normally.
+
 ## Edit and save
 
 1. Switch the **Scene** panel to **Cameras** and select a camera from the list or viewport. Use **Focus** above the viewport to center the view. With the pointer over the viewport, hold **W/S** to move along the view direction or **A/D** to strafe. Hold the right mouse button and move the mouse to look around.
