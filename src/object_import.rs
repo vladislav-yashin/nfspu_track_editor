@@ -5,7 +5,7 @@ use gltf::{
     accessor::{DataType, Dimensions},
     mesh::{Mode, Semantic},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::File,
@@ -14,11 +14,19 @@ use std::{
 };
 
 pub const MAX_GLB_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_PATH_GLB_BYTES: usize = 128 * 1024 * 1024;
+const PATH_GEOMETRY_MULTIPLIER: usize = 8;
+const COORDINATE_CONVERSION: &str = "glTF to game XYZ: metres, Y up, axes unchanged";
+
 const MAX_VERTICES: usize = 262_144;
 const MAX_CORNERS: usize = 786_432;
 const MAX_PARTS: usize = 4096;
 const MAX_NODES: usize = 4096;
 const MAX_MATERIALS: usize = 256;
+const MAX_TEXTURES: usize = 256;
+const MAX_GROUPS: usize = 1024;
+const MAX_SEARCH_UNITS: usize = 512;
+const MAX_SEARCH_ATTEMPTS: usize = 20_000;
 const MAX_PART_CORNERS: usize = u16::MAX as usize / 4;
 
 #[derive(Clone, Debug, Serialize)]
@@ -51,6 +59,16 @@ pub struct Material {
     pub image: Option<usize>,
     pub address: [u32; 2],
     pub double_sided: bool,
+    pub alpha_mode: AlphaMode,
+    pub alpha_factor: f32,
+    pub alpha_cutoff: f32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AlphaMode {
+    Opaque,
+    Mask,
 }
 
 #[derive(Debug)]
@@ -65,29 +83,67 @@ pub struct Model {
     pub min: Vec3,
     pub max: Vec3,
     pub parts: Vec<Part>,
+    node_parts: Vec<std::ops::Range<usize>>,
     pub materials: BTreeMap<usize, Material>,
     pub images: BTreeMap<usize, EmbeddedImage>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
-pub fn read_file(path: &Path) -> Result<Vec<u8>> {
+fn read_file(path: &Path) -> Result<Vec<u8>> {
+    check_local_path(path)?;
+    let canonical = path.canonicalize()?;
+    check_local_path(&canonical)?;
+    ensure!(
+        canonical.metadata()?.is_file(),
+        "GLB path must refer to a regular file"
+    );
+    let mut file = File::open(canonical)?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "GLB path must refer to a regular file");
+    ensure!(
+        metadata.len() <= MAX_PATH_GLB_BYTES as u64,
+        "GLB exceeds the path byte limit"
+    );
     let mut bytes = Vec::new();
-    File::open(path)?
-        .take((MAX_GLB_BYTES + 1) as u64)
+    file.by_ref()
+        .take((MAX_PATH_GLB_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_GLB_BYTES, "GLB exceeds 8 MiB");
+    ensure!(
+        bytes.len() <= MAX_PATH_GLB_BYTES,
+        "GLB exceeds the path byte limit"
+    );
     Ok(bytes)
+}
+
+fn check_local_path(path: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(std::path::Component::Prefix(prefix)) = path.components().next() {
+        use std::path::Prefix;
+        ensure!(
+            matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+            "GLB path must be on a local drive"
+        );
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(())
 }
 
 pub fn decode(bytes: &[u8]) -> Result<Model> {
     ensure!(bytes.len() <= MAX_GLB_BYTES, "GLB exceeds 8 MiB");
+    decode_model(bytes, 1, MAX_GLB_BYTES)
+}
+
+fn decode_model(bytes: &[u8], multiplier: usize, image_limit: usize) -> Result<Model> {
     ensure!(
         bytes.len() >= 20
             && &bytes[..8] == b"glTF\x02\0\0\0"
             && u32::from_le_bytes(bytes[8..12].try_into()?) as usize == bytes.len(),
         "Expected a self-contained glTF 2.0 binary file"
     );
-    let file = gltf::Gltf::from_slice(bytes).context("Invalid GLB")?;
+    let glb = gltf::binary::Glb::from_slice(bytes).context("Invalid GLB")?;
+    let json = gltf::json::deserialize::from_slice(&glb.json).context("Invalid GLB JSON")?;
+    let file = gltf::Document::from_json(json).context("Invalid GLB document")?;
     ensure!(
         file.as_json().asset.version == "2.0"
             && file
@@ -106,7 +162,7 @@ pub fn decode(bytes: &[u8]) -> Result<Model> {
         file.animations().next().is_none() && file.skins().next().is_none(),
         "Animated and skinned models are unsupported"
     );
-    let blob = file.blob.as_deref().context("GLB has no embedded buffer")?;
+    let blob = glb.bin.as_deref().context("GLB has no embedded buffer")?;
     let mut buffers = file.buffers();
     let buffer = buffers.next().context("GLB has no buffer definition")?;
     ensure!(
@@ -161,6 +217,7 @@ pub fn decode(bytes: &[u8]) -> Result<Model> {
         min: Vec3::splat(f32::INFINITY),
         max: Vec3::splat(f32::NEG_INFINITY),
         parts: Vec::new(),
+        node_parts: Vec::new(),
         materials: BTreeMap::new(),
         images: BTreeMap::new(),
         diagnostics: file
@@ -176,9 +233,10 @@ pub fn decode(bytes: &[u8]) -> Result<Model> {
     let mut seen = BTreeSet::new();
     let mut omitted_vertex_colors = false;
     let (mut vertex_count, mut corner_count, mut image_bytes) = (0, 0, 0);
+    let part_limit = MAX_PARTS * multiplier;
     while let Some((node, parent)) = stack.pop() {
         ensure!(
-            seen.len() < MAX_NODES && seen.insert(node.index()),
+            seen.len() < MAX_NODES * multiplier && seen.insert(node.index()),
             "Scene node limit, repeated node, or cycle"
         );
         let transform = parent * Mat4::from_cols_array_2d(&node.transform().matrix());
@@ -197,6 +255,7 @@ pub fn decode(bytes: &[u8]) -> Result<Model> {
             "Mesh node transform is singular"
         );
         let normal_matrix = linear.inverse().transpose();
+        let start = model.parts.len();
         for primitive in mesh.primitives() {
             omitted_vertex_colors |= primitive.get(&Semantic::Colors(0)).is_some();
             ensure!(
@@ -207,7 +266,7 @@ pub fn decode(bytes: &[u8]) -> Result<Model> {
             let slot = material.index().map_or(0, |index| index + 1);
             if !model.materials.contains_key(&slot) {
                 ensure!(
-                    model.materials.len() < MAX_MATERIALS,
+                    model.materials.len() < MAX_MATERIALS * multiplier,
                     "Model has too many materials"
                 );
                 let converted = convert_material(&material, slot)?;
@@ -221,8 +280,8 @@ pub fn decode(bytes: &[u8]) -> Result<Model> {
                         };
                         // Views may alias the same input bytes. Bound the aggregate copies.
                         ensure!(
-                            view.length() <= MAX_GLB_BYTES - image_bytes,
-                            "Embedded image views exceed 8 MiB"
+                            view.length() <= image_limit - image_bytes,
+                            "Embedded image views exceed {image_limit} bytes"
                         );
                         image_bytes += view.length();
                         entry.insert(EmbeddedImage {
@@ -241,7 +300,7 @@ pub fn decode(bytes: &[u8]) -> Result<Model> {
                 .context("Missing POSITION")?;
             let count = positions.count();
             ensure!(
-                count <= MAX_VERTICES - vertex_count,
+                count <= MAX_VERTICES * multiplier - vertex_count,
                 "Model exceeds the vertex limit"
             );
             vertex_count += count;
@@ -288,7 +347,7 @@ pub fn decode(bytes: &[u8]) -> Result<Model> {
                 count
             };
             ensure!(
-                index_count % 3 == 0 && index_count <= MAX_CORNERS - corner_count,
+                index_count % 3 == 0 && index_count <= MAX_CORNERS * multiplier - corner_count,
                 "Invalid or oversized triangle list"
             );
             corner_count += index_count;
@@ -319,7 +378,7 @@ pub fn decode(bytes: &[u8]) -> Result<Model> {
                 });
             }
             ensure!(vertices.len() == count, "POSITION data is incomplete");
-            let indices: Vec<_> = match reader.read_indices() {
+            let mut indices: Vec<_> = match reader.read_indices() {
                 Some(indices) => indices.into_u32().collect(),
                 None if primitive.indices().is_none() => (0..count as u32).collect(),
                 None => anyhow::bail!("Invalid index data"),
@@ -328,8 +387,30 @@ pub fn decode(bytes: &[u8]) -> Result<Model> {
                 indices.len() == index_count && indices.iter().all(|&i| (i as usize) < count),
                 "Triangle index falls outside POSITION data"
             );
+            let sides = if model.materials[&slot].double_sided {
+                2
+            } else {
+                1
+            };
+            if multiplier > 1 && (count > MAX_VERTICES || index_count * sides > MAX_CORNERS) {
+                let axis = spatial_axis(bounds(vertices.iter()));
+                let mut triangles: Vec<_> = indices
+                    .chunks_exact(3)
+                    .map(|tri| {
+                        let key = tri
+                            .iter()
+                            .map(|&i| vertices[i as usize].position[axis])
+                            .sum::<f32>();
+                        (key, [tri[0], tri[1], tri[2]])
+                    })
+                    .collect();
+                triangles.sort_by(|a, b| a.0.total_cmp(&b.0));
+                indices.clear();
+                indices.extend(triangles.into_iter().flat_map(|(_, tri)| tri));
+            }
             partition(
                 &mut model.parts,
+                part_limit,
                 slot,
                 &vertices,
                 &indices,
@@ -337,6 +418,9 @@ pub fn decode(bytes: &[u8]) -> Result<Model> {
                 model.materials[&slot].double_sided,
                 uv.is_some(),
             )?;
+        }
+        if start != model.parts.len() {
+            model.node_parts.push(start..model.parts.len());
         }
     }
     ensure!(
@@ -434,14 +518,20 @@ fn check_accessor(
 }
 
 fn convert_material(material: &gltf::Material<'_>, slot: usize) -> Result<Material> {
-    ensure!(
-        material.alpha_mode() == gltf::material::AlphaMode::Opaque,
-        "Material {slot} uses an unsupported alpha mode"
-    );
+    let alpha_mode = match material.alpha_mode() {
+        gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+        gltf::material::AlphaMode::Mask => AlphaMode::Mask,
+        gltf::material::AlphaMode::Blend => {
+            anyhow::bail!("Alpha-blend (BLEND) materials are unsupported (material {slot})")
+        }
+    };
     let pbr = material.pbr_metallic_roughness();
-    let [r, g, b, _] = pbr.base_color_factor();
+    let [r, g, b, alpha_factor] = pbr.base_color_factor();
+    let alpha_cutoff = material.alpha_cutoff().unwrap_or(0.5);
     ensure!(
-        [r, g, b].iter().all(|c| (0.0..=1.0).contains(c)),
+        [r, g, b, alpha_factor, alpha_cutoff]
+            .iter()
+            .all(|c| (0.0..=1.0).contains(c)),
         "Material {slot} has an invalid base color"
     );
     let mut converted = Material {
@@ -454,6 +544,9 @@ fn convert_material(material: &gltf::Material<'_>, slot: usize) -> Result<Materi
         image: None,
         address: [1, 1],
         double_sided: material.double_sided(),
+        alpha_mode,
+        alpha_factor,
+        alpha_cutoff,
     };
     if let Some(info) = pbr.base_color_texture() {
         ensure!(
@@ -497,17 +590,27 @@ fn material_diagnostics(material: &gltf::Material<'_>, name: &str) -> Vec<Diagno
     if material.emissive_texture().is_some() || material.emissive_factor() != [0.0; 3] {
         channels.push("emissive");
     }
-    if channels.is_empty() {
-        return Vec::new();
+    let mut diagnostics = Vec::new();
+    if !channels.is_empty() {
+        diagnostics.push(Diagnostic {
+            code: "omitted_material_channels",
+            message: format!("{name}: omitted {}", channels.join(", ")),
+        });
     }
-    vec![Diagnostic {
-        code: "omitted_material_channels",
-        message: format!("{name}: omitted {}", channels.join(", ")),
-    }]
+    if material.alpha_mode() == gltf::material::AlphaMode::Mask
+        && material.alpha_cutoff().is_some_and(|cutoff| cutoff != 0.5)
+    {
+        diagnostics.push(Diagnostic {
+            code: "track_alpha_cutoff",
+            message: format!("{name}: the track material supplies the alpha threshold instead of the glTF alphaCutoff"),
+        });
+    }
+    diagnostics
 }
 
 fn partition(
     parts: &mut Vec<Part>,
+    part_limit: usize,
     material: usize,
     vertices: &[Vertex],
     indices: &[u32],
@@ -533,7 +636,10 @@ fn partition(
         if part.vertices.len() + new_vertices > 256
             || part.indices.len() + corners > MAX_PART_CORNERS
         {
-            ensure!(parts.len() < MAX_PARTS, "Model has too many CRP primitives");
+            ensure!(
+                parts.len() < part_limit,
+                "Model has too many CRP primitives"
+            );
             parts.push(part);
             part = Part {
                 material,
@@ -557,7 +663,10 @@ fn partition(
         }
     }
     if !part.indices.is_empty() {
-        ensure!(parts.len() < MAX_PARTS, "Model has too many CRP primitives");
+        ensure!(
+            parts.len() < part_limit,
+            "Model has too many CRP primitives"
+        );
         parts.push(part);
     }
     Ok(())
@@ -600,6 +709,207 @@ pub mod tests {
         out.extend(b"BIN\0");
         out.extend(bin);
         out
+    }
+
+    pub fn with_texture(document: &mut Value, bin: &mut Vec<u8>, uv_count: usize, rgba: [u8; 4]) {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        let opaque = [rgba[0], rgba[1], rgba[2], 255];
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[rgba, opaque, opaque, rgba].concat())
+            .unwrap();
+        let start = bin.len();
+        for index in 0..uv_count {
+            let uv: [f32; 2] = match index % 3 {
+                0 => [0.25, 0.5],
+                1 => [0.75, 0.5],
+                _ => [0.25, 1.0],
+            };
+            bin.extend(uv.into_iter().flat_map(f32::to_le_bytes));
+        }
+        let png_start = bin.len();
+        bin.extend(&png);
+        document["buffers"][0]["byteLength"] = json!(bin.len());
+        document["bufferViews"].as_array_mut().unwrap().extend([
+            json!({"buffer":0,"byteOffset":start,"byteLength":png_start-start}),
+            json!({"buffer":0,"byteOffset":png_start,"byteLength":png.len()}),
+        ]);
+        document["accessors"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"bufferView":1,"count":uv_count,"componentType":5126,"type":"VEC2"}));
+        document["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"] = json!(1);
+        document["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = json!({"index":0});
+        document["textures"] = json!([{"source":0,"sampler":0}]);
+        document["samplers"] = json!([{"wrapS":33071}]);
+        document["images"] = json!([{"bufferView":2,"mimeType":"image/png"}]);
+    }
+
+    pub fn large_fixture(nodes: usize, triangles_per_node: usize) -> Vec<u8> {
+        fixture(|document, bin| {
+            bin.clear();
+            for index in 0..triangles_per_node {
+                let x = index as f32 / 16.0;
+                bin.extend(
+                    [x, 0.0, 0.0, x + 0.05, 0.0, 0.0, x, 0.0, 1.0]
+                        .into_iter()
+                        .flat_map(f32::to_le_bytes),
+                );
+            }
+            document["accessors"][0]["count"] = json!(triangles_per_node * 3);
+            document["accessors"][0]["max"] = json!([triangles_per_node as f32 / 16.0, 0, 1]);
+            document["bufferViews"][0]["byteLength"] = json!(bin.len());
+            document["nodes"] = json!(
+                (0..nodes)
+                    .map(|i| json!({"mesh":0,"translation":[0, 0, i * 3]}))
+                    .collect::<Vec<_>>()
+            );
+            document["scenes"][0]["nodes"] = json!((0..nodes).collect::<Vec<_>>());
+            with_texture(document, bin, triangles_per_node * 3, [24, 64, 128, 255]);
+            let mut second_material = document["materials"][0].clone();
+            second_material["pbrMetallicRoughness"]["baseColorFactor"] =
+                json!([0.7, 0.8, 0.9, 1.0]);
+            document["materials"]
+                .as_array_mut()
+                .unwrap()
+                .push(second_material);
+            let mut second_mesh = document["meshes"][0].clone();
+            second_mesh["primitives"][0]["material"] = json!(1);
+            document["meshes"].as_array_mut().unwrap().push(second_mesh);
+            for i in 0..nodes {
+                document["nodes"][i]["mesh"] = json!(i % 2);
+            }
+        })
+    }
+
+    #[test]
+    fn bounds_path_reads_and_summarizes_converted_geometry() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("model.glb");
+        let missing = Prepared::from_path(&path).unwrap_err();
+        assert!(format!("{missing:#}").contains("model.glb"));
+        assert!(format!("{missing:#}").contains(&MAX_PATH_GLB_BYTES.to_string()));
+        File::create(&path)
+            .unwrap()
+            .set_len(MAX_PATH_GLB_BYTES as u64 + 1)
+            .unwrap();
+        assert!(
+            format!("{:#}", Prepared::from_path(&path).unwrap_err())
+                .contains("exceeds the path byte limit")
+        );
+        std::fs::write(&path, fixture(|_, _| {})).unwrap();
+        let prepared = Prepared::from_path(&path).unwrap();
+        assert_eq!(
+            serde_json::to_value(prepared.model.summary()).unwrap(),
+            json!({
+                "coordinate_conversion":"glTF to game XYZ: metres, Y up, axes unchanged",
+                "node_transforms_baked":true,
+                "bounds":{"min":[-2.0,0.0,0.0],"max":[3.0,3.0,1.0]},
+                "vertex_count":6, "triangle_count":2, "part_count":2, "alpha_modes":["OPAQUE"]
+            })
+        );
+        let plan = prepared
+            .model
+            .split_plan(&Bindings::new(), SplitOptions::default())
+            .unwrap();
+        assert_eq!(plan.groups.len(), 1);
+        assert!(plan.reasons.is_empty());
+    }
+
+    #[test]
+    fn splits_a_multi_section_track_and_one_oversized_node() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("large.glb");
+        for (nodes, triangles) in [(6, 16_000), (1, 140_000)] {
+            std::fs::write(&path, large_fixture(nodes, triangles)).unwrap();
+            let prepared = Arc::new(Prepared::from_path(&path).unwrap());
+            let bindings = Bindings::new();
+            let plan = prepared
+                .model
+                .split_plan(&bindings, SplitOptions::default())
+                .unwrap();
+            assert_eq!(plan.groups.len(), 2);
+            assert_eq!(plan.reasons, ["vertex_budget"]);
+            assert_eq!(
+                plan.groups
+                    .iter()
+                    .map(|group| group.triangle_count)
+                    .sum::<usize>(),
+                nodes * triangles
+            );
+            assert!(
+                plan.groups
+                    .iter()
+                    .all(|group| group.vertex_count <= MAX_VERTICES)
+            );
+            let axis = if nodes == 1 { 0 } else { 2 };
+            assert!(plan.groups[0].bounds.max[axis] <= plan.groups[1].bounds.min[axis]);
+            let assets = prepared
+                .assign_groups(&plan, [*b"I000", *b"I001"], &bindings, &mut BTreeSet::new())
+                .unwrap();
+            assert_eq!(
+                assets
+                    .iter()
+                    .map(|asset| asset.textures.len())
+                    .sum::<usize>(),
+                1
+            );
+            for asset in assets {
+                assert!(
+                    asset
+                        .materials
+                        .values()
+                        .all(|material| material.texture == *b"i000" && material.address == [0, 1])
+                );
+                assert_eq!(asset.parts().next().unwrap().vertices[0].uv, [0.25, 0.5]);
+            }
+        }
+    }
+
+    #[test]
+    fn packing_search_reaches_the_smallest_set_of_node_groups() {
+        let mut units = Vec::new();
+        let mut all = GroupUsage::default();
+        for (i, (vertices, corners)) in [(35, 38), (27, 26), (35, 46), (43, 10), (27, 8), (27, 18)]
+            .into_iter()
+            .enumerate()
+        {
+            let usage = GroupUsage {
+                vertex_count: MAX_VERTICES * vertices / 100,
+                corners: MAX_CORNERS * corners / 100,
+                parts: vec![i],
+                ..Default::default()
+            };
+            all.add(usage.clone());
+            units.push(usage);
+        }
+        let groups = pack_groups(&all, units, 2).unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|group| GroupUsage::default().fits(group)));
+        let mut parts: Vec<_> = groups.into_iter().flat_map(|group| group.parts).collect();
+        parts.sort_unstable();
+        assert_eq!(parts, [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn keeps_mask_pixels_and_reports_blend() {
+        let bytes = fixture(|document, bin| {
+            with_texture(document, bin, 3, [10, 20, 30, 0]);
+            document["materials"][0]["alphaMode"] = json!("MASK");
+        });
+        let prepared = Prepared::new(&bytes).unwrap();
+        assert_eq!(prepared.model.materials[&1].alpha_mode, AlphaMode::Mask);
+        assert_eq!(&prepared.images[&0].mips[0][..4], [10, 20, 30, 0]);
+        assert_eq!(prepared.images[&0].mips[0][7], 255);
+        assert_eq!(prepared.images[&0].mips[1][3], 128);
+        let blend = fixture(|document, _| document["materials"][0]["alphaMode"] = json!("BLEND"));
+        assert!(
+            format!("{:#}", Prepared::new(&blend).unwrap_err())
+                .contains("Alpha-blend (BLEND) materials are unsupported")
+        );
     }
 
     #[test]
@@ -668,6 +978,7 @@ pub mod tests {
                 bytes: jpeg,
             },
             &mut 20,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -683,7 +994,8 @@ pub mod tests {
                     mime: "image/png".into(),
                     bytes: png.clone()
                 },
-                &mut 19
+                &mut 19,
+                false,
             )
             .is_err()
         );
@@ -760,6 +1072,7 @@ pub mod tests {
         let mut parts = Vec::new();
         partition(
             &mut parts,
+            MAX_PARTS,
             1,
             &vertices,
             &(0..258).collect::<Vec<_>>(),
@@ -778,7 +1091,10 @@ pub mod tests {
             .cycle()
             .take(MAX_PART_CORNERS + 3)
             .collect();
-        partition(&mut parts, 1, &vertices, &indices, true, false, false).unwrap();
+        partition(
+            &mut parts, MAX_PARTS, 1, &vertices, &indices, true, false, false,
+        )
+        .unwrap();
         assert_eq!(
             parts.iter().map(|p| p.indices.len()).collect::<Vec<_>>(),
             [MAX_PART_CORNERS, 3]
@@ -803,6 +1119,371 @@ const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 pub type Bindings = BTreeMap<usize, String>;
 
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Bounds {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+fn bounds<'a>(vertices: impl IntoIterator<Item = &'a Vertex>) -> Bounds {
+    let (mut min, mut max) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for vertex in vertices {
+        min = min.min(vertex.position);
+        max = max.max(vertex.position);
+    }
+    Bounds {
+        min: min.to_array(),
+        max: max.to_array(),
+    }
+}
+
+fn spatial_axis(bounds: Bounds) -> usize {
+    let span = Vec3::from(bounds.max) - Vec3::from(bounds.min);
+    if span.x >= span.y && span.x >= span.z {
+        0
+    } else if span.y >= span.z {
+        1
+    } else {
+        2
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(default, deny_unknown_fields)]
+pub struct SplitOptions {
+    /// Maximum number of assets to create. Use 1 to require a single asset.
+    pub max_groups: usize,
+}
+
+impl Default for SplitOptions {
+    fn default() -> Self {
+        Self {
+            max_groups: MAX_GROUPS,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[serde(tag = "source", content = "value", rename_all = "snake_case")]
+enum TextureUse {
+    BaseColor,
+    Embedded(usize),
+    Track(String),
+}
+
+#[derive(Clone, Default)]
+struct GroupUsage {
+    vertex_count: usize,
+    corners: usize,
+    parts: Vec<usize>,
+    materials: BTreeSet<usize>,
+    textures: BTreeSet<TextureUse>,
+}
+
+impl GroupUsage {
+    fn geometry_costs(&self) -> [usize; 3] {
+        [self.vertex_count, self.corners, self.parts.len()]
+    }
+
+    fn same_capacity(&self, other: &Self) -> bool {
+        self.geometry_costs() == other.geometry_costs()
+            && self.materials == other.materials
+            && self.textures == other.textures
+    }
+
+    fn fits(&self, other: &Self) -> bool {
+        self.vertex_count + other.vertex_count <= MAX_VERTICES
+            && self.corners + other.corners <= MAX_CORNERS
+            && self.parts.len() + other.parts.len() <= MAX_PARTS
+            && self
+                .materials
+                .union(&other.materials)
+                .take(MAX_MATERIALS + 1)
+                .count()
+                <= MAX_MATERIALS
+            && self
+                .textures
+                .union(&other.textures)
+                .take(MAX_TEXTURES + 1)
+                .count()
+                <= MAX_TEXTURES
+    }
+
+    fn add(&mut self, other: Self) {
+        self.vertex_count += other.vertex_count;
+        self.corners += other.corners;
+        self.parts.extend(other.parts);
+        self.materials.extend(other.materials);
+        self.textures.extend(other.textures);
+    }
+}
+
+fn pack_groups(
+    all: &GroupUsage,
+    mut units: Vec<GroupUsage>,
+    max_groups: usize,
+) -> Result<Vec<GroupUsage>> {
+    let capacities = [MAX_VERTICES, MAX_CORNERS, MAX_PARTS];
+    let mut lower = all
+        .materials
+        .len()
+        .div_ceil(MAX_MATERIALS)
+        .max(all.textures.len().div_ceil(MAX_TEXTURES));
+    for (axis, capacity) in capacities.into_iter().enumerate() {
+        lower = lower.max(all.geometry_costs()[axis].div_ceil(capacity));
+        lower = lower.max(
+            units
+                .iter()
+                .filter(|unit| unit.geometry_costs()[axis] > capacity / 2)
+                .count(),
+        );
+    }
+    ensure!(
+        lower <= max_groups,
+        "Model needs at least {lower} groups, exceeding max_groups {max_groups}"
+    );
+    let pack = |units: &[GroupUsage]| {
+        let mut groups: Vec<GroupUsage> = Vec::new();
+        for unit in units {
+            if let Some(group) = groups.iter_mut().find(|group| group.fits(unit)) {
+                group.add(unit.clone());
+            } else {
+                groups.push(unit.clone());
+            }
+        }
+        groups
+    };
+    let mut best = pack(&units);
+    if best.len() == lower {
+        return Ok(best);
+    }
+    units.sort_by_cached_key(|unit| {
+        let pressure = unit
+            .geometry_costs()
+            .into_iter()
+            .zip(capacities)
+            .map(|(usage, capacity)| usage as u64 * MAX_CORNERS as u64 / capacity as u64)
+            .chain([
+                unit.materials.len() as u64 * MAX_CORNERS as u64 / MAX_MATERIALS as u64,
+                unit.textures.len() as u64 * MAX_CORNERS as u64 / MAX_TEXTURES as u64,
+            ])
+            .max()
+            .unwrap();
+        std::cmp::Reverse(pressure)
+    });
+    let sorted = pack(&units);
+    if sorted.len() < best.len() {
+        best = sorted;
+    }
+    if best.len() == lower {
+        return Ok(best);
+    }
+    // The totals prove many plans optimal without a search. Bound the work for
+    // harder combinations of geometry and material budgets.
+    ensure!(
+        units.len() <= MAX_SEARCH_UNITS,
+        "Split planning exceeds the packing search limit"
+    );
+    let mut attempts = MAX_SEARCH_ATTEMPTS;
+    for count in lower..best.len().min(max_groups + 1) {
+        let mut groups = vec![GroupUsage::default(); count];
+        if try_pack(&units, &mut groups, &mut attempts)? {
+            groups.sort_by_key(|group| group.parts.iter().min().copied());
+            return Ok(groups);
+        }
+    }
+    ensure!(
+        best.len() <= max_groups,
+        "Model needs more than max_groups {max_groups}"
+    );
+    best.sort_by_key(|group| group.parts.iter().min().copied());
+    Ok(best)
+}
+
+fn try_pack(units: &[GroupUsage], groups: &mut [GroupUsage], attempts: &mut usize) -> Result<bool> {
+    let Some((unit, tail)) = units.split_first() else {
+        return Ok(true);
+    };
+    for i in 0..groups.len() {
+        ensure!(
+            *attempts > 0,
+            "Split planning exceeds the packing search limit"
+        );
+        *attempts -= 1;
+        if !groups[i].fits(unit)
+            || groups[..i]
+                .iter()
+                .any(|previous| previous.same_capacity(&groups[i]))
+        {
+            continue;
+        }
+        let mut before = groups[i].clone();
+        groups[i].add(unit.clone());
+        if try_pack(tail, groups, attempts)? {
+            return Ok(true);
+        }
+        std::mem::swap(&mut groups[i], &mut before);
+    }
+    Ok(false)
+}
+
+#[derive(Debug, Serialize)]
+pub struct ImportSummary {
+    pub coordinate_conversion: &'static str,
+    pub node_transforms_baked: bool,
+    pub bounds: Bounds,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub part_count: usize,
+    pub alpha_modes: BTreeSet<AlphaMode>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SplitPlan {
+    pub reasons: Vec<&'static str>,
+    pub groups: Vec<ImportGroup>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ImportGroup {
+    pub bounds: Bounds,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub part_count: usize,
+    pub materials: BTreeSet<usize>,
+    textures: BTreeSet<TextureUse>,
+    #[serde(skip)]
+    parts: Vec<usize>,
+}
+
+impl ImportGroup {
+    pub fn texture_count(&self) -> usize {
+        self.textures.len()
+    }
+}
+
+impl Model {
+    pub fn summary(&self) -> ImportSummary {
+        ImportSummary {
+            coordinate_conversion: COORDINATE_CONVERSION,
+            node_transforms_baked: true,
+            bounds: Bounds {
+                min: self.min.to_array(),
+                max: self.max.to_array(),
+            },
+            vertex_count: self.parts.iter().map(|part| part.vertices.len()).sum(),
+            triangle_count: self.parts.iter().map(|part| part.indices.len() / 3).sum(),
+            part_count: self.parts.len(),
+            alpha_modes: self
+                .materials
+                .values()
+                .map(|material| material.alpha_mode)
+                .collect(),
+        }
+    }
+
+    fn usage(&self, parts: impl IntoIterator<Item = usize>, bindings: &Bindings) -> GroupUsage {
+        let mut usage = GroupUsage::default();
+        for index in parts {
+            let part = &self.parts[index];
+            usage.vertex_count += part.vertices.len();
+            usage.corners += part.indices.len();
+            usage.parts.push(index);
+            if usage.materials.insert(part.material) {
+                let material = &self.materials[&part.material];
+                let texture = if let Some(name) = bindings.get(&part.material) {
+                    TextureUse::Track(name.clone())
+                } else if let Some(image) = material.image {
+                    TextureUse::Embedded(image)
+                } else {
+                    TextureUse::BaseColor
+                };
+                usage.textures.insert(texture);
+            }
+        }
+        usage
+    }
+
+    pub fn split_plan(&self, bindings: &Bindings, options: SplitOptions) -> Result<SplitPlan> {
+        ensure!(
+            (1..=MAX_GROUPS).contains(&options.max_groups),
+            "max_groups must be between 1 and {MAX_GROUPS}"
+        );
+        let all = self.usage(0..self.parts.len(), bindings);
+        let reasons: Vec<_> = [
+            (all.vertex_count > MAX_VERTICES, "vertex_budget"),
+            (all.corners > MAX_CORNERS, "corner_budget"),
+            (all.parts.len() > MAX_PARTS, "part_budget"),
+            (all.materials.len() > MAX_MATERIALS, "material_budget"),
+            (all.textures.len() > MAX_TEXTURES, "texture_budget"),
+        ]
+        .into_iter()
+        .filter_map(|(exceeded, reason)| exceeded.then_some(reason))
+        .collect();
+        let mut groups = Vec::new();
+        if reasons.is_empty() {
+            groups.push(all);
+        } else {
+            let mut units = Vec::new();
+            for node in &self.node_parts {
+                let unit = self.usage(node.clone(), bindings);
+                if GroupUsage::default().fits(&unit) {
+                    units.push(unit);
+                    continue;
+                }
+                let axis = spatial_axis(bounds(node.clone().flat_map(|i| &self.parts[i].vertices)));
+                let mut parts: Vec<_> = node
+                    .clone()
+                    .map(|i| {
+                        let extent = bounds(&self.parts[i].vertices);
+                        (i, extent.min[axis] + extent.max[axis])
+                    })
+                    .collect();
+                parts.sort_by(|a, b| a.1.total_cmp(&b.1));
+                let mut unit = GroupUsage::default();
+                for (i, _) in parts {
+                    let part = self.usage([i], bindings);
+                    if !unit.fits(&part) {
+                        units.push(std::mem::take(&mut unit));
+                    }
+                    unit.add(part);
+                }
+                units.push(unit);
+            }
+            groups = pack_groups(&all, units, options.max_groups)
+                .with_context(|| format!("Split required ({})", reasons.join(", ")))?;
+        }
+        ensure!(
+            groups.len() <= options.max_groups,
+            "Model needs {} groups, exceeding max_groups {} ({})",
+            groups.len(),
+            options.max_groups,
+            reasons.join(", ")
+        );
+        Ok(SplitPlan {
+            reasons,
+            groups: groups
+                .into_iter()
+                .map(|group| ImportGroup {
+                    bounds: bounds(
+                        group
+                            .parts
+                            .iter()
+                            .flat_map(|&index| &self.parts[index].vertices),
+                    ),
+                    vertex_count: group.vertex_count,
+                    triangle_count: group.corners / 3,
+                    part_count: group.parts.len(),
+                    materials: group.materials,
+                    textures: group.textures,
+                    parts: group.parts,
+                })
+                .collect(),
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Prepared {
     pub model: Model,
@@ -814,23 +1495,50 @@ pub struct TrackMaterial {
     pub texture: [u8; 4],
     pub address: [u32; 2],
     pub color: u32,
+    pub alpha_mode: AlphaMode,
 }
 
 #[derive(Debug)]
 pub struct Asset {
     pub library: LibraryAsset,
-    pub prepared: Arc<Prepared>,
+    prepared: Arc<Prepared>,
+    parts: Vec<usize>,
+    pub bounds: Bounds,
     pub textures: BTreeMap<[u8; 4], Arc<TexturePixels>>,
     pub materials: BTreeMap<usize, TrackMaterial>,
 }
 
 impl Prepared {
     pub fn new(bytes: &[u8]) -> Result<Self> {
-        let mut model = decode(bytes)?;
+        Self::from_model(decode(bytes)?)
+    }
+
+    pub fn from_path(path: &Path) -> Result<Self> {
+        (|| {
+            let bytes = read_file(path)?;
+            let model = decode_model(&bytes, PATH_GEOMETRY_MULTIPLIER, MAX_PATH_GLB_BYTES)?;
+            drop(bytes);
+            Self::from_model(model)
+        })()
+        .with_context(|| {
+            format!(
+                "Cannot prepare GLB {} (path limit: {MAX_PATH_GLB_BYTES} bytes)",
+                path.display()
+            )
+        })
+    }
+
+    fn from_model(mut model: Model) -> Result<Self> {
         let mut images = BTreeMap::new();
         let mut budget = MAX_IMAGE_BYTES;
+        let masked_images: BTreeSet<_> = model
+            .materials
+            .values()
+            .filter(|material| material.alpha_mode == AlphaMode::Mask)
+            .filter_map(|material| material.image)
+            .collect();
         for (index, source) in std::mem::take(&mut model.images) {
-            let image = decode_image(&source, &mut budget)
+            let image = decode_image(&source, &mut budget, masked_images.contains(&index))
                 .with_context(|| format!("Invalid embedded image {index}"))?;
             images.insert(index, Arc::new(image));
         }
@@ -843,15 +1551,18 @@ impl Prepared {
         catalog: &TextureCatalog,
         replacements: &Replacements,
     ) -> Result<()> {
-        let names = catalog.opaque_bindings(replacements);
         for (&slot, name) in bindings {
             ensure!(
                 self.model.materials.contains_key(&slot),
                 "Unknown material slot {slot}"
             );
             ensure!(
-                names.binary_search(&name.as_str()).is_ok(),
-                "Texture {name:?} is unavailable or has alpha"
+                catalog.binding_is_compatible(
+                    name,
+                    replacements,
+                    self.model.materials[&slot].alpha_mode == AlphaMode::Mask
+                ),
+                "Texture {name:?} is unavailable or has incompatible alpha"
             );
             ensure!(
                 self.model
@@ -871,10 +1582,43 @@ impl Prepared {
         bindings: &Bindings,
         names: &mut BTreeSet<[u8; 4]>,
     ) -> Result<Asset> {
+        let parts: Vec<_> = (0..self.model.parts.len()).collect();
+        self.assign_group(tag, parts, bindings, names, &mut BTreeMap::new())
+    }
+
+    pub fn assign_groups(
+        self: &Arc<Self>,
+        plan: &SplitPlan,
+        tags: impl IntoIterator<Item = [u8; 4]>,
+        bindings: &Bindings,
+        names: &mut BTreeSet<[u8; 4]>,
+    ) -> Result<Vec<Asset>> {
+        let mut assigned = BTreeMap::new();
+        plan.groups
+            .iter()
+            .zip(tags)
+            .map(|(group, tag)| {
+                self.assign_group(tag, group.parts.clone(), bindings, names, &mut assigned)
+            })
+            .collect()
+    }
+
+    fn assign_group(
+        self: &Arc<Self>,
+        tag: [u8; 4],
+        parts: Vec<usize>,
+        bindings: &Bindings,
+        names: &mut BTreeSet<[u8; 4]>,
+        assigned: &mut BTreeMap<Option<usize>, [u8; 4]>,
+    ) -> Result<Asset> {
         let mut textures = BTreeMap::new();
         let mut materials = BTreeMap::new();
-        let mut assigned = BTreeMap::new();
-        for (&slot, material) in &self.model.materials {
+        let used_slots: BTreeSet<_> = parts
+            .iter()
+            .map(|&index| self.model.parts[index].material)
+            .collect();
+        for slot in used_slots {
+            let material = &self.model.materials[&slot];
             let texture = if let Some(name) = bindings.get(&slot) {
                 <[u8; 4]>::try_from(name.as_bytes()).context("Expected a four-byte texture name")?
             } else if let Some(&name) = assigned.get(&material.image) {
@@ -898,12 +1642,18 @@ impl Prepared {
                 };
                 (srgb * 255.0).round() as u8
             });
+            let alpha = if material.alpha_mode == AlphaMode::Mask {
+                material.alpha_factor
+            } else {
+                1.0
+            };
             materials.insert(
                 slot,
                 TrackMaterial {
                     texture,
                     address: material.address,
-                    color: u32::from_le_bytes([b, g, r, 255]),
+                    color: u32::from_le_bytes([b, g, r, (alpha * 255.0).round() as u8]),
+                    alpha_mode: material.alpha_mode,
                 },
             );
         }
@@ -914,6 +1664,12 @@ impl Prepared {
                 fourcc: std::str::from_utf8(&tag)?.into(),
             },
             prepared: self.clone(),
+            bounds: bounds(
+                parts
+                    .iter()
+                    .flat_map(|&index| &self.model.parts[index].vertices),
+            ),
+            parts,
             materials,
             textures,
         })
@@ -945,7 +1701,11 @@ pub fn fsh_names(bytes: &[u8]) -> Result<BTreeSet<[u8; 4]>> {
         .collect())
 }
 
-fn decode_image(image: &EmbeddedImage, budget: &mut usize) -> Result<TexturePixels> {
+fn decode_image(
+    image: &EmbeddedImage,
+    budget: &mut usize,
+    keep_alpha: bool,
+) -> Result<TexturePixels> {
     let dimensions = |width, height, budget: &mut usize| -> Result<u32> {
         ensure!(
             width > 0
@@ -1003,19 +1763,24 @@ fn decode_image(image: &EmbeddedImage, budget: &mut usize) -> Result<TexturePixe
         "Incomplete decoded image"
     );
     // In glTF OPAQUE mode the base-color alpha channel is ignored.
-    for pixel in rgba.chunks_exact_mut(4) {
-        pixel[3] = 255;
+    if !keep_alpha {
+        for pixel in rgba.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
     }
     Ok(TexturePixels::new(width, height, rgba, levels))
 }
 
 impl Asset {
+    pub fn parts(&self) -> impl ExactSizeIterator<Item = &Part> {
+        self.parts
+            .iter()
+            .map(|&index| &self.prepared.model.parts[index])
+    }
+
     pub fn geometry(&self, material_index: impl Fn(usize) -> u16) -> ArticleGeometry {
         let primitives = self
-            .prepared
-            .model
-            .parts
-            .iter()
+            .parts()
             .map(|part| {
                 let mut min = Vec3::splat(f32::INFINITY);
                 let mut max = Vec3::splat(f32::NEG_INFINITY);

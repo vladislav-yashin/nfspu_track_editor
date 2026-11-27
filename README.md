@@ -80,9 +80,15 @@ The same **Save changes** button saves edits to the forward scene (`<track-id>_f
 
 ### Import static scenery
 
-In **Objects**, choose **Import GLB…** and open a self-contained glTF 2.0 binary. The editor previews the mesh, its dimensions in game metres, the pivot at the source scene origin, and its material bindings. Choose an existing opaque track texture for a material with UVs, or keep its embedded image or base color. Enter the first placement's position and rotation and choose **Import and place**. The new asset is available in **Add object…** for subsequent placements. Undo and Redo restore the library entry, textures, and first placement together using the data in memory.
+In **Objects**, choose **Import GLB…** and open a self-contained glTF 2.0 binary. The preview shows the model, game-space bounds and dimensions in metres, the pivot at the scene origin, rendered vertex, triangle and part counts, material and alpha modes, and texture bindings. The conversion uses metres and Y up with unchanged XYZ axes. The importer bakes node transforms into the geometry and reports omitted material channels.
 
-Use one default or sole scene with static triangles and opaque materials. The importer bakes node transforms, supports UV set 0 for base color, and accepts clamp or repeat addressing. Base-color images must be embedded PNG or grayscale or RGB JPEG. Import accepts GLBs up to 8 MiB, images up to 1024 pixels per side, up to 32 MiB of decoded mip data, and up to 262,144 source vertices and 786,432 triangle corners across the placed model. The preview reports omitted material channels. Imported props are decorative.
+The file picker and local-path MCP tools read up to 128 MiB of GLB data per request. Local-path reads also allow up to 2,097,152 source vertices, 6,291,456 source triangle corners and 32,768 CRP parts. These limits bound input and geometry separately. Embedded PNG or grayscale or RGB JPEG images can be up to 1024 pixels per side and use up to 32 MiB of decoded mip data per import. Use one default or sole scene with static triangles, UV set 0 for base color, and clamp or repeat addressing.
+
+A model splits when an asset would exceed 262,144 stored vertices, 786,432 rendered corners, 4,096 CRP parts, 256 materials or 256 texture bindings. The preview gives the reason and lists each proposed group's bounds, counts, materials and texture count. The importer packs whole nodes where they fit and sorts oversized geometry spatially. If it cannot determine the minimum group count within its packing search budget, inspection reports a limit error. All groups use the scene origin and the same placement transform. Each embedded image gets one FSH entry per import, even when several assets use it.
+
+Opaque (`OPAQUE`) materials use base color or a compatible opaque track texture. Cutouts (`MASK`) keep the embedded image alpha or use a compatible track texture and require a cutout material profile from the active track. Export uses that profile's alpha threshold. Inspection reports `Alpha-blend (BLEND) materials are unsupported` for blended materials.
+
+Enter the position and rotation and choose **Import and place**. Each group appears as an object row and a reusable asset in **Add object…**. Moving or rotating any of the imported placements moves or rotates the whole group. Undo and Redo cover the original import, its assets, textures and placements in one step. The group relationship lasts for the open document. On reopening a regular track snapshot, its placements can be edited independently. Staging a generated circuit uses the existing static visual export, which bakes placed GLBs into world geometry.
 
 Choose **Save changes** to write the imported library article, its texture entries, and its placements to the active installation together with any other changed resources. The import is saved atomically: if any file cannot be replaced, the editor restores the previous files or leaves a recovery journal for the next open. **Stage track…** remains available for publishing a fresh snapshot containing the current CRP, FSH, and forward SCN at their game-relative paths. Select a staging folder outside the source installation and overlay the snapshot on a separate copy of the game data to verify it. Staging does not mark pending changes as saved, and each snapshot remains available after later edits or Undo.
 
@@ -155,6 +161,25 @@ Call `list_track_assets` to get the active `document_id`, `revision`, `can_creat
 ```
 
 The response returns the resulting revision and created object with its new ID. Creation appears as one Undo step. A stale revision returns `conflict`; an unavailable asset or invalid transform returns `invalid_object_creation`. Use **Save changes** in the editor to append the GEOM records to the forward scene.
+
+### Import large GLB models
+
+Call `inspect_object_import_path` and `import_object_path` with the current `document_id`, `expected_revision` and a local `glb_path`. The loopback server reads that path with the permissions of the editor process. Inspection leaves the revision and history intact. It returns the preview fields, `max_glb_bytes`, and `split_plan` with the budget reasons, group bounds, counts, material slots, and texture usage. An invalid path response includes `glb_path` and `max_glb_bytes`. Both tools accept optional `texture_bindings` by slot and `split.max_groups` from 1 to 1024. A value of 1 requires the model to fit in a single asset. The original Base64 tools still accept GLBs up to 8 MiB.
+
+For example, pass these arguments to `import_object_path` after inspecting the model and substituting the current document ID and revision.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 4,
+  "glb_path": "C:/<asset-folder>/track-visuals.glb",
+  "position": [0, 0, 0],
+  "rotation_degrees": [0, 0, 0],
+  "split": {"max_groups": 32}
+}
+```
+
+The response includes `asset_tags`, `placement_ids`, the new revision, and the split plan. In `list_objects`, placements from the same split import share a `model_group` value while the document is open. GLBs provide decorative visuals. The route and circuit generator supply the drivable collision, barriers, start data and both racing lines.
 
 Use `list_object_textures` with the `document_id` and `object_id` from `list_objects`. The result includes the current revision and the object's replaceable FSH names and replacement state. The fields `width` and `height` give the current size, and `original_width` and `original_height` give the size loaded with the track. To apply a shared replacement, call `replace_track_texture` with the exact entry name and the PNG's standard Base64-encoded bytes. The same PNG limits apply in the editor and through MCP.
 

@@ -251,7 +251,7 @@ impl RenderTrack {
                 materials.push(SurfaceMaterial::Textured(SurfaceTexture {
                     image,
                     address: material.address,
-                    blend: false,
+                    blend: material.alpha_mode == object_import::AlphaMode::Mask,
                 }));
             }
             articles.push(asset.article(|slot| slots[&slot]));
@@ -296,11 +296,14 @@ struct ImportDraft {
     document_id: String,
     revision: u64,
     prepared: Arc<Prepared>,
+    summary: object_import::ImportSummary,
+    plan: Result<object_import::SplitPlan>,
     bindings: Bindings,
     position: [String; 3],
     rotation: [String; 3],
     preview: Option<Arc<Preview>>,
     preview_dirty: bool,
+    preview_error: Option<String>,
     error: Option<String>,
 }
 
@@ -992,14 +995,21 @@ impl Editor {
         if visible.is_empty() {
             ui.label(RichText::new("No matching objects").color(MUTED));
         }
+        let selected_group = self
+            .selected_object
+            .and_then(|id| document.object(id)?.model_group);
         scroll.show_rows(ui, SCENE_ROW_HEIGHT, visible.len(), |ui, rows| {
             for object in &visible[rows] {
                 let response = scene_row(
                     ui,
                     object.id,
                     &object.name,
-                    &format!("{} #{}", object_source(object.source), object.id),
-                    self.selected_object == Some(object.id),
+                    &object.model_group.map_or_else(
+                        || format!("{} #{}", object_source(object.source), object.id),
+                        |group| format!("Model group #{group} · object #{}", object.id),
+                    ),
+                    self.selected_object == Some(object.id)
+                        || selected_group.is_some() && selected_group == object.model_group,
                 );
                 if response.clicked() {
                     self.select_object(object.id);
@@ -1706,7 +1716,7 @@ impl Editor {
                 .pick_file()
         {
             let outcome = (|| {
-                let prepared = Arc::new(Prepared::new(&object_import::read_file(&path)?)?);
+                let prepared = Arc::new(Prepared::from_path(&path)?);
                 let guard = self.document.lock().expect("editor state");
                 let document = guard.as_ref().context("Open a track first")?;
                 let document_id = Document::context(Some(document)).document_id.unwrap();
@@ -1720,12 +1730,17 @@ impl Editor {
                 Ok(ImportDraft {
                     document_id,
                     revision: document.revision(),
+                    summary: prepared.model.summary(),
+                    plan: prepared
+                        .model
+                        .split_plan(&Bindings::new(), Default::default()),
                     prepared,
                     bindings: Bindings::new(),
                     position: transform.position.map(|axis| axis.to_string()),
                     rotation: transform.rotation_degrees.map(|axis| axis.to_string()),
                     preview: None,
                     preview_dirty: true,
+                    preview_error: None,
                     error: None,
                 })
             })();
@@ -1761,22 +1776,28 @@ impl Editor {
                     draft.preview = Some(Arc::new(preview));
                 }
                 Ok::<_, anyhow::Error>(
-                    document
-                        .import_bindings()
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>(),
+                    [document.import_bindings(), document.mask_import_bindings()]
+                        .map(|names| names.into_iter().map(str::to_owned).collect::<Vec<_>>()),
                 )
             })();
-            draft.preview_dirty = false;
+            if draft.preview_dirty {
+                draft.preview_error = result.as_ref().err().map(|error| format!("{error:#}"));
+                draft.preview_dirty = false;
+            }
             match result {
                 Ok(bindings) => bindings,
                 Err(error) => {
-                    diagnostics.push(format!("{error:#}"));
-                    Vec::new()
+                    if draft.preview_error.is_none() {
+                        diagnostics.push(format!("{error:#}"));
+                    }
+                    [Vec::new(), Vec::new()]
                 }
             }
         };
+        diagnostics.extend(draft.preview_error.iter().cloned());
+        if let Err(error) = &draft.plan {
+            diagnostics.push(error.to_string());
+        }
         let mut commit = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::new("import-static-object")).show(ctx, |ui| {
@@ -1792,17 +1813,24 @@ impl Editor {
                         "{:.2} × {:.2} × {:.2} m · Pivot [0, 0, 0]",
                         extent.x, extent.y, extent.z
                     ));
-                    let triangles = draft
-                        .prepared
-                        .model
-                        .parts
-                        .iter()
-                        .map(|part| part.indices.len() / 3)
-                        .sum::<usize>();
-                    ui.label(format!(
-                        "{triangles} rendered triangles · {} materials",
-                        draft.prepared.model.materials.len()
-                    ));
+                    let summary = &draft.summary;
+                    ui.label(summary.coordinate_conversion);
+                    ui.label("Node transforms baked");
+                    ui.label(format!("Bounds {:?} to {:?}", summary.bounds.min, summary.bounds.max));
+                    ui.label(format!("{} vertices · {} triangles · {} parts · {} materials",
+                        summary.vertex_count, summary.triangle_count, summary.part_count,
+                        draft.prepared.model.materials.len()));
+                    if let Ok(plan) = &draft.plan
+                        && plan.groups.len() > 1
+                    {
+                        ui.collapsing(format!("{} assets · {}", plan.groups.len(), plan.reasons.join(", ")), |ui| {
+                            for (index, group) in plan.groups.iter().enumerate() {
+                                ui.label(format!("Asset {} · Bounds {:?} to {:?} · {} vertices · {} triangles · {} parts · Materials {:?} · {} textures",
+                                    index + 1, group.bounds.min, group.bounds.max, group.vertex_count, group.triangle_count,
+                                    group.part_count, group.materials, group.texture_count()));
+                            }
+                        });
+                    }
                     let (response, painter) =
                         ui.allocate_painter(egui::vec2(500.0, 150.0), egui::Sense::hover());
                     painter.rect_filled(response.rect, 4.0, RECESSED);
@@ -1822,7 +1850,10 @@ impl Editor {
                         .show(ui, |ui| {
                             for (&slot, material) in &draft.prepared.model.materials {
                                 ui.horizontal(|ui| {
-                                    ui.label(&material.name);
+                                    let cutout = material.alpha_mode == object_import::AlphaMode::Mask;
+                                    let mode = if cutout { "MASK" } else { "OPAQUE" };
+                                    ui.label(format!("{} · {mode}", material.name));
+                                    let bindings = &bindings[usize::from(cutout)];
                                     let default = if material.image.is_some() {
                                         "Embedded image"
                                     } else {
@@ -1841,7 +1872,7 @@ impl Editor {
                                             .selected_text(chosen.as_deref().unwrap_or(default))
                                             .show_ui(ui, |ui| {
                                                 ui.selectable_value(&mut chosen, None, default);
-                                                for name in &bindings {
+                                                for name in bindings {
                                                     ui.selectable_value(
                                                         &mut chosen,
                                                         Some(name.clone()),
@@ -1855,6 +1886,7 @@ impl Editor {
                                             } else {
                                                 draft.bindings.remove(&slot);
                                             }
+                                            draft.plan = draft.prepared.model.split_plan(&draft.bindings, Default::default());
                                             draft.preview_dirty = true;
                                             draft.error = None;
                                             ui.ctx().request_repaint();
@@ -1891,15 +1923,18 @@ impl Editor {
                 let rotation = parse_fields(&draft.rotation)?;
                 let mut guard = self.document.lock().expect("editor state");
                 let document = guard.as_mut().context("Open a track first")?;
-                let (_, id) = document.import_object(
+                let (_, ids, _) = document.import_object_groups(
                     &draft.document_id,
                     draft.revision,
                     &draft.prepared,
                     &draft.bindings,
-                    position,
-                    rotation,
+                    Default::default(),
+                    Transform {
+                        position,
+                        rotation_degrees: rotation,
+                    },
                 )?;
-                Ok(id)
+                Ok(ids[0])
             })();
             match result {
                 Ok(id) => {
@@ -2267,7 +2302,13 @@ impl Editor {
                 .objects()
                 .map(|object| {
                     let model = active_drag
-                        .filter(|drag| drag.id == object.id)
+                        .filter(|drag| {
+                            drag.id == object.id
+                                || object.model_group.is_some()
+                                    && document.object(drag.id).is_some_and(|member| {
+                                        member.model_group == object.model_group
+                                    })
+                        })
                         .map_or_else(|| object.model(), |drag| object.model_with(drag.preview));
                     (object.source, model)
                 })

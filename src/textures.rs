@@ -245,18 +245,31 @@ impl TextureCatalog {
         }
     }
 
+    pub fn binding_is_compatible(
+        &self,
+        name: &str,
+        replacements: &Replacements,
+        mask: bool,
+    ) -> bool {
+        name.len() == 4
+            && name.bytes().all(|b| b.is_ascii_graphic())
+            && self.index(name).ok().is_some_and(|index| {
+                mask || !replacements
+                    .get(&index)
+                    .map_or_else(|| self.entries[&index].has_alpha, |pixels| pixels.has_alpha)
+            })
+    }
+
     pub fn opaque_bindings(&self, replacements: &Replacements) -> Vec<&str> {
+        self.import_bindings(replacements, false)
+    }
+
+    pub fn import_bindings(&self, replacements: &Replacements, mask: bool) -> Vec<&str> {
         let mut names: Vec<_> = self
             .entries
-            .iter()
-            .filter(|(index, entry)| {
-                entry.name.len() == 4
-                    && entry.name.bytes().all(|b| b.is_ascii_graphic())
-                    && replacements
-                        .get(index)
-                        .map_or_else(|| !entry.has_alpha, |pixels| !pixels.has_alpha)
-            })
-            .map(|(_, entry)| entry.name.as_str())
+            .values()
+            .filter(|entry| self.binding_is_compatible(&entry.name, replacements, mask))
+            .map(|entry| entry.name.as_str())
             .collect();
         names.sort_unstable();
         names

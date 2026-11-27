@@ -152,6 +152,29 @@ struct ImportObjectRequest {
     model: InspectObjectImportRequest,
 }
 
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct InspectObjectImportPathRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// Local path to a self-contained GLB. Read as the current user.
+    glb_path: std::path::PathBuf,
+    #[serde(default)]
+    texture_bindings: Bindings,
+    #[serde(default)]
+    split: crate::object_import::SplitOptions,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ImportObjectPathRequest {
+    position: Position,
+    #[serde(default)]
+    rotation_degrees: Position,
+    #[serde(flatten)]
+    model: InspectObjectImportPathRequest,
+}
+
 const MAX_BASE64_GLB: usize = MAX_GLB_BYTES.div_ceil(3) * 4;
 const MAX_MCP_BODY: usize = MAX_BASE64_GLB + 64 * 1024;
 
@@ -183,7 +206,62 @@ fn texture_error(error: anyhow::Error, code: &str) -> CallToolResult {
     }))
 }
 
+fn path_import_error(error: anyhow::Error, path: &std::path::Path) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": if error.is::<EditConflict>() { "conflict" } else { "invalid_import" },
+        "message": format!("{error:#}"),
+        "glb_path": path,
+        "max_glb_bytes": crate::object_import::MAX_PATH_GLB_BYTES,
+    }))
+}
+
+fn inspection(document: &Document, prepared: &Prepared, bindings: &Bindings) -> serde_json::Value {
+    let model = &prepared.model;
+    let materials: Vec<_> = model.materials.values().map(|material| json!({
+        "slot": material.slot,
+        "name": material.name,
+        "base_color": material.base_color,
+        "alpha_mode": material.alpha_mode,
+        "alpha_factor": material.alpha_factor,
+        "alpha_cutoff": material.alpha_cutoff,
+        "texture": bindings.get(&material.slot).map_or_else(
+            || material.image.map_or(json!({"source":"base_color"}), |index| json!({"source":"embedded","image":index})),
+            |name| json!({"source":"track","name": name}),
+        ),
+    })).collect();
+    let mut summary = json!({
+        "document_id": Document::context(Some(document)).document_id,
+        "revision": document.revision(),
+        "name": model.name,
+        "dimensions": (model.max - model.min).to_array(),
+        "pivot": [0.0, 0.0, 0.0],
+        "materials": materials,
+        "compatible_textures": document.import_bindings(),
+        "compatible_mask_textures": document.mask_import_bindings(),
+        "diagnostics": model.diagnostics,
+    });
+    let serde_json::Value::Object(fields) = json!(model.summary()) else {
+        unreachable!()
+    };
+    summary.as_object_mut().unwrap().extend(fields);
+    summary
+}
+
 impl EditorTools {
+    fn prepare_path_import(
+        &self,
+        request: &InspectObjectImportPathRequest,
+    ) -> Result<Arc<Prepared>> {
+        {
+            let active = self.document.lock().expect("editor state");
+            active
+                .as_ref()
+                .ok_or(EditConflict)?
+                .check_revision(&request.document_id, request.expected_revision)?;
+        }
+        Ok(Arc::new(Prepared::from_path(&request.glb_path)?))
+    }
+
     fn apply_object_edit(&self, target: ObjectTarget, edit: ObjectEdit) -> CallToolResult {
         let mut document = self.document.lock().expect("editor state");
         let result = (|| {
@@ -403,26 +481,7 @@ impl EditorTools {
             let document = active.as_ref().ok_or(EditConflict)?;
             document.check_document(&document_id)?;
             document.check_import(&prepared, &request.texture_bindings)?;
-            let model = &prepared.model;
-            let materials: Vec<_> = model.materials.values().map(|material| json!({
-                "slot": material.slot,
-                "name": material.name,
-                "base_color": material.base_color,
-                "texture": request.texture_bindings.get(&material.slot).map_or_else(
-                    || material.image.map_or(json!({"source":"base_color"}), |index| json!({"source":"embedded","image":index})),
-                    |name| json!({"source":"track","name": name}),
-                ),
-            })).collect();
-            Ok(json!({
-                "document_id": document_id,
-                "revision": document.revision(),
-                "name": model.name,
-                "dimensions": (model.max - model.min).to_array(),
-                "pivot": [0.0, 0.0, 0.0],
-                "materials": materials,
-                "compatible_textures": document.import_bindings(),
-                "diagnostics": model.diagnostics,
-            }))
+            Ok(inspection(document, &prepared, &request.texture_bindings))
         })();
         match result {
             Ok(result) => CallToolResult::structured(result),
@@ -468,6 +527,71 @@ impl EditorTools {
         match result {
             Ok(result) => CallToolResult::structured(result),
             Err(error) => texture_error(error, "invalid_import"),
+        }
+    }
+
+    #[tool(
+        description = "Inspect a self-contained local GLB with bounds, materials, and a split plan without editing the active track."
+    )]
+    fn inspect_object_import_path(
+        &self,
+        Parameters(request): Parameters<InspectObjectImportPathRequest>,
+    ) -> CallToolResult {
+        let result = (|| {
+            let prepared = self.prepare_path_import(&request)?;
+            let active = self.document.lock().expect("editor state");
+            let document = active.as_ref().ok_or(EditConflict)?;
+            document.check_revision(&request.document_id, request.expected_revision)?;
+            document.check_import(&prepared, &request.texture_bindings)?;
+            let plan = prepared
+                .model
+                .split_plan(&request.texture_bindings, request.split)?;
+            let mut summary = inspection(document, &prepared, &request.texture_bindings);
+            summary["split_plan"] = json!(plan);
+            summary["max_glb_bytes"] = json!(crate::object_import::MAX_PATH_GLB_BYTES);
+            Ok(summary)
+        })();
+        match result {
+            Ok(result) => CallToolResult::structured(result),
+            Err(error) => path_import_error(error, &request.glb_path),
+        }
+    }
+
+    #[tool(
+        description = "Import a self-contained local GLB as decorative assets with automatic splitting and one Undo step."
+    )]
+    fn import_object_path(
+        &self,
+        Parameters(request): Parameters<ImportObjectPathRequest>,
+    ) -> CallToolResult {
+        let model = request.model;
+        let result = (|| {
+            let prepared = self.prepare_path_import(&model)?;
+            let mut active = self.document.lock().expect("editor state");
+            let document = active.as_mut().ok_or(EditConflict)?;
+            let (asset_tags, placement_ids, plan) = document.import_object_groups(
+                &model.document_id,
+                model.expected_revision,
+                &prepared,
+                &model.texture_bindings,
+                model.split,
+                crate::objects::Transform {
+                    position: request.position,
+                    rotation_degrees: request.rotation_degrees,
+                },
+            )?;
+            self.ui.request_repaint();
+            Ok(json!({
+                "asset_tags": asset_tags,
+                "placement_ids": placement_ids,
+                "revision": document.revision(),
+                "split_plan": plan,
+                "diagnostics": prepared.model.diagnostics,
+            }))
+        })();
+        match result {
+            Ok(result) => CallToolResult::structured(result),
+            Err(error) => path_import_error(error, &model.glb_path),
         }
     }
 
@@ -797,6 +921,8 @@ mod tests {
             "move_camera",
             "list_object_textures",
             "replace_track_texture",
+            "inspect_object_import_path",
+            "import_object_path",
             "create_circuit",
             "open_circuit",
             "stage_track",
@@ -932,14 +1058,240 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires installed Porsche Unleashed data and a standalone GLB fixture"]
+    fn path_tools_inspect_import_and_stage_a_split_model() {
+        use crate::{
+            document::{tests::minimal_crp, track_fixture},
+            object_import::tests::{fixture, large_fixture},
+            objects::MeshKey,
+        };
+        use nfs_formats::{crp::Crp, fsh::Fsh, scn::Scene};
+        use std::{fs, path::Path};
+
+        let source = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let path = stage.path().join("model.glb");
+        let files = track_fixture();
+        let scene = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nFirst";
+        let mut document = Document::new(
+            source.path().to_owned(),
+            files.clone(),
+            scene.as_bytes().to_vec(),
+            &Scene::parse(scene).unwrap(),
+        )
+        .unwrap();
+        let crp = minimal_crp();
+        let catalog = crate::textures::test_support::catalog();
+        for (relative, bytes) in [
+            (&files.geometry, crp.as_slice()),
+            (&files.fsh, catalog.source()),
+            (&files.camera_scene, scene.as_bytes()),
+            (files.object_scene.as_ref().unwrap(), b""),
+        ] {
+            let resource = source.path().join(relative);
+            fs::create_dir_all(resource.parent().unwrap()).unwrap();
+            fs::write(resource, bytes).unwrap();
+        }
+        document.load_objects(Vec::new(), Some(Vec::new()), crp);
+        document.load_textures(catalog);
+        let active = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(active.clone(), Default::default(), None).unwrap();
+        let call = connect_with_timeout(&endpoint, Duration::from_secs(60));
+        let tool = |id, name, arguments| {
+            call(id, "tools/call", json!({"name":name,"arguments":arguments}))["result"]["structuredContent"].clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}));
+        let request =
+            json!({"document_id":context["document_id"],"expected_revision":0,"glb_path":path});
+        let missing = tool(3, "inspect_object_import_path", request.clone());
+        assert_eq!(missing["code"], "invalid_import", "{missing:#}");
+        assert_eq!(missing["glb_path"], request["glb_path"]);
+        assert_eq!(
+            missing["max_glb_bytes"],
+            crate::object_import::MAX_PATH_GLB_BYTES
+        );
+        fs::write(
+            &path,
+            fixture(|doc, _| doc["materials"][0]["alphaMode"] = json!("BLEND")),
+        )
+        .unwrap();
+        let rejected = tool(4, "inspect_object_import_path", request.clone());
+        assert!(
+            rejected["message"]
+                .as_str()
+                .unwrap()
+                .contains("Alpha-blend (BLEND) materials are unsupported")
+        );
+        fs::write(&path, large_fixture(6, 16_000)).unwrap();
+        let inspected = tool(5, "inspect_object_import_path", request.clone());
+        let prepared = Prepared::from_path(&path).unwrap();
+        for (key, expected) in json!(prepared.model.summary()).as_object().unwrap() {
+            assert_eq!(&inspected[key], expected, "{key}");
+        }
+        assert_eq!(inspected["revision"], 0);
+        assert_eq!(inspected["materials"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            inspected["split_plan"]["groups"].as_array().unwrap().len(),
+            2
+        );
+        let mut request = request;
+        request["position"] = json!([12, 4, 9]);
+        request["rotation_degrees"] = json!([0, 90, 0]);
+        request["split"] = json!({"max_groups":1});
+        assert_eq!(
+            tool(6, "import_object_path", request.clone())["code"],
+            "invalid_import"
+        );
+        assert_eq!(tool(7, "list_objects", json!({}))["objects"], json!([]));
+        assert!(!active.lock().unwrap().as_ref().unwrap().can_undo());
+        request["split"] = json!({"max_groups":2});
+        let imported = tool(8, "import_object_path", request.clone());
+        assert_eq!(imported["revision"], 1, "{imported:#}");
+        assert_eq!(imported["split_plan"], inspected["split_plan"]);
+        assert_eq!(tool(9, "import_object_path", request)["code"], "conflict");
+        let tags: Vec<u32> = serde_json::from_value(imported["asset_tags"].clone()).unwrap();
+        let ids: Vec<usize> = serde_json::from_value(imported["placement_ids"].clone()).unwrap();
+        assert_eq!(ids.len(), 2);
+        let listing = tool(10, "list_objects", json!({}));
+        for (&tag, &id) in tags.iter().zip(&ids) {
+            assert!(
+                listing["objects"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|object| object["id"] == id
+                        && object["source"]["scn"] == tag
+                        && object["model_group"] == ids[0])
+            );
+            let textures = tool(
+                11,
+                "list_object_textures",
+                json!({"document_id":context["document_id"],"object_id":id}),
+            );
+            assert_eq!(textures["textures"][0]["name"], "i000");
+        }
+        fs::remove_file(&path).unwrap();
+        let asset_details = {
+            let mut state = active.lock().unwrap();
+            let doc = state.as_mut().unwrap();
+            doc.undo();
+            assert_eq!(doc.objects().count(), 0);
+            assert!(doc.imports().is_empty());
+            doc.redo();
+            assert!(
+                ids.iter()
+                    .zip(&tags)
+                    .all(|(&id, &tag)| doc.object(id).unwrap().source == MeshKey::Scn(tag))
+            );
+            let first = doc.object(ids[0]).unwrap().transform;
+            doc.edit_object(ids[1], ObjectEdit::Move([60.0, 4.0, 9.0]))
+                .unwrap();
+            doc.edit_object(ids[1], ObjectEdit::Rotate([30.0, 0.0, 0.0]))
+                .unwrap();
+            assert!(
+                doc.objects()
+                    .all(|object| object.transform.position == [60.0, 4.0, 9.0]
+                        && object.transform.rotation_degrees == [30.0, 0.0, 0.0])
+            );
+            doc.undo();
+            assert!(
+                doc.objects()
+                    .all(|object| object.transform.rotation_degrees == first.rotation_degrees)
+            );
+            doc.undo();
+            assert!(doc.objects().all(|object| object.transform == first));
+            doc.imports().to_vec()
+        };
+        let latest = tool(13, "get_editor_context", json!({}));
+        let staged = tool(
+            14,
+            "stage_track",
+            json!({"document_id":latest["document_id"],"expected_revision":latest["revision"],"staging_directory":stage.path()}),
+        );
+        let snapshot = Path::new(
+            staged["package"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{staged:#}")),
+        );
+        let mut objects = Vec::new();
+        crate::objects::read_scn(
+            &fs::read(snapshot.join(files.object_scene.unwrap())).unwrap(),
+            &mut objects,
+        )
+        .unwrap();
+        assert_eq!(objects.len(), ids.len());
+        assert!(
+            objects
+                .iter()
+                .zip(&tags)
+                .all(|(object, &tag)| object.model_group.is_none()
+                    && object.source == MeshKey::Scn(tag)
+                    && object.transform.position == [12.0, 4.0, 9.0])
+        );
+        let data = fs::read(snapshot.join(files.geometry)).unwrap();
+        let crp = Crp::parse(&data).unwrap();
+        let materials = crp.materials(&data).unwrap();
+        for (article, expected) in crp
+            .articles(&data)
+            .unwrap()
+            .iter()
+            .skip(1)
+            .zip(asset_details)
+        {
+            let geometry = crp.article_geometry(&data, article).unwrap();
+            assert_eq!(geometry.primitives.len(), expected.parts().len());
+            for (primitive, part) in geometry.primitives.iter().zip(expected.parts()) {
+                assert_eq!(primitive.vertex_indices, part.indices);
+                assert!(
+                    primitive
+                        .uvs
+                        .iter()
+                        .zip(&part.vertices)
+                        .all(|(a, b)| *a == b.uv)
+                );
+                assert!(
+                    primitive
+                        .positions
+                        .iter()
+                        .zip(&part.vertices)
+                        .all(|(a, b)| *a == b.position.to_array())
+                );
+                let material = &materials[usize::from(primitive.material)];
+                assert_eq!(material.texture, *b"i000");
+                assert_eq!(material.address, [0, 1]);
+                assert_eq!(
+                    primitive.colors[0],
+                    expected.materials[&part.material].color
+                );
+            }
+        }
+        let data = fs::read(snapshot.join(files.fsh)).unwrap();
+        let fsh = Fsh::parse(&data).unwrap();
+        let mut entries = fsh
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| entry.name == "i000");
+        let (index, _) = entries.next().unwrap();
+        assert!(entries.next().is_none());
+        assert_eq!(
+            &fsh.decode_levels(&data, index, 1).unwrap()[0].rgba[..4],
+            [24, 64, 128, 255]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed Porsche Unleashed data; writes to temporary staging only"]
     fn circuit_package_created_through_mcp() {
-        use crate::import::Installation;
+        use crate::{
+            import::{Installation, SurfaceMaterial},
+            object_import::tests::{fixture, large_fixture, with_texture},
+        };
+        use std::fs;
         let root = PathBuf::from(std::env::var_os("TRACK_EDITOR_TEST_INSTALLATION").unwrap());
         let stage = tempfile::tempdir().unwrap();
         let active = Arc::new(Mutex::new(None));
         let endpoint = Endpoint::start(active.clone(), Default::default(), None).unwrap();
-        let call = connect(&endpoint);
+        let call = connect_with_timeout(&endpoint, Duration::from_secs(60));
         let tool = |id, name, arguments| {
             call(
                 id,
@@ -1026,13 +1378,37 @@ mod tests {
         let missing = tool(6, "stage_track", stage_arguments.clone());
         assert_eq!(missing["isError"], true);
         assert_eq!(std::fs::read_dir(stage.path()).unwrap().count(), 1);
-        let glb = std::fs::read(std::env::var_os("TRACK_EDITOR_TEST_GLB").unwrap()).unwrap();
-        let imported = tool(
-            7,
-            "import_object",
+        let large_path = stage.path().join("large.glb");
+        fs::write(&large_path, large_fixture(6, 16_000)).unwrap();
+        let large = tool(
+            15,
+            "import_object_path",
             json!({
                 "document_id": context["document_id"], "expected_revision": revised["structuredContent"]["revision"],
-                "position": [120.0, 0.0, 3.0], "glb_base64": STANDARD.encode(glb)
+                "position": [120.0, 0.0, 3.0], "glb_path": large_path
+            }),
+        );
+        assert_ne!(large["isError"], true, "{large:#}");
+        assert_eq!(
+            large["structuredContent"]["placement_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        let glb = stage.path().join("visual.glb");
+        let bytes = fixture(|doc, bin| {
+            with_texture(doc, bin, 3, [48, 112, 88, 0]);
+            doc["materials"][0]["alphaMode"] = json!("MASK");
+        });
+        fs::write(&glb, bytes).unwrap();
+        let imported = tool(
+            7,
+            "import_object_path",
+            json!({
+                "document_id": context["document_id"], "expected_revision": large["structuredContent"]["revision"],
+                "position": [120.0, 0.0, 3.0], "glb_path": glb
             }),
         );
         assert_ne!(imported["isError"], true, "{imported:#}");
@@ -1054,6 +1430,62 @@ mod tests {
         )
         .unwrap();
         let raw_geometry = staged_asset.build_geometry().unwrap();
+        let before_materials = assets.materials().unwrap();
+        let before_methods = assets.crp.render_methods(&assets.crp_data).unwrap();
+        let template = before_materials
+            .iter()
+            .find(|material| {
+                material.class == 4
+                    && matches!(
+                        material.render_method.as_str(),
+                        "Normal" | "FullAmbient" | "NormMatState"
+                    )
+                    && material.texture.iter().all(u8::is_ascii_graphic)
+                    && nfs_assets::track::render_states(&before_methods, material)
+                        .is_some_and(|states| states[1] == 2 && states[2] == 0 && states[4] == 0)
+            })
+            .unwrap();
+        let methods = staged_asset
+            .crp
+            .render_methods(&staged_asset.crp_data)
+            .unwrap();
+        let staged_materials = staged_asset.materials().unwrap();
+        let (index, cutout) = staged_materials
+            .iter()
+            .enumerate()
+            .find(|(_, material)| material.texture == *b"i001")
+            .unwrap();
+        assert_eq!(cutout.flags, template.flags & !0xf);
+        assert_eq!(cutout.address, [0, 1]);
+        assert_eq!(
+            nfs_assets::track::render_states(&methods, cutout),
+            nfs_assets::track::render_states(&before_methods, template)
+        );
+        assert!(
+            raw_geometry
+                .world
+                .iter()
+                .flat_map(|article| article.meshes())
+                .any(|mesh| usize::from(mesh.material) == index)
+        );
+        assert_eq!(
+            raw_geometry
+                .world
+                .iter()
+                .flat_map(|article| article.meshes())
+                .filter(|mesh| staged_materials[usize::from(mesh.material)].texture == *b"i000")
+                .map(|mesh| mesh.mesh.indices.len() / 3)
+                .sum::<usize>(),
+            96_000,
+        );
+        let texture = staged_asset
+            .textures
+            .iter()
+            .find(|image| image.name == "i001")
+            .unwrap();
+        assert!(texture.has_alpha);
+        assert_eq!(texture.mips[0][3], 0);
+        assert_eq!(texture.mips[0][7], 255);
         assert!(
             raw_geometry
                 .world
@@ -1082,8 +1514,18 @@ mod tests {
             surface,
             staged_collision.find_patch_height(glam::Vec3::new(119.5, 1.0, 3.0))
         );
+        for point in centerline {
+            let point = glam::Vec3::from_array(point) + glam::Vec3::Y;
+            assert_eq!(
+                collision.find_patch_height(point),
+                staged_collision.find_patch_height(point)
+            );
+        }
         let reopened = Installation::discover(staged).unwrap().load(&id).unwrap();
         assert!(!reopened.geometry.world.is_empty());
+        assert!(
+            matches!(reopened.materials[index], SurfaceMaterial::Textured(surface) if surface.blend && surface.address == [0, 1])
+        );
         assert!(
             reopened
                 .objects
@@ -1094,6 +1536,9 @@ mod tests {
             circuit::marker(&id),
             circuit::line_path(&id, false),
             circuit::line_path(&id, true),
+            PathBuf::from("GameData/Track/test_circuit.edg"),
+            PathBuf::from("GameData/Track/test_circuit_fstart.scn"),
+            PathBuf::from("GameData/Track/test_circuit_bstart.scn"),
             std::path::PathBuf::from(circuit::TRACK_TABLE),
             circuit::sky_path(&id, "fsh"),
         ] {

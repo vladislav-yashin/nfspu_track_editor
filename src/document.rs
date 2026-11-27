@@ -58,9 +58,14 @@ enum Edit {
         after: Option<Arc<TexturePixels>>,
     },
     Import {
-        asset: Arc<Asset>,
+        assets: Vec<Arc<Asset>>,
         first_texture: usize,
-        id: usize,
+        first_placement: usize,
+    },
+    GroupTransform {
+        ids: Vec<usize>,
+        before: Transform,
+        after: Transform,
     },
 }
 
@@ -288,12 +293,21 @@ impl Document {
         })
     }
 
+    pub fn mask_import_bindings(&self) -> Vec<&str> {
+        self.textures.as_ref().map_or_else(Vec::new, |catalog| {
+            catalog.import_bindings(&self.replacements, true)
+        })
+    }
+
     pub fn check_import(&self, prepared: &Prepared, bindings: &Bindings) -> Result<()> {
         ensure!(
             self.can_import_objects(),
             "Open an editable forward scene with track textures"
         );
-        crate::crp_export::check_import_profile(&self.track_geometry)?;
+        crate::crp_export::check_import_profile(
+            &self.track_geometry,
+            prepared.model.materials.values().map(|m| m.alpha_mode),
+        )?;
         prepared.texture_names(
             bindings,
             self.textures.as_ref().unwrap(),
@@ -337,31 +351,82 @@ impl Document {
         self.check_revision(document_id, revision)?;
         self.check_import(prepared, bindings)?;
         let transform = placement_transform(position, rotation_degrees)?;
-        let catalog = self.textures.as_ref().unwrap();
-        let mut names = self.import_texture_names()?;
-        let texture_count: usize = self.imports.iter().map(|asset| asset.textures.len()).sum();
-        let tags = crate::crp_export::asset_tags(&self.track_geometry)?;
-        let tag = object_import::allocate_name(b'I', |name| {
-            let tag = u32::from_le_bytes(name);
-            tags.contains(&tag)
-                || self.assets.iter().any(|asset| asset.tag == tag)
-                || self
-                    .objects
-                    .iter()
-                    .any(|object| object.source == MeshKey::Scn(tag))
-        })?;
-        let asset = Arc::new(prepared.assign(tag, bindings, &mut names)?);
-        let first_texture = catalog.source_count() + texture_count;
+        let tag = self.import_tags(1)?[0];
+        let asset = prepared.assign(tag, bindings, &mut self.import_texture_names()?)?;
+        let ids = self.commit_import(vec![asset], transform)?;
+        Ok((self.assets.last().unwrap(), ids[0]))
+    }
+
+    pub fn import_object_groups(
+        &mut self,
+        document_id: &str,
+        revision: u64,
+        prepared: &Arc<Prepared>,
+        bindings: &Bindings,
+        options: object_import::SplitOptions,
+        transform: Transform,
+    ) -> Result<(Vec<u32>, Vec<usize>, object_import::SplitPlan)> {
+        self.check_revision(document_id, revision)?;
+        let transform = placement_transform(transform.position, transform.rotation_degrees)?;
+        self.check_import(prepared, bindings)?;
+        let plan = prepared.model.split_plan(bindings, options)?;
+        let tags = self.import_tags(plan.groups.len())?;
+        let assets = prepared.assign_groups(
+            &plan,
+            tags.iter().copied(),
+            bindings,
+            &mut self.import_texture_names()?,
+        )?;
+        let ids = self.commit_import(assets, transform)?;
+        Ok((
+            tags.into_iter().map(u32::from_le_bytes).collect(),
+            ids,
+            plan,
+        ))
+    }
+
+    fn import_tags(&self, count: usize) -> Result<Vec<[u8; 4]>> {
+        let mut tags = crate::crp_export::asset_tags(&self.track_geometry)?;
+        tags.extend(self.assets.iter().map(|asset| asset.tag));
+        tags.extend(
+            self.objects
+                .iter()
+                .filter_map(|object| match object.source {
+                    MeshKey::Scn(tag) => Some(tag),
+                    MeshKey::Crp(_) => None,
+                }),
+        );
+        (0..count)
+            .map(|_| {
+                let tag = object_import::allocate_name(b'I', |name| {
+                    tags.contains(&u32::from_le_bytes(name))
+                })?;
+                tags.insert(u32::from_le_bytes(tag));
+                Ok(tag)
+            })
+            .collect()
+    }
+
+    fn commit_import(&mut self, assets: Vec<Asset>, transform: Transform) -> Result<Vec<usize>> {
+        let assets: Vec<_> = assets.into_iter().map(Arc::new).collect();
         let mut imports = self.imports.clone();
-        imports.push(asset.clone());
+        imports.extend(assets.iter().cloned());
         crate::crp_export::append_assets(&self.track_geometry, &imports)?;
-        let id = self.push_placement(&asset.library, transform);
+        let texture_count: usize = self.imports.iter().map(|asset| asset.textures.len()).sum();
+        let first_texture = self.textures.as_ref().unwrap().source_count() + texture_count;
+        let first_placement = self.objects.len();
+        let group = (assets.len() > 1).then_some(first_placement);
+        for asset in &assets {
+            let id = self.push_placement(&asset.library, transform);
+            self.objects[id].model_group = group;
+        }
+        let ids = (first_placement..self.objects.len()).collect();
         self.commit(Edit::Import {
-            asset,
+            assets,
             first_texture,
-            id,
+            first_placement,
         });
-        Ok((self.assets.last().unwrap(), id))
+        Ok(ids)
     }
 
     pub fn can_create_objects(&self) -> bool {
@@ -481,11 +546,21 @@ impl Document {
         };
         let changed = Some(before) != after;
         if changed {
-            self.commit(Edit::Object {
-                id,
-                before: Some(before),
-                after,
-            });
+            let edit = if let (Some(group), Some(after)) = (object.model_group, after) {
+                let ids = self
+                    .objects()
+                    .filter(|member| member.model_group == Some(group))
+                    .map(|member| member.id)
+                    .collect();
+                Edit::GroupTransform { ids, before, after }
+            } else {
+                Edit::Object {
+                    id,
+                    before: Some(before),
+                    after,
+                }
+            };
+            self.commit(edit);
         }
         Ok(ObjectEditResult {
             revision: self.revision,
@@ -668,25 +743,41 @@ impl Document {
                     self.replacements.remove(&index);
                 }
             }
+            Edit::GroupTransform {
+                ref ids,
+                before,
+                after,
+            } => {
+                for &id in ids {
+                    self.objects[id].transform = if forward { after } else { before };
+                }
+            }
             Edit::Import {
-                ref asset,
-                first_texture,
-                id,
+                ref assets,
+                mut first_texture,
+                first_placement,
             } => {
                 let catalog = self
                     .textures
                     .as_mut()
                     .expect("Imported asset has a texture archive");
                 if forward {
-                    self.assets.push(asset.library.clone());
-                    catalog.register_asset(asset, first_texture);
-                    self.imports.push(asset.clone());
+                    for asset in assets {
+                        self.assets.push(asset.library.clone());
+                        catalog.register_asset(asset, first_texture);
+                        first_texture += asset.textures.len();
+                        self.imports.push(asset.clone());
+                    }
                 } else {
-                    self.assets.pop();
-                    catalog.unregister_asset(asset);
-                    self.imports.pop();
+                    for asset in assets.iter().rev() {
+                        self.assets.pop();
+                        catalog.unregister_asset(asset);
+                        self.imports.pop();
+                    }
                 }
-                self.objects[id].deleted = !forward;
+                for object in &mut self.objects[first_placement..first_placement + assets.len()] {
+                    object.deleted = !forward;
+                }
                 self.import_generation += 1;
             }
         }
@@ -1254,7 +1345,7 @@ pub fn track_fixture() -> TrackFiles {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const SOURCE: &str = "CAMERA_ELEMENT 4\r\n\t1.000  2\t3.00\r\n1 0 0 0 1 0 0 0 1\r\nFirst\r\n\r\nTRIGGER_ELEMENT 5\r\n4 5 6\r\n1 0 0 0 1 0 0 0 1\r\n\r\nCAMERA_ELEMENT 4\r\n7 8 9\r\n1 0 0 0 1 0 0 0 1\r\nSecond";
@@ -1276,7 +1367,7 @@ mod tests {
         path
     }
 
-    fn minimal_crp() -> Vec<u8> {
+    pub(crate) fn minimal_crp() -> Vec<u8> {
         fn level(tag: &[u8; 4], a: u32, b: u32, c: u32) -> [u8; 16] {
             let mut entry = [0; 16];
             entry[..4].copy_from_slice(tag);

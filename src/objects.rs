@@ -49,6 +49,8 @@ pub struct Object {
     pub id: usize,
     pub name: String,
     pub source: MeshKey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_group: Option<usize>,
     #[serde(flatten)]
     pub transform: Transform,
     #[serde(skip)]
@@ -87,6 +89,7 @@ impl Object {
             id,
             name,
             source: MeshKey::Scn(tag),
+            model_group: None,
             transform,
             deleted: false,
             created: true,
@@ -220,6 +223,7 @@ pub fn read_scn(source: &[u8], objects: &mut Vec<Object>) -> Result<()> {
                 String::from_utf8_lossy(&tag.to_le_bytes())
             ),
             source: MeshKey::Scn(tag),
+            model_group: None,
             transform: original,
             deleted: false,
             created: false,
@@ -279,6 +283,7 @@ pub fn read_crp(
                 mesh.name.clone()
             },
             source: MeshKey::Crp(mesh.index),
+            model_group: None,
             transform: original,
             deleted: false,
             created: false,

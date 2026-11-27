@@ -6,7 +6,7 @@ use nfs_formats::{
 };
 
 use crate::{
-    object_import::Asset,
+    object_import::{AlphaMode, Asset},
     objects::{MeshKey, Object},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -512,10 +512,48 @@ fn article_bases(crp: &Crp, source: &[u8]) -> Result<Vec<Base>> {
         .collect()
 }
 
-pub fn check_import_profile(original: &[u8]) -> Result<()> {
+pub fn check_import_profile(
+    original: &[u8],
+    modes: impl IntoIterator<Item = AlphaMode>,
+) -> Result<()> {
     let source = maybe_decompress(original)?;
     let crp = Crp::parse(&source)?;
-    opaque_material_index(&crp.materials(&source)?).map(|_| ())
+    let materials = crp.materials(&source)?;
+    let modes: BTreeSet<_> = modes.into_iter().collect();
+    import_material_templates(&crp, &source, &materials, modes)?;
+    Ok(())
+}
+
+fn import_material_templates(
+    crp: &Crp,
+    source: &[u8],
+    materials: &[Material],
+    modes: BTreeSet<AlphaMode>,
+) -> Result<BTreeMap<AlphaMode, usize>> {
+    let mut templates = BTreeMap::new();
+    if modes.contains(&AlphaMode::Opaque) {
+        templates.insert(AlphaMode::Opaque, opaque_material_index(materials)?);
+    }
+    if modes.contains(&AlphaMode::Mask) {
+        let methods = crp.render_methods(source)?;
+        // The track renderer enables alpha testing for these texture passes.
+        // Exclude shadow-biased and multi-pass sorting profiles.
+        let index = materials
+            .iter()
+            .position(|material| {
+                material.class == 4
+                    && matches!(
+                        material.render_method.as_str(),
+                        "Normal" | "FullAmbient" | "NormMatState"
+                    )
+                    && material.texture.iter().all(u8::is_ascii_graphic)
+                    && nfs_assets::track::render_states(&methods, material)
+                        .is_some_and(|states| states[1] == 2 && states[2] == 0 && states[4] == 0)
+            })
+            .context("Track has no compatible cutout material")?;
+        templates.insert(AlphaMode::Mask, index);
+    }
+    Ok(templates)
 }
 
 fn opaque_material_index(materials: &[Material]) -> Result<usize> {
@@ -623,14 +661,17 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
     let crp = Crp::parse(&source)?;
     let articles = crp.articles(&source)?;
     let materials = crp.materials(&source)?;
-    let template_index = opaque_material_index(&materials)?;
-    let material_entry = crp
+    let modes = assets
+        .iter()
+        .map(AsRef::as_ref)
+        .flat_map(|asset| asset.materials.values().map(|material| material.alpha_mode))
+        .collect();
+    let templates = import_material_templates(&crp, &source, &materials, modes)?;
+    let material_entries: Vec<_> = crp
         .material_entries
         .iter()
-        .filter(|e| e.is_part(tags::MT))
-        .nth(template_index)
-        .unwrap();
-    let material_template = crp.entry_data(&source, material_entry)?;
+        .filter(|entry| entry.is_part(tags::MT))
+        .collect();
 
     let mut new_parts = Vec::new();
     let mut new_materials = Vec::new();
@@ -641,7 +682,9 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
             let index =
                 u16::try_from(offset + indices.len()).context("Track material table is full")?;
             indices.insert(slot, index);
-            let mut data = material_template.to_vec();
+            let template_index = templates[&material.alpha_mode];
+            let material_entry = material_entries[template_index];
+            let mut data = crp.entry_data(&source, material_entry)?.to_vec();
             write_u32(&mut data, 0, materials[template_index].flags & !0xF);
             data[40..44].copy_from_slice(&material.texture);
             write_u32(&mut data, 68, material.address[0]);
@@ -756,16 +799,22 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
         ensure!(
             base.tag_u32() == asset.library.tag
                 && base.flags & 0x8040 == 0x8040
-                && geometry.primitives.len() == asset.prepared.model.parts.len()
+                && geometry.primitives.len() == asset.parts().len()
                 && geometry
                     .primitives
                     .iter()
-                    .zip(&asset.prepared.model.parts)
+                    .zip(asset.parts())
                     .all(|(p, expected)| {
                         staged_materials
                             .get(usize::from(p.material))
                             .is_some_and(|m| {
-                                m.texture == asset.materials[&expected.material].texture
+                                let assigned = &asset.materials[&expected.material];
+                                let template = &materials[templates[&assigned.alpha_mode]];
+                                let flags = template.flags & !0xF;
+                                m.texture == assigned.texture
+                                    && m.address == assigned.address
+                                    && m.flags == flags
+                                    && m.render_method == template.render_method
                             })
                             && p.vertex_indices == expected.indices
                             && p.positions.len() == expected.vertices.len()
@@ -778,16 +827,17 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
 
 fn build_parts(asset: &Asset, material_index: impl Fn(usize) -> u16) -> Result<Vec<NewPart>> {
     let geometry = asset.geometry(material_index);
-    let model = &asset.prepared.model;
+    let min = Vec3::from(asset.bounds.min);
+    let max = Vec3::from(asset.bounds.max);
     let mut base = vec![0; 112];
     write_u32(&mut base, 0, IMPORTED_BASE_FLAGS);
     write_u32(&mut base, 12, 1);
     write_u32(&mut base, 16, 1);
-    write_floats(&mut base, 20, model.min.to_array())?;
-    write_floats(&mut base, 32, model.max.to_array())?;
-    let centre = (model.min + model.max) * 0.5;
+    write_floats(&mut base, 20, asset.bounds.min)?;
+    write_floats(&mut base, 32, asset.bounds.max)?;
+    let centre = (min + max) * 0.5;
     write_floats(&mut base, 44, centre.to_array())?;
-    write_floats(&mut base, 56, [1.0, model.max.distance(centre), 1.0])?;
+    write_floats(&mut base, 56, [1.0, max.distance(centre), 1.0])?;
     write_u32(&mut base, 68, asset.library.tag);
     write_u32(&mut base, 100, 1);
     base[106..108].copy_from_slice(&0x0fffu16.to_le_bytes());
