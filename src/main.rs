@@ -16,6 +16,7 @@ mod object_import;
 mod objects;
 mod settings;
 mod textures;
+mod validation;
 mod viewport;
 
 use anyhow::{Context, Result};

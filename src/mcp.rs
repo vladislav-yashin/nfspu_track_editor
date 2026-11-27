@@ -81,6 +81,29 @@ struct StageCircuitRequest {
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+struct ValidatePackageRequest {
+    /// Prepared package to validate. Omit to validate the active document's staged output.
+    package: Option<PathBuf>,
+    /// Folder used for the active document's scratch output when `package` is omitted.
+    staging_directory: Option<PathBuf>,
+    document_id: Option<String>,
+    expected_revision: Option<u64>,
+    /// Number of racers whose start grid is checked.
+    racer_count: Option<usize>,
+    #[serde(default)]
+    registration_targets: Vec<crate::circuit_registration::Target>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ValidateRegistrationRequest {
+    track_id: String,
+    #[serde(default)]
+    registration_targets: Vec<crate::circuit_registration::Target>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct GameplayTarget {
     document_id: String,
     expected_revision: u64,
@@ -266,6 +289,17 @@ fn texture_error(error: anyhow::Error, code: &str) -> CallToolResult {
 }
 
 fn gameplay_error(error: anyhow::Error, code: &str) -> CallToolResult {
+    if let Some(failed) = error.downcast_ref::<crate::validation::ValidationFailed>() {
+        return CallToolResult::structured_error(json!({
+            "code": "validation_failed",
+            "message": failed.to_string(),
+            "package": failed.package,
+            "publishable": false,
+            "diagnostics": failed.report.diagnostics,
+            "error_count": failed.report.error_count,
+            "warning_count": failed.report.warning_count,
+        }));
+    }
     if let Some(error) = error.downcast_ref::<GameplayError>() {
         return CallToolResult::structured_error(json!(error));
     }
@@ -423,7 +457,7 @@ impl EditorTools {
                 &request.registration_targets,
             )?;
             let registration = crate::circuit_registration::registrations(&path)?;
-            Ok(json!({ "package": path, "track_id": request.circuit.id, "track_resources": "GameData/Track", "registration": registration, "direction": request.circuit.gameplay.direction.unwrap_or_default() }))
+            Ok(json!({ "package": path, "track_id": request.circuit.id, "track_resources": "GameData/Track", "registration": registration, "direction": request.circuit.gameplay.direction.unwrap_or_default(), "validation": crate::validation::read_report(&path).map(|report| report.summary()) }))
         })
         .await
         .context("Circuit generator stopped")
@@ -477,7 +511,7 @@ impl EditorTools {
             doc.check_revision(&request.document_id, request.expected_revision)?;
             let path = doc.stage_track_for(&request.staging_directory, &request.registration_targets)?;
             let registration = crate::circuit_registration::registrations(&path)?;
-            Ok(json!({ "package": path, "track_id": doc.track_id(), "revision": doc.revision(), "track_resources": "GameData/Track", "registration": registration }))
+            Ok(json!({ "package": path, "track_id": doc.track_id(), "revision": doc.revision(), "track_resources": "GameData/Track", "registration": registration, "validation": crate::validation::read_report(&path).map(|report| report.summary()) }))
         })
         .await
         .context("Staging stopped")
@@ -485,6 +519,103 @@ impl EditorTools {
         match result {
             Ok(result) => CallToolResult::structured(result),
             Err(error) => gameplay_error(error, "cannot_stage_track"),
+        }
+    }
+
+    #[tool(
+        description = "Validate a prepared circuit package or the active document's staged output. Returns every diagnostic, the publishable state, and the package location."
+    )]
+    async fn validate_track_package(
+        &self,
+        Parameters(request): Parameters<ValidatePackageRequest>,
+    ) -> CallToolResult {
+        let document = self.document.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let racer_count = request
+                .racer_count
+                .unwrap_or(crate::validation::DEFAULT_RACER_COUNT);
+            if let Some(package) = request.package {
+                let (_, id) = circuit::open_package(&package)?;
+                let circuit = Circuit::read(&package.join(circuit::marker(&id)))?;
+                let slices = circuit.slices()?;
+                let prepared = circuit.prepare_gameplay()?;
+                let report = crate::validation::validate(&crate::validation::PackageInput {
+                    root: &package,
+                    track_id: &id,
+                    circuit: Some(&circuit),
+                    slices: &slices,
+                    gameplay: Some(&circuit.gameplay),
+                    prepared: Some(&prepared),
+                    source_installation: None,
+                    source_track_id: None,
+                    primary_target: None,
+                    targets: &request.registration_targets,
+                    racer_count,
+                    collision: None,
+                    visual: None,
+                });
+                return Ok((report, package));
+            }
+            let staging = request
+                .staging_directory
+                .context("Provide a package or a staging_directory")?;
+            let mut active = document.lock().expect("editor state");
+            let doc = active.as_mut().ok_or(EditConflict)?;
+            if let (Some(id), Some(revision)) =
+                (request.document_id.as_deref(), request.expected_revision)
+            {
+                doc.check_revision(id, revision)?;
+            }
+            doc.validate_staged_for(&staging, &request.registration_targets, racer_count)
+        })
+        .await
+        .context("Validation stopped")
+        .and_then(|result| result);
+        match result {
+            Ok((report, package)) => {
+                let payload = json!({
+                    "code": if report.publishable { "valid" } else { "validation_failed" },
+                    "package": package,
+                    "publishable": report.publishable,
+                    "error_count": report.error_count,
+                    "warning_count": report.warning_count,
+                    "summary": report.summary(),
+                    "diagnostics": report.diagnostics,
+                });
+                if report.publishable {
+                    CallToolResult::structured(payload)
+                } else {
+                    CallToolResult::structured_error(payload)
+                }
+            }
+            Err(error) => gameplay_error(error, "cannot_validate_package"),
+        }
+    }
+
+    #[tool(
+        description = "Check track ID, catalogue ID, display name, locale, and saved-record compatibility for registration targets without writing files."
+    )]
+    fn validate_registration_targets(
+        &self,
+        Parameters(request): Parameters<ValidateRegistrationRequest>,
+    ) -> CallToolResult {
+        let report = crate::validation::validate_registration_targets(
+            &request.track_id,
+            &request.registration_targets,
+        );
+        let payload = json!({
+            "code": if report.publishable { "compatible" } else { "validation_failed" },
+            "track_id": request.track_id,
+            "compatible": report.publishable,
+            "error_count": report.error_count,
+            "warning_count": report.warning_count,
+            "summary": report.summary(),
+            "diagnostics": report.diagnostics,
+        });
+        if report.publishable {
+            CallToolResult::structured(payload)
+        } else {
+            CallToolResult::structured_error(payload)
         }
     }
 
@@ -2618,5 +2749,61 @@ mod tests {
         assert_eq!(document.save_changes().saved, [path.as_path()]);
         assert_eq!(fs::read(path).unwrap(), original);
         assert_eq!(fs::read(original_path).unwrap(), original);
+    }
+
+    #[test]
+    fn registration_validation_tool_reports_diagnostics_without_writing() {
+        use nfs_formats::career::TRACK_RECORD_SIZE;
+        use std::{fs, path::Path};
+
+        let root = tempfile::tempdir().unwrap();
+        let installation = root.path().join("install");
+        let save = root.path().join("save");
+        fs::create_dir_all(installation.join("FEData/Data")).unwrap();
+        fs::create_dir_all(&save).unwrap();
+        let mut catalogue = vec![0; TRACK_RECORD_SIZE];
+        catalogue[0..4].copy_from_slice(&1u32.to_le_bytes());
+        catalogue[8..13].copy_from_slice(b"stock");
+        fs::write(
+            installation.join(crate::circuit_registration::CATALOGUE),
+            &catalogue,
+        )
+        .unwrap();
+        let mut saved = catalogue.clone();
+        saved[0..4].copy_from_slice(&42u32.to_le_bytes());
+        let saved_path = save.join("nfs5.trk");
+        fs::write(&saved_path, &saved).unwrap();
+
+        let active: SharedDocument = Arc::new(Mutex::new(None));
+        let endpoint = Endpoint::start(active, Default::default(), None).unwrap();
+        let call = connect_with_timeout(&endpoint, Duration::from_secs(60));
+        let tool = |id, name, arguments| {
+            call(id, "tools/call", json!({"name":name,"arguments":arguments}))["result"]
+                ["structuredContent"]
+                .clone()
+        };
+        let output = tool(
+            2,
+            "validate_registration_targets",
+            json!({
+                "track_id": "new_track",
+                "registration_targets": [{
+                    "installation": installation,
+                    "save_directory": save,
+                }],
+            }),
+        );
+        assert_eq!(output["code"], "validation_failed", "{output:#}");
+        assert_eq!(output["compatible"], false);
+        assert!(
+            output["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["code"] == "saved_records_mismatch"),
+            "{output:#}"
+        );
+        assert_eq!(fs::read(&saved_path).unwrap(), saved);
+        assert!(Path::new(&saved_path).is_file());
     }
 }

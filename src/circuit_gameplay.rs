@@ -23,10 +23,10 @@ pub enum Direction {
 #[schemars(crate = "rmcp::schemars")]
 #[serde(default, deny_unknown_fields)]
 pub struct Barriers {
-    left_offset: f32,
-    right_offset: f32,
-    left_material: Option<u8>,
-    right_material: Option<u8>,
+    pub(crate) left_offset: f32,
+    pub(crate) right_offset: f32,
+    pub(crate) left_material: Option<u8>,
+    pub(crate) right_material: Option<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize, rmcp::schemars::JsonSchema)]
@@ -234,6 +234,14 @@ pub(crate) fn merge_start_scene(scene: &[u8], trigger: &[u8]) -> anyhow::Result<
 }
 
 impl Gameplay {
+    pub(crate) fn barrier_config(&self) -> Barriers {
+        self.barriers.unwrap_or_default()
+    }
+
+    pub(crate) fn barrier_gaps(&self) -> (&[SectionRange], &[SectionRange]) {
+        (&self.left_barrier_gaps, &self.right_barrier_gaps)
+    }
+
     pub(crate) fn start_slice(&self, slices: &[Slice]) -> usize {
         let Some(position) = self.start_position.map(Vec3::from) else {
             return 0;
@@ -580,7 +588,7 @@ pub(crate) fn road_triangles(slices: &[Slice], section: usize) -> [[Vec3; 3]; 2]
     ]
 }
 
-fn contains(slices: &[Slice], section: usize, p: Vec3) -> bool {
+pub(crate) fn contains(slices: &[Slice], section: usize, p: Vec3) -> bool {
     road_triangles(slices, section).into_iter().any(|triangle| {
         let weights = weights(triangle, p);
         let height: f32 = weights

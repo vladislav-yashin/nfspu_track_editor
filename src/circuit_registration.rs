@@ -12,10 +12,10 @@ use std::{
 };
 
 pub const CATALOGUE: &str = "FEData/Data/nfs5.trk";
-const LOCALE: &str = "FEData/Locale/festrings.loc";
-const ENHANCED_LOCALE: &str = "GameplayFixes/FEData/Locale/festrings.loc";
-const RECORDS: &str = "SaveData/nfs5.trk";
-const SELECTOR_OFFSET: u16 = 0x28;
+pub(crate) const LOCALE: &str = "FEData/Locale/festrings.loc";
+pub(crate) const ENHANCED_LOCALE: &str = "GameplayFixes/FEData/Locale/festrings.loc";
+pub(crate) const RECORDS: &str = "SaveData/nfs5.trk";
+pub(crate) const SELECTOR_OFFSET: u16 = 0x28;
 const MANIFEST: &str = "registration/targets.json";
 
 pub type Files = Vec<(PathBuf, Vec<u8>)>;
@@ -80,16 +80,7 @@ pub fn prepare(target: &Target, id: &str, directory: PathBuf) -> Result<(Registr
         .chain(1..=last.min(max_title))
         .find(|number| !used.contains(number) && !used.contains(&(number + SELECTOR_OFFSET)))
         .context("No free circuit title and selector IDs")?;
-    let name = id
-        .split('_')
-        .map(|word| {
-            let mut chars = word.chars();
-            chars.next().map_or_else(String::new, |first| {
-                format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+    let name = display_name(id);
     let row = track_record(&catalogue, id, &name, title)?;
     let mut files = vec![
         (
@@ -159,6 +150,18 @@ pub fn manifest(registration: &[Registration]) -> Result<(PathBuf, Vec<u8>)> {
         PathBuf::from(MANIFEST),
         serde_json::to_vec_pretty(registration)?,
     ))
+}
+
+pub(crate) fn display_name(id: &str) -> String {
+    id.split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            chars.next().map_or_else(String::new, |first| {
+                format!("{}{}", first.to_ascii_uppercase(), chars.as_str())
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn registrations(root: &Path) -> Result<Vec<Registration>> {

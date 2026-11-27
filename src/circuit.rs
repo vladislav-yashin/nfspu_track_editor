@@ -454,13 +454,37 @@ pub fn generate(
         }
     }
     Installation::discover(scratch.path())?.load(id)?;
+    let source_target = Target {
+        installation: source.root.clone(),
+        save_directory: None,
+    };
+    let report = crate::validation::validate(&crate::validation::PackageInput {
+        root: scratch.path(),
+        track_id: id,
+        circuit: Some(circuit),
+        slices: &slices,
+        gameplay: Some(&circuit.gameplay),
+        prepared: Some(&gameplay),
+        source_installation: Some(&source.root),
+        source_track_id: Some(template),
+        primary_target: Some(&source_target),
+        targets,
+        racer_count: crate::validation::DEFAULT_RACER_COUNT,
+        collision: None,
+        visual: None,
+    });
+    crate::validation::write_report(scratch.path(), &report)?;
+    if !report.publishable {
+        let package = scratch.keep();
+        return Err(crate::validation::ValidationFailed::new(report, package).into());
+    }
     let published = parent.join(format!("track-{id}-{}", uuid::Uuid::new_v4()));
     crate::file_transaction::publish_snapshot(scratch.path(), &published)
         .context("Cannot publish circuit")?;
     Ok(published)
 }
 
-fn road_crp(
+pub(crate) fn road_crp(
     template: &[u8],
     slices: &[Slice],
     id: &str,

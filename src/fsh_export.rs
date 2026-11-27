@@ -7,9 +7,9 @@ use std::{collections::BTreeMap, ops::Range};
 
 use crate::textures::{Replacements, TexturePixels};
 
-const MAX_BLOCK_SIZE: u64 = 0xFF_FFFF;
-const CIRCUIT_TEXTURE_DIMENSION: u32 = 256;
-const CIRCUIT_TEXTURE_BUDGET: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_BLOCK_SIZE: u64 = 0xFF_FFFF;
+pub(crate) const CIRCUIT_TEXTURE_DIMENSION: u32 = 256;
+pub(crate) const CIRCUIT_TEXTURE_BUDGET: u64 = 64 * 1024 * 1024;
 
 pub fn circuit_archive(source: &[u8]) -> Result<Vec<u8>> {
     let bytes = maybe_decompress(source)?;

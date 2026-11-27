@@ -129,6 +129,11 @@ struct PreparedSave {
     write: PendingWrite,
 }
 
+struct StagedTrack {
+    snapshot: tempfile::TempDir,
+    report: crate::validation::ValidationReport,
+}
+
 #[derive(Default)]
 pub struct SaveReport {
     pub saved: Vec<PathBuf>,
@@ -972,11 +977,12 @@ impl Document {
             .is_file()
     }
 
-    pub fn stage_track_for(
+    fn prepare_track_snapshot(
         &self,
         parent: &Path,
         targets: &[crate::circuit_registration::Target],
-    ) -> Result<PathBuf> {
+        racer_count: usize,
+    ) -> Result<StagedTrack> {
         use crate::circuit_registration as registration;
         ensure!(
             self.can_stage_track(),
@@ -1132,10 +1138,59 @@ impl Document {
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
+        let (validation_slices, validation_prepared) = match &circuit {
+            Some(circuit) => (circuit.slices()?, Some(circuit.prepare_gameplay()?)),
+            None => (Vec::new(), None),
+        };
+        let report = crate::validation::validate(&crate::validation::PackageInput {
+            root: snapshot.path(),
+            track_id: &self.files.id,
+            circuit: circuit.as_deref(),
+            slices: &validation_slices,
+            gameplay: circuit.as_ref().map(|circuit| &circuit.gameplay),
+            prepared: validation_prepared.as_ref(),
+            source_installation: Some(&self.installation),
+            source_track_id: Some(&self.files.id),
+            primary_target: None,
+            targets,
+            racer_count,
+            collision: None,
+            visual: None,
+        });
+        crate::validation::write_report(snapshot.path(), &report)?;
+        Ok(StagedTrack { snapshot, report })
+    }
+
+    pub fn stage_track_for(
+        &self,
+        parent: &Path,
+        targets: &[crate::circuit_registration::Target],
+    ) -> Result<PathBuf> {
+        let staged =
+            self.prepare_track_snapshot(parent, targets, crate::validation::DEFAULT_RACER_COUNT)?;
+        if !staged.report.publishable {
+            let package = staged.snapshot.keep();
+            return Err(crate::validation::ValidationFailed::new(staged.report, package).into());
+        }
+        let parent = parent
+            .canonicalize()
+            .context("Cannot open staging directory")?;
         let path = parent.join(format!("track-{}-{}", self.files.id, Uuid::new_v4()));
-        crate::file_transaction::publish_snapshot(snapshot.path(), &path)
+        crate::file_transaction::publish_snapshot(staged.snapshot.path(), &path)
             .context("Cannot publish track snapshot")?;
         Ok(path)
+    }
+
+    /// Validate the active document's staged output without publishing it.
+    pub fn validate_staged_for(
+        &self,
+        parent: &Path,
+        targets: &[crate::circuit_registration::Target],
+        racer_count: usize,
+    ) -> Result<(crate::validation::ValidationReport, PathBuf)> {
+        let staged = self.prepare_track_snapshot(parent, targets, racer_count)?;
+        let package = staged.snapshot.keep();
+        Ok((staged.report, package))
     }
 
     fn scene_bytes(&self) -> Result<Vec<u8>> {
@@ -1878,6 +1933,81 @@ pub(crate) mod tests {
         drop(locked);
         assert_eq!(fs::read(&path).unwrap(), SOURCE.as_bytes());
         assert_eq!(document.save_changes().saved, [path.as_path()]);
+    }
+
+    #[test]
+    fn validation_gate_keeps_an_invalid_generated_package_unpublished() {
+        let source = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let mut material = vec![0; 76];
+        material[0..4].copy_from_slice(&1u32.to_le_bytes());
+        material[4..8].copy_from_slice(&4u32.to_le_bytes());
+        material[16..22].copy_from_slice(b"Opaque");
+        material[40..44].copy_from_slice(b"base");
+        let template = crate::crp_export::write_circuit(
+            vec![vec![crate::crp_export::NewPart::level(
+                nfs_formats::crp::tags::NAME,
+                b"Template\0".to_vec(),
+            )]],
+            vec![
+                crate::crp_export::NewPart::part(nfs_formats::crp::tags::MT, 0, 1, material),
+                crate::crp_export::NewPart::part(
+                    nfs_formats::crp::tags::SN,
+                    0,
+                    1,
+                    b"template.fsh\0".to_vec(),
+                ),
+            ],
+        )
+        .unwrap();
+        let mut circuit = crate::circuit::tests::oval();
+        circuit.id = "coastal".to_owned();
+        let slices = circuit.slices().unwrap();
+        let geometry =
+            crate::circuit::road_crp(&template, &slices, "coastal", &vec![1; slices.len()], 0)
+                .unwrap();
+        document.load_objects(Vec::new(), Some(SOURCE.as_bytes().to_vec()), geometry);
+        document.load_textures(crate::textures::test_support::catalog());
+        write_resource(
+            &document.installation,
+            &crate::circuit::marker("coastal"),
+            &serde_json::to_vec(&circuit).unwrap(),
+        );
+        for backwards in [false, true] {
+            write_resource(
+                &document.installation,
+                &crate::circuit::line_path("coastal", backwards),
+                b"",
+            );
+        }
+        write_resource(
+            &document.installation,
+            Path::new("GameData/Track/coastal.map"),
+            b"[header]\n",
+        );
+        write_resource(
+            &document.installation,
+            Path::new("GameData/Track/coastal.env"),
+            b"",
+        );
+        write_resource(
+            &document.installation,
+            Path::new(crate::circuit_registration::CATALOGUE),
+            &vec![0; nfs_formats::career::TRACK_RECORD_SIZE],
+        );
+        let error = document.stage_track(parent.path()).unwrap_err();
+        let failed = error
+            .downcast_ref::<crate::validation::ValidationFailed>()
+            .unwrap_or_else(|| panic!("unexpected error: {error:#}"));
+        assert!(!failed.report.publishable);
+        assert!(failed.package.join("validation/report.json").is_file());
+        assert!(fs::read_dir(parent.path()).unwrap().flatten().all(|entry| {
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("track-coastal-")
+        }));
     }
 
     #[test]

@@ -260,6 +260,57 @@ $env:NFS5_SAVE_DIR = "<temporary-saves>"
 & "<OpenUnleashed.exe>" test_oval --opponents 2
 ```
 
+## Validate a track package
+
+The editor validates a prepared package before publishing it. Validation collects every finding instead of stopping at the first error, writes the report to `validation/report.json` in the scratch package, and blocks publication while any error remains. Warnings are published with the package and remain visible in the report. The check is static: it never launches OpenUnleashed and never writes to the source installation.
+
+The report has this shape. `publishable` is `false` whenever `error_count` is non-zero.
+
+```json
+{
+  "publishable": false,
+  "error_count": 1,
+  "warning_count": 0,
+  "diagnostics": [
+    {
+      "severity": "error",
+      "code": "route_coverage_gap",
+      "message": "Road section 42 has 8 dense sample(s) without drivable collision; first at 120.5 0.0 -80.2",
+      "location": [120.5, 0.0, -80.2],
+      "resource": "GameData/Track/<track-id>.crp",
+      "sample_index": 42,
+      "measured": 0.5,
+      "expected": 0.5,
+      "suggestion": "Extend the drivable surface or fix the route height",
+      "count": 8
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `severity` | `error` blocks publication; `warning` is advisory and remains publishable. |
+| `code` | Stable snake_case identifier for automated handling. Repeated findings use `<code>_summarized`. |
+| `message` | Human-readable summary with the measured values. |
+| `location` | Optional game-space XYZ in metres. |
+| `resource` | Optional game-relative file such as `GameData/Track/<track-id>.crp`. |
+| `object` | Optional mesh, article, asset, direction, or side name. |
+| `record_id` | Optional catalogue record, scene, or string identifier. |
+| `edge_id` | Optional EDG record number. |
+| `sample_index` | Optional route section, grid slot, or line point index. |
+| `measured`, `expected` | Optional values behind a limit or tolerance comparison. |
+| `suggestion` | Optional correction hint. |
+| `count` | Number of repeated findings represented by one entry. |
+
+The validator samples the route every 0.75 m up to 24,000 samples, checks drivable collision at each sample, and reports coverage gaps, height jumps above 0.5 m, grades above 50%, folded sections, widths outside 8–24 m, and missing barrier records. It also checks the start grid for the requested racer count, both racing lines, start scenes, registration identity, locale strings, saved records, and CRP, FSH, EDG, SCN, and texture limits.
+
+Visual coverage uses the placed GLB road meshes from the staged CRP. It is a static downward raycast, not an engine simulation: a sample passes when a visual triangle lies within 0.35 m of the route height, and samples more than 0.75 m from any triangle are reported as gaps. Possible overhangs or bridges up to 4 m away are warnings; larger offsets are errors. Intentional geometry outside that band needs an explicit inspection of the asset named in the report.
+
+Through MCP, call `validate_track_package` with either a prepared `package` path or the active document's `document_id`, `expected_revision`, and `staging_directory`. Add `racer_count` to check a different start grid and `registration_targets` to check additional installations. The response contains `publishable`, `package`, the full `diagnostics` array, and the summary counts. Call `validate_registration_targets` with `track_id` and `registration_targets` to check installation and save compatibility without writing any file. `create_circuit` and `stage_track` run the same validation gate and include a `validation` summary in their result; on failure they return `validation_failed` with every diagnostic and the kept scratch package path.
+
+Error codes include `missing_resource`, `invalid_crp`, `invalid_fsh`, `invalid_edg`, `invalid_scn`, `route_width`, `route_fold`, `route_coverage_gap`, `route_grade`, `barrier_missing`, `grid_off_road`, `grid_barrier_crossing`, `grid_overlap`, `line_missing`, `line_invalid`, `line_point_count`, `line_corridor`, `line_barrier`, `line_open`, `line_abrupt_direction`, `line_height`, `start_scene_mismatch`, `visual_road_missing`, `visual_gap`, `visual_height_offset`, `registration_duplicate_name`, `registration_duplicate_track_file`, `registration_duplicate_catalogue_id`, `registration_locale_entry`, `saved_records_mismatch`, `saved_records_count`, and the resource-limit codes. Warnings use `edg_collapsed`, `edg_filtered`, and `visual_overhang`.
+
 ## Edit and stage track collision edges
 
 Open **Edges** in the Scene panel to turn on the collision overlay. Select a line in the viewport or an indexed record in the list. The inspector shows the ordered game-space XYZ endpoints and effective wall material. Endpoint 1 is teal and endpoint 2 is amber. Double-click a record or use **Focus** to center it. Switch to **Objects** or **Cameras** to hide the overlay.
