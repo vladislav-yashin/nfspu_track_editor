@@ -2,8 +2,10 @@
 
 mod app;
 mod circuit;
+mod circuit_gameplay;
 mod circuit_registration;
 mod collision_edges;
+mod collision_probe;
 mod crp_export;
 mod document;
 mod file_transaction;

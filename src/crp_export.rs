@@ -102,8 +102,10 @@ pub fn static_circuit(
             let mut display = road_primitives.clone();
             for primitive in &mut display {
                 ensure!(
-                    primitive.material == collision_material,
-                    "Generated road has inconsistent materials"
+                    materials
+                        .get(usize::from(primitive.material))
+                        .is_some_and(|material| material.texture == entry.texture),
+                    "Generated road uses unexpected material bindings"
                 );
                 primitive.material = display_index;
             }
@@ -488,15 +490,23 @@ pub fn asset_tags(original: &[u8]) -> Result<BTreeSet<u32>> {
 pub fn imported_asset_tags(crp: &Crp, source: &[u8]) -> Result<BTreeSet<u32>> {
     Ok(article_bases(crp, source)?
         .into_iter()
-        .filter(|base| {
-            base.flags == IMPORTED_BASE_FLAGS
-                && base.tag[0] == b'I'
-                && base.tag[1..]
-                    .iter()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        })
+        .filter(is_imported_base)
         .map(|base| base.tag_u32())
         .collect())
+}
+
+fn is_imported_base(base: &Base) -> bool {
+    base.flags == IMPORTED_BASE_FLAGS
+        && base.tag[0] == b'I'
+        && base.tag[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+pub(crate) fn is_decorative(base: &Base, name: &str) -> bool {
+    is_imported_base(base)
+        || (base.flags == crate::circuit::VISUAL_FLAGS
+            && (name.starts_with(STATIC_VISUAL_NAME) || name.starts_with(GENERATED_VISUAL_NAME)))
 }
 
 fn article_bases(crp: &Crp, source: &[u8]) -> Result<Vec<Base>> {
@@ -567,11 +577,50 @@ fn opaque_material_index(materials: &[Material]) -> Result<usize> {
         .context("Track has no compatible opaque material")
 }
 
+#[derive(Clone)]
 pub(crate) struct NewPart {
     tag: [u8; 4],
     kind: u8,
     count: u32,
     data: Vec<u8>,
+}
+
+pub(crate) struct SurfaceMaterial {
+    pub index: u16,
+    pub part: Option<NewPart>,
+}
+
+pub(crate) fn surface_materials(
+    assignments: impl IntoIterator<Item = (usize, u8)>,
+    parts: &[NewPart],
+    materials: &[Material],
+) -> Result<BTreeMap<(usize, u8), SurfaceMaterial>> {
+    let mut result = BTreeMap::new();
+    let mut next = materials.len();
+    for (source, surface) in assignments.into_iter().collect::<BTreeSet<_>>() {
+        let material = materials
+            .get(source)
+            .context("Missing original surface material")?;
+        let (index, part) = if material.flags & 0xf == u32::from(surface) {
+            (u16::try_from(source)?, None)
+        } else {
+            let index = u16::try_from(next)?;
+            next += 1;
+            let mut part = parts
+                .get(source)
+                .context("Missing original material record")?
+                .clone();
+            part.tag[..2].copy_from_slice(&index.to_le_bytes());
+            write_u32(
+                &mut part.data,
+                0,
+                (material.flags & !0xf) | u32::from(surface),
+            );
+            (index, Some(part))
+        };
+        result.insert((source, surface), SurfaceMaterial { index, part });
+    }
+    Ok(result)
 }
 
 impl NewPart {
@@ -653,6 +702,209 @@ pub(crate) fn write_circuit(articles: Vec<Vec<NewPart>>, level: Vec<NewPart>) ->
     Ok(output)
 }
 
+pub(crate) type PrimitiveId = (usize, usize);
+
+pub(crate) fn rotate_circuit_slices(
+    original: Vec<u8>,
+    from: usize,
+    to: usize,
+    count: usize,
+) -> Result<Vec<u8>> {
+    if from == to {
+        return Ok(original);
+    }
+    const SLICE_BYTES: usize = 80;
+    let source = maybe_decompress(&original)?;
+    let crp = Crp::parse(&source)?;
+    let entry = crp
+        .level
+        .iter()
+        .find(|entry| entry.is_level(b"SimD"))
+        .context("Circuit CRP is missing SimD")?;
+    let data = crp.entry_data(&source, entry)?;
+    let length = count
+        .checked_mul(SLICE_BYTES)
+        .context("Circuit slice table is too large")?;
+    ensure!(
+        entry.b() as usize == count && data.len() == length && from < count && to < count,
+        "Circuit slice table does not match the route"
+    );
+    let shift = (count + to - from) % count * SLICE_BYTES;
+    let mut output = source.to_vec();
+    let offset = output.len().next_multiple_of(16);
+    let slot = table_offset(entry);
+    output.resize(offset, 0);
+    output.extend_from_slice(&data[shift..]);
+    output.extend_from_slice(&data[..shift]);
+    for (index, slice) in output[offset..].chunks_exact_mut(SLICE_BYTES).enumerate() {
+        write_u32(slice, 0, u32::try_from(index)?);
+    }
+    write_u32(&mut output, slot + 12, u32::try_from(offset - slot)?);
+    Ok(output)
+}
+
+pub(crate) fn write_surfaces(
+    original: &[u8],
+    assignments: &BTreeMap<PrimitiveId, u8>,
+) -> Result<Vec<u8>> {
+    if assignments.is_empty() {
+        return Ok(original.to_vec());
+    }
+    let source = maybe_decompress(original)?;
+    let crp = Crp::parse(&source)?;
+    let articles = crp.articles(&source)?;
+    let materials = crp.materials(&source)?;
+    let material_parts = crp
+        .material_entries
+        .iter()
+        .filter(|entry| entry.is_part(tags::MT))
+        .map(|entry| NewPart::copy(&crp, &source, entry))
+        .collect::<Result<Vec<_>>>()?;
+    let primitive_entry = |article: usize, primitive: usize| {
+        articles
+            .get(article)
+            .and_then(|article| {
+                article
+                    .parts
+                    .iter()
+                    .filter(|entry| entry.is_part(tags::PR))
+                    .nth(primitive)
+            })
+            .context("Missing source CRP primitive")
+    };
+    let mut edits = Vec::new();
+    for (&(article, primitive), &surface) in assignments {
+        let entry = primitive_entry(article, primitive)?;
+        let bytes = crp.entry_data(&source, entry)?;
+        let material = usize::from(u16::from_le_bytes(
+            bytes
+                .get(4..6)
+                .context("Missing primitive material")?
+                .try_into()?,
+        ));
+        edits.push((entry, material, surface));
+    }
+    let selected = surface_materials(
+        edits
+            .iter()
+            .map(|&(_, material, surface)| (material, surface)),
+        &material_parts,
+        &materials,
+    )?;
+    let growth = selected
+        .values()
+        .filter(|material| material.part.is_some())
+        .count()
+        * 16;
+    let (mut output, materials_end, _) = grow_tables(&source, &crp, &articles, 0, growth, 0)?;
+    write_u32(
+        &mut output,
+        8,
+        crp.header_b
+            .checked_add(u32::try_from(growth / 16)?)
+            .context("Too many CRP materials")?,
+    );
+    for (index, part) in selected
+        .values()
+        .filter_map(|material| material.part.clone())
+        .enumerate()
+    {
+        part.write(&mut output, materials_end + index * 16)?;
+    }
+    for (entry, material, surface) in edits {
+        let index = selected[&(material, surface)].index;
+        if usize::from(index) != material {
+            let slot = table_offset(entry) + growth;
+            let offset = output.len().next_multiple_of(16);
+            output.resize(offset, 0);
+            let mut bytes = crp.entry_data(&source, entry)?.to_vec();
+            bytes[4..6].copy_from_slice(&index.to_le_bytes());
+            output.extend_from_slice(&bytes);
+            write_u32(&mut output, slot + 12, u32::try_from(offset - slot)?);
+        }
+    }
+    let staged = Crp::parse(&output)?;
+    let materials = staged.materials(&output)?;
+    let articles = staged.articles(&output)?;
+    for (&(article, primitive), &surface) in assignments {
+        let entry = articles[article]
+            .parts
+            .iter()
+            .filter(|entry| entry.is_part(tags::PR))
+            .nth(primitive)
+            .context("Staged surface primitive is missing")?;
+        let bytes = staged.entry_data(&output, entry)?;
+        let material = usize::from(u16::from_le_bytes(bytes[4..6].try_into()?));
+        ensure!(
+            materials
+                .get(material)
+                .is_some_and(|material| material.flags & 0xf == u32::from(surface)),
+            "Staged surface did not round-trip"
+        );
+    }
+    Ok(output)
+}
+
+fn grow_tables(
+    source: &[u8],
+    crp: &Crp,
+    articles: &[nfs_formats::crp::Article],
+    level_growth: usize,
+    material_growth: usize,
+    part_growth: usize,
+) -> Result<(Vec<u8>, usize, usize)> {
+    let old_entries: Vec<_> = crp
+        .level
+        .iter()
+        .chain(&crp.material_entries)
+        .chain(articles.iter().flat_map(|article| &article.parts))
+        .collect();
+    let level_end = 16 + crp.level.len() * 16;
+    let materials_end = level_end + crp.material_entries.len() * 16;
+    let table_end = old_entries
+        .iter()
+        .map(|entry| table_offset(entry) + 16)
+        .max()
+        .unwrap();
+    ensure!(
+        old_entries
+            .iter()
+            .filter(|entry| !entry.is_level(tags::ARTI))
+            .all(|entry| entry.data_offset() >= table_end),
+        "Track CRP data overlaps its entry table"
+    );
+
+    let mut output = source[..level_end].to_vec();
+    output.resize(level_end + level_growth, 0);
+    output.extend_from_slice(&source[level_end..materials_end]);
+    output.resize(materials_end + level_growth + material_growth, 0);
+    output.extend_from_slice(&source[materials_end..table_end]);
+    output.resize(table_end + level_growth + material_growth + part_growth, 0);
+    output.extend_from_slice(&source[table_end..]);
+    let relocate = |offset| {
+        offset
+            + if offset >= level_end { level_growth } else { 0 }
+            + if offset >= materials_end {
+                material_growth
+            } else {
+                0
+            }
+            + if offset >= table_end { part_growth } else { 0 }
+    };
+    for entry in old_entries {
+        let old = table_offset(entry);
+        let index = relocate(old);
+        let old_relative = u32::from_le_bytes(source[old + 12..old + 16].try_into()?) as usize;
+        let relative = if entry.is_level(tags::ARTI) {
+            (relocate(old + old_relative * 16) - index) / 16
+        } else {
+            relocate(entry.data_offset()) - index
+        };
+        write_u32(&mut output, index + 12, u32::try_from(relative)?);
+    }
+    Ok((output, materials_end, table_end))
+}
+
 pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Vec<u8>> {
     if assets.is_empty() {
         return Ok(original.to_vec());
@@ -696,62 +948,22 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
         new_parts.push(build_parts(asset, |slot| indices[&slot])?);
     }
 
-    let old_entries: Vec<_> = crp
-        .level
-        .iter()
-        .chain(&crp.material_entries)
-        .chain(articles.iter().flat_map(|article| &article.parts))
-        .collect();
     let level_end = 16 + crp.level.len() * 16;
-    let materials_end = level_end + crp.material_entries.len() * 16;
-    let table_end = old_entries
-        .iter()
-        .map(|entry| table_offset(entry) + 16)
-        .max()
-        .unwrap();
-    ensure!(
-        old_entries
-            .iter()
-            .filter(|entry| !entry.is_level(tags::ARTI))
-            .all(|entry| entry.data_offset() >= table_end),
-        "Track CRP data overlaps its entry table"
-    );
-
     let level_growth = assets.len() * 16;
     let material_growth = new_materials.len() * 16;
     let part_growth = new_parts.iter().map(Vec::len).sum::<usize>() * 16;
-    let mut output = source[..level_end].to_vec();
-    output.resize(level_end + level_growth, 0);
-    output.extend_from_slice(&source[level_end..materials_end]);
-    output.resize(materials_end + level_growth + material_growth, 0);
-    output.extend_from_slice(&source[materials_end..table_end]);
-    output.resize(table_end + level_growth + material_growth + part_growth, 0);
-    output.extend_from_slice(&source[table_end..]);
-    let relocate = |offset| {
-        offset
-            + if offset >= level_end { level_growth } else { 0 }
-            + if offset >= materials_end {
-                material_growth
-            } else {
-                0
-            }
-            + if offset >= table_end { part_growth } else { 0 }
-    };
-    for entry in old_entries {
-        let old = table_offset(entry);
-        let index = relocate(old);
-        let old_relative = u32::from_le_bytes(source[old + 12..old + 16].try_into()?) as usize;
-        let relative = if entry.is_level(tags::ARTI) {
-            (relocate(old + old_relative * 16) - index) / 16
-        } else {
-            relocate(entry.data_offset()) - index
-        };
-        write_u32(&mut output, index + 12, u32::try_from(relative)?);
-    }
+    let (mut output, materials_end, table_end) = grow_tables(
+        &source,
+        &crp,
+        &articles,
+        level_growth,
+        material_growth,
+        part_growth,
+    )?;
     let count = crp
         .header_a
         .checked_add(
-            u32::try_from(assets.len())?
+            u32::try_from(new_parts.len())?
                 .checked_mul(32)
                 .context("Too many CRP articles")?,
         )

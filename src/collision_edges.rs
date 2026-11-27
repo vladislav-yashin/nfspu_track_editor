@@ -1,7 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use glam::Vec2;
 use nfs_formats::edg::{EdgeFile, EdgeSegment};
-use std::{collections::BTreeMap, fs, path::Path};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt, fs,
+    path::Path,
+};
 
 use crate::document::Position;
 
@@ -52,6 +57,35 @@ pub struct CollisionEdges {
     edits: BTreeMap<usize, EdgeSegment>,
 }
 
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct EdgeReplacement {
+    pub id: usize,
+    pub endpoints: Option<[Position; 2]>,
+    pub material: Option<u8>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EdgeEditError {
+    pub edge_id: usize,
+    pub message: String,
+}
+
+impl fmt::Display for EdgeEditError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Edge {}: {}", self.edge_id, self.message)
+    }
+}
+
+impl std::error::Error for EdgeEditError {}
+
+pub struct EdgeChange {
+    pub id: usize,
+    before: EdgeSegment,
+    after: EdgeSegment,
+}
+
 impl CollisionEdges {
     pub fn load(root: &Path, relative: Option<&Path>) -> Result<Option<Self>> {
         relative
@@ -94,11 +128,49 @@ impl CollisionEdges {
         !self.edits.is_empty()
     }
 
-    pub fn set(&mut self, id: usize, edge: EdgeSegment) {
+    fn set(&mut self, id: usize, edge: EdgeSegment) {
         if record_eq(edge, self.source.segments[id]) {
             self.edits.remove(&id);
         } else {
             self.edits.insert(id, edge);
+        }
+    }
+
+    pub fn prepare_many(&self, replacements: &[EdgeReplacement]) -> Result<Vec<EdgeChange>> {
+        let mut changes = Vec::new();
+        let mut seen = BTreeSet::new();
+        for replacement in replacements {
+            let id = replacement.id;
+            let invalid = |message: &str| EdgeEditError {
+                edge_id: id,
+                message: message.to_owned(),
+            };
+            ensure!(seen.insert(id), invalid("Duplicate replacement ID"));
+            let before = self
+                .get(id)
+                .ok_or_else(|| invalid("Only existing records can be replaced"))?;
+            if let Some([p1, p2]) = replacement.endpoints {
+                validate_endpoints(p1, p2).map_err(|error| invalid(&error.to_string()))?;
+            }
+            let after = edited_edge(
+                before,
+                replacement.endpoints.unwrap_or([before.p1, before.p2]),
+                replacement.material,
+            )
+            .map_err(|error| invalid(&error.to_string()))?;
+            if !record_eq(before, after) {
+                changes.push(EdgeChange { id, before, after });
+            }
+        }
+        Ok(changes)
+    }
+
+    pub fn set_many(&mut self, changes: &[EdgeChange], forward: bool) {
+        for change in changes {
+            self.set(
+                change.id,
+                if forward { change.after } else { change.before },
+            );
         }
     }
 
@@ -130,25 +202,13 @@ impl CollisionEdges {
     }
 }
 
-pub fn edited_edge(
+fn edited_edge(
     before: EdgeSegment,
     [p1, p2]: [Position; 2],
     material: Option<u8>,
 ) -> Result<EdgeSegment> {
     let mut after = EdgeSegment { p1, p2, ..before };
-    if !coords(before)
-        .zip(coords(after))
-        .all(|(a, b)| a == b || a.to_bits() == b.to_bits())
-    {
-        ensure!(
-            coords(after).all(f32::is_finite),
-            "Edge coordinates must be finite"
-        );
-        ensure!(has_direction(p1, p2), "Edge endpoints are too close in XZ");
-        ensure!(
-            !exceeds_extent(p1, p2),
-            "Edge extent must be at most 100 on both X and Z"
-        );
+    if endpoints_differ(before, [p1, p2]) {
         // Keep the original bits of numerically unchanged coordinates, including signed zero.
         for (new, old) in after.p1.iter_mut().chain(&mut after.p2).zip(coords(before)) {
             if *new == old {
@@ -168,7 +228,26 @@ pub fn edited_edge(
     Ok(after)
 }
 
-pub fn record_eq(a: EdgeSegment, b: EdgeSegment) -> bool {
+pub fn endpoints_differ(edge: EdgeSegment, endpoints: [Position; 2]) -> bool {
+    coords(edge)
+        .zip(endpoints.into_iter().flatten())
+        .any(|(a, b)| a != b && a.to_bits() != b.to_bits())
+}
+
+pub fn validate_endpoints(p1: Position, p2: Position) -> Result<()> {
+    ensure!(
+        p1.into_iter().chain(p2).all(f32::is_finite),
+        "Edge coordinates must be finite"
+    );
+    ensure!(has_direction(p1, p2), "Edge endpoints are too close in XZ");
+    ensure!(
+        !exceeds_extent(p1, p2),
+        "Edge extent must be at most 100 on both X and Z"
+    );
+    Ok(())
+}
+
+fn record_eq(a: EdgeSegment, b: EdgeSegment) -> bool {
     a.tag == b.tag
         && coords(a)
             .zip(coords(b))

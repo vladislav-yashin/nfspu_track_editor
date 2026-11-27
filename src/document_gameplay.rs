@@ -1,0 +1,467 @@
+use super::{Document, Edit, Position};
+use crate::{
+    circuit::{self, Circuit},
+    circuit_gameplay::{
+        self, Direction, GameplayError, PrimitiveSurfaceAssignment, SurfaceAssignment, SurfaceEntry,
+    },
+    collision_probe::{self, CarBox, Probe},
+    crp_export::{self, PrimitiveId},
+};
+use anyhow::Result;
+use nfs_assets::{GamePaths, track::TrackAssets};
+use nfs_formats::{
+    crp::{Base, Crp, tags},
+    scn::Scene,
+};
+use nfs_physics::collision::TriangleGrid;
+use serde::Serialize;
+use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Clone, Default)]
+pub(super) struct GameplayEdits {
+    pub(super) route: Option<Arc<Circuit>>,
+    installed_surfaces: BTreeMap<PrimitiveId, u8>,
+}
+
+impl GameplayEdits {
+    pub(super) fn changed(&self) -> bool {
+        self.route.is_some() || !self.installed_surfaces.is_empty()
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct StartSummary {
+    position: Position,
+    direction: Direction,
+    slice: usize,
+}
+
+#[derive(Serialize)]
+pub(crate) struct LineSummary {
+    direction: Direction,
+    point_count: usize,
+    explicit: bool,
+}
+
+impl Document {
+    fn base_circuit(&self) -> Result<Option<Circuit>> {
+        let marker = self.installation.join(circuit::marker(&self.files.id));
+        if marker.is_file() {
+            Ok(Some(Circuit::read(&marker)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn generated_circuit(&self) -> Result<Option<Arc<Circuit>>> {
+        if let Some(route) = &self.gameplay.route {
+            return Ok(Some(Arc::clone(route)));
+        }
+        Ok(self.base_circuit()?.map(Arc::new))
+    }
+
+    fn commit_gameplay(&mut self, after: GameplayEdits) {
+        self.commit(Edit::Gameplay {
+            before: Arc::clone(&self.gameplay),
+            after: Arc::new(after),
+        });
+    }
+
+    fn commit_route(&mut self, previous: &Circuit, route: Circuit) -> Result<bool> {
+        if route.gameplay == previous.gameplay {
+            return Ok(false);
+        }
+        let baseline = self.base_circuit()?.ok_or_else(generated_required)?;
+        let mut updated = (*self.gameplay).clone();
+        if baseline.gameplay == route.gameplay {
+            updated.route = None;
+        } else {
+            updated.route = Some(Arc::new(route));
+        }
+        if let Some(route) = &updated.route {
+            self.route_geometry(route, &baseline)?;
+        }
+        self.commit_gameplay(updated);
+        Ok(true)
+    }
+
+    pub(crate) fn surface_map(&self) -> Result<Vec<SurfaceEntry>> {
+        if let Some(route) = self.generated_circuit()? {
+            return self.route_surfaces(&route.gameplay.surfaces, &route);
+        }
+        let (assets, grid) = self.active_collision()?;
+        let articles = assets.crp.articles(&assets.crp_data)?;
+        let mut result = BTreeMap::<usize, BTreeMap<usize, u8>>::new();
+        for triangle in grid.triangles() {
+            let Some(source) = triangle.source else {
+                continue;
+            };
+            if (triangle.b - triangle.a)
+                .cross(triangle.c - triangle.a)
+                .y
+                .abs()
+                <= 1e-6
+            {
+                continue;
+            }
+            result
+                .entry(source.article)
+                .or_default()
+                .entry(source.primitive)
+                .or_insert(triangle.surface as u8 & 0xf);
+        }
+        let mut entries = Vec::new();
+        for (article_id, primitives) in result {
+            let article = &articles[article_id];
+            let name = article
+                .level(tags::NAME)
+                .map(|entry| assets.crp.entry_string(&assets.crp_data, entry))
+                .transpose()?
+                .unwrap_or_default();
+            if let Some(entry) = article.level(tags::BASE)
+                && crp_export::is_decorative(
+                    &Base::parse(
+                        assets.crp.entry_data(&assets.crp_data, entry)?,
+                        entry.data_offset(),
+                    )?,
+                    &name,
+                )
+            {
+                continue;
+            }
+            entries.extend(primitives.into_iter().map(|(primitive_id, surface_type)| {
+                SurfaceEntry {
+                    section: None,
+                    article_id,
+                    article_name: name.clone(),
+                    primitive_id,
+                    surface_type,
+                    template_default: false,
+                }
+            }));
+        }
+        Ok(entries)
+    }
+
+    fn route_surfaces(
+        &self,
+        assignments: &[SurfaceAssignment],
+        route: &Circuit,
+    ) -> Result<Vec<SurfaceEntry>> {
+        let count = route.slices()?.len();
+        let mut surfaces = vec![1; count];
+        circuit_gameplay::apply_surfaces(&mut surfaces, assignments)?;
+        let articles = circuit_gameplay::generated_sections(&self.track_geometry)?;
+        surfaces
+            .into_iter()
+            .enumerate()
+            .map(|(section, surface_type)| {
+                let &((article_id, primitive_id), ref name) =
+                    articles.get(&section).ok_or_else(|| GameplayError {
+                        section: Some(section),
+                        surface_type: Some(i64::from(surface_type)),
+                        ..GameplayError::new(
+                            "invalid_surface",
+                            "The route section has no road primitive",
+                        )
+                    })?;
+                Ok(SurfaceEntry {
+                    section: Some(section),
+                    article_id,
+                    article_name: name.clone(),
+                    primitive_id,
+                    surface_type,
+                    template_default: surface_type == 1,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn assign_surfaces(
+        &mut self,
+        sections: &[SurfaceAssignment],
+        primitives: &[PrimitiveSurfaceAssignment],
+    ) -> Result<(bool, Vec<SurfaceEntry>)> {
+        if let Some(previous) = self.generated_circuit()? {
+            let entries = self.route_surfaces(&previous.gameplay.surfaces, &previous)?;
+            let mut surfaces = entries
+                .iter()
+                .map(|entry| entry.surface_type)
+                .collect::<Vec<_>>();
+            circuit_gameplay::apply_surfaces(&mut surfaces, sections)?;
+            for edit in primitives {
+                let entry = entries
+                    .iter()
+                    .find(|entry| {
+                        (entry.article_id, entry.primitive_id)
+                            == (edit.article_id, edit.primitive_id)
+                    })
+                    .ok_or_else(|| invalid_primitive(*edit))?;
+                let section = entry.section.unwrap();
+                circuit_gameplay::apply_surfaces(
+                    &mut surfaces,
+                    &[SurfaceAssignment {
+                        first_section: section,
+                        end_section: section + 1,
+                        surface_type: edit.surface_type,
+                    }],
+                )?;
+            }
+            let mut route = (*previous).clone();
+            route.gameplay.surfaces = circuit_gameplay::ranges(&surfaces);
+            route.prepare_gameplay()?;
+            let result = self.route_surfaces(&route.gameplay.surfaces, &route)?;
+            let changed = entries.iter().map(|entry| entry.surface_type).ne(surfaces);
+            if changed {
+                self.commit_route(&previous, route)?;
+            }
+            return Ok((changed, result));
+        }
+
+        if let Some(section) = sections.first() {
+            return Err(GameplayError {
+                section: Some(section.first_section),
+                surface_type: Some(section.surface_type),
+                ..generated_required()
+            }
+            .into());
+        }
+        let mut entries = self.surface_map()?;
+        let mut updated = (*self.gameplay).clone();
+        let baseline = raw_surface_types(&self.track_geometry)?;
+        let mut changed = false;
+        for edit in primitives {
+            let entry = entries
+                .iter_mut()
+                .find(|entry| {
+                    (entry.article_id, entry.primitive_id) == (edit.article_id, edit.primitive_id)
+                })
+                .filter(|_| (0..=15).contains(&edit.surface_type))
+                .ok_or_else(|| invalid_primitive(*edit))?;
+            let surface = edit.surface_type as u8;
+            if entry.surface_type != surface {
+                changed = true;
+                entry.surface_type = surface;
+                let id = (entry.article_id, entry.primitive_id);
+                if baseline.get(&id) == Some(&surface) {
+                    updated.installed_surfaces.remove(&id);
+                } else {
+                    updated.installed_surfaces.insert(id, surface);
+                }
+            }
+        }
+        if changed && updated.installed_surfaces != self.gameplay.installed_surfaces {
+            crp_export::write_surfaces(&self.track_geometry, &updated.installed_surfaces)?;
+            self.commit_gameplay(updated);
+            return Ok((true, entries));
+        }
+        Ok((false, entries))
+    }
+
+    pub(crate) fn set_start(
+        &mut self,
+        position: Option<Position>,
+        direction: Option<Direction>,
+    ) -> Result<(bool, StartSummary)> {
+        let previous = self.generated_circuit()?.ok_or_else(generated_required)?;
+        let mut route = (*previous).clone();
+        if let Some(position) = position {
+            route.gameplay.start_position = Some(position);
+        }
+        if let Some(direction) = direction {
+            route.gameplay.direction = Some(direction);
+        }
+        let prepared = route.prepare_gameplay()?;
+        let position = route
+            .gameplay
+            .start_position
+            .unwrap_or(route.slices()?[0].center.to_array());
+        let summary = StartSummary {
+            position,
+            direction: route.gameplay.direction.unwrap_or_default(),
+            slice: prepared.start_slice,
+        };
+        Ok((self.commit_route(&previous, route)?, summary))
+    }
+
+    pub(crate) fn set_racing_line(
+        &mut self,
+        direction: Direction,
+        points: Option<Vec<Position>>,
+    ) -> Result<(bool, LineSummary)> {
+        let previous = self.generated_circuit()?.ok_or_else(generated_required)?;
+        let mut route = (*previous).clone();
+        let explicit = points.is_some();
+        let index = usize::from(direction == Direction::Backward);
+        let line = if index == 0 {
+            &mut route.gameplay.forward_line
+        } else {
+            &mut route.gameplay.backward_line
+        };
+        *line = points;
+        let prepared = route.prepare_gameplay()?;
+        let point_count = (prepared.lines[index].len() - 4) / 8;
+        Ok((
+            self.commit_route(&previous, route)?,
+            LineSummary {
+                direction,
+                point_count,
+                explicit,
+            },
+        ))
+    }
+
+    fn surface_geometry(
+        &self,
+        assignments: &[SurfaceAssignment],
+        baseline: &Circuit,
+    ) -> Result<Vec<u8>> {
+        let count = baseline.slices()?.len();
+        let mut before = vec![1; count];
+        let mut after = before.clone();
+        circuit_gameplay::apply_surfaces(&mut before, &baseline.gameplay.surfaces)?;
+        circuit_gameplay::apply_surfaces(&mut after, assignments)?;
+        let changed: Vec<_> = before
+            .into_iter()
+            .zip(after)
+            .enumerate()
+            .filter(|(_, (before, after))| before != after)
+            .collect();
+        if changed.is_empty() {
+            return Ok(self.track_geometry.clone());
+        }
+        let sections = circuit_gameplay::generated_sections(&self.track_geometry)?;
+        let overrides = changed
+            .into_iter()
+            .map(|(index, (_, surface))| {
+                let (id, _) = sections.get(&index).ok_or_else(|| GameplayError {
+                    section: Some(index),
+                    surface_type: Some(i64::from(surface)),
+                    ..GameplayError::new("invalid_surface", "Route section has no road primitive")
+                })?;
+                Ok((*id, surface))
+            })
+            .collect::<Result<_>>()?;
+        crp_export::write_surfaces(&self.track_geometry, &overrides)
+    }
+
+    pub(super) fn gameplay_geometry_bytes(&self) -> Result<Vec<u8>> {
+        let changed = if let Some(route) = &self.gameplay.route {
+            let baseline = self.base_circuit()?.ok_or_else(generated_required)?;
+            self.route_geometry(route, &baseline)?
+        } else if !self.gameplay.installed_surfaces.is_empty() {
+            crp_export::write_surfaces(&self.track_geometry, &self.gameplay.installed_surfaces)?
+        } else {
+            return self.geometry_bytes();
+        };
+        let edited = crp_export::write(&changed, &self.objects)?;
+        crp_export::append_assets(&edited, &self.imports)
+    }
+
+    fn route_geometry(&self, route: &Circuit, baseline: &Circuit) -> Result<Vec<u8>> {
+        let slices = route.slices()?;
+        let from = baseline.gameplay.start_slice(&slices);
+        let to = route.gameplay.start_slice(&slices);
+        let geometry = self.surface_geometry(&route.gameplay.surfaces, &baseline)?;
+        crp_export::rotate_circuit_slices(geometry, from, to, slices.len())
+    }
+
+    fn active_collision(&self) -> Result<(TrackAssets, TriangleGrid)> {
+        if self.track_geometry.is_empty() {
+            return Err(GameplayError::new(
+                "no_collision_data",
+                "The active track has no CRP collision data",
+            )
+            .into());
+        }
+        let mut track = TrackAssets::load(
+            &GamePaths {
+                root: self.installation.clone(),
+            },
+            &self.files.id,
+        )?;
+        track.crp_data =
+            nfs_formats::refpack::maybe_decompress(&self.gameplay_geometry_bytes()?)?.into_owned();
+        track.crp = Crp::parse(&track.crp_data)?;
+        if self.object_scene.is_some() {
+            track.start_forward = Some(Scene::parse(std::str::from_utf8(&self.scene_bytes()?)?)?);
+        }
+        if let Some(route) = self.generated_circuit()? {
+            track.reverse = route.gameplay.direction == Some(Direction::Backward);
+            if track.reverse {
+                track.start_backward = track.start_forward.clone();
+            }
+        }
+        let materials = track.materials()?;
+        let geometry = track.build_geometry()?;
+        let grid = geometry.collision_grid(20.0, &|material| {
+            materials
+                .get(usize::from(material))
+                .map_or(0, |material| material.flags)
+        });
+        Ok((track, grid))
+    }
+
+    pub(crate) fn probe_collision(
+        &self,
+        position: Position,
+        velocity: Option<Position>,
+        car_box: Option<CarBox>,
+    ) -> Result<Vec<Probe>> {
+        let edges = self.edges.as_ref().ok_or_else(|| {
+            GameplayError::new("no_collision_data", "The active track has no EDG data")
+        })?;
+        let (assets, grid) = self.active_collision()?;
+        collision_probe::probe(
+            grid,
+            edges,
+            &assets.crp,
+            &assets.crp_data,
+            position,
+            velocity,
+            car_box,
+        )
+    }
+}
+
+fn raw_surface_types(original: &[u8]) -> Result<BTreeMap<PrimitiveId, u8>> {
+    let bytes = nfs_formats::refpack::maybe_decompress(original)?;
+    let crp = Crp::parse(&bytes)?;
+    let materials = crp.materials(&bytes)?;
+    let mut surfaces = BTreeMap::new();
+    for (article_id, article) in crp.articles(&bytes)?.iter().enumerate() {
+        for (primitive_id, primitive) in crp
+            .article_geometry(&bytes, article)?
+            .primitives
+            .iter()
+            .enumerate()
+        {
+            if let Some(material) = materials.get(usize::from(primitive.material)) {
+                surfaces.insert((article_id, primitive_id), material.flags as u8 & 0xf);
+            }
+        }
+    }
+    Ok(surfaces)
+}
+
+fn invalid_primitive(edit: PrimitiveSurfaceAssignment) -> GameplayError {
+    GameplayError {
+        surface_type: Some(edit.surface_type),
+        article_id: Some(edit.article_id),
+        primitive_id: Some(edit.primitive_id),
+        ..GameplayError::new(
+            "invalid_surface",
+            format!(
+                "Invalid surface {} for article {} primitive {}",
+                edit.surface_type, edit.article_id, edit.primitive_id
+            ),
+        )
+    }
+}
+
+fn generated_required() -> GameplayError {
+    GameplayError::new(
+        "generated_circuit_required",
+        "Open a generated circuit to edit route gameplay",
+    )
+}

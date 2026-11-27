@@ -231,6 +231,19 @@ Set `"use_imported_road": true` in the route JSON when your GLB sections include
 
 For a model with varying width or banking, provide `road_edges` instead of `centerline` and `width`. Each section is a pair of XYZ points in model-aligned game metres, left edge first in the driving direction. Supply the pairs in racing order. The game package uses the midpoint for the racing line and the full measured cross section for the road collision and barriers.
 
+The route accepts these optional gameplay fields. Sections are zero-based segments between adjacent generated slices, spaced approximately six metres apart. Section ranges include `first_section` and exclude `end_section`. The last section joins the first slice.
+
+| Route field | Value and default |
+| --- | --- |
+| `surfaces` | Array of `{ "first_section": 8, "end_section": 16, "surface_type": 3 }`. Later assignments take precedence. Type 1 is the template default, type 0 disables drivable collision, and types 2–15 use the corresponding collision flags. All types retain the template road texture. |
+| `start_position` | An XYZ point on the drivable road, within 0.5 m of its height. The default follows the existing first-point start convention. |
+| `direction` | `"forward"` (default) or `"backward"`. This records the preferred direction and the package provides a matching start scene and line for each direction. Select that direction when launching the race, for example with `--backwards` in OpenUnleashed. |
+| `forward_line`, `backward_line` | Arrays of XYZ points in original route order with one point per generated slice. The closing segment joins the last point to the first. You can repeat the first point once at the end. By default, the forward line uses the slice centres and the backward file uses the same points. |
+| `barriers` | Optional `left_offset` and `right_offset` in outward metres, plus `left_material` and `right_material` as EDG material bytes. Defaults are zero offsets and metal (16). The other material bytes are 32 (wood), 48 (snow), 64 (ice), 80 (earth), and 96 (rock). |
+| `left_barrier_gaps`, `right_barrier_gaps` | Arrays of section ranges, for example `[{ "first_section": 20, "end_section": 22 }]`. The default is a continuous barrier on each side. |
+
+The test oval example uses all the defaults. Supply `start_position` or `direction` to generate explicit start triggers for both race directions. The package starts its CRP slice table and both LSP files at the resolved start slice. Section numbering in the route and MCP keeps its original order. The selected grid slot and opponents determine the car positions relative to the trigger's route slice.
+
 To do the same through MCP, call `create_circuit` with `source_installation`, `template_track_id`, `staging_directory` and `circuit` containing the JSON route as an object. Call `open_circuit` with the returned `package` path, then use scene tools such as `inspect_object_import`, `import_object` and `move_camera`. Call `stage_track` with the latest `document_id`, `expected_revision` and `staging_directory`. The result is a fresh playable snapshot.
 
 The original PC v3.5 renderer sets the common export profile. Imported placements become static geometry in the snapshot, and circuit textures are reduced to fit a 256-pixel maximum dimension and a 64 MiB decoded texture budget. The same `GameData/Track` files go to both engines.
@@ -256,6 +269,27 @@ Enter an ID to locate a specific record, including a duplicate. Use **Diagnostic
 Change endpoint coordinates or choose a wall material, then click **Apply edge**. Each effective application is one Undo step. Coordinate changes must be finite, have a nondegenerate XZ direction, and span at most 100 units on each of X and Z. Choose **Keep** in the material menu to preserve the current material byte, including legacy values that fall back to rock.
 
 Choose **Stage track…** and select a folder outside the active installation. The snapshot directory contains the EDG alongside the CRP, FSH, and any available forward SCN under their original game-relative paths. Copy the staged `GameData` files over an isolated full installation, open that installation in the editor, and confirm the edited record. **Save changes** leaves the EDG untouched. Switching tracks requires confirmation whenever the current edge data differs from the loaded file, even after staging.
+
+### Edit and probe gameplay through MCP
+
+- `list_collision_edges` returns the document ID, revision, and existing EDG records. Submit `replacements` to `replace_collision_edges` with the current `document_id` and `expected_revision`. Each replacement has an `id` and optional `endpoints` and `material`. An invalid record rejects the whole batch with its `edge_id`. One Undo restores the batch.
+- `get_surface_map` returns section and source article/primitive IDs with their surface types. `assign_surfaces` accepts `sections` using the route range format and `primitives` containing `article_id`, `primitive_id`, and `surface_type`. On installed tracks use primitive IDs. Each valid change has one Undo step.
+- `set_circuit_start` accepts `position`, `direction`, or both on a generated circuit. `set_racing_line` takes `direction` and optional `points` in route slice order. Omitting the points restores the derived line. Bad positions or points include `position` or `point_index` in the error.
+- Supply the current `document_id` and `expected_revision` on each edit and use **Stage track…** or `stage_track` to export the edited gameplay. A stale revision returns `conflict`.
+
+`probe_collision` reads the active CRP and EDG state. It takes a game-space XYZ `position`, optional XYZ `velocity` in metres per second, and optional `car_box`. The box uses `half_extents` for half-width, half-height, and half-length in metres, with optional `yaw_degrees` around Y. For example, use this tool argument object near the test oval's first turn.
+
+```json
+{
+  "position": [125.5, 0.5, 0],
+  "velocity": [8, 0, 12],
+  "car_box": { "half_extents": [1, 0.5, 2], "yaw_degrees": 10 }
+}
+```
+
+The result contains `document_id`, `revision`, and a `probes` array with one point or eight corner results. Each entry includes `reason`, `contact`, `on_road_suppressed`, and the tested `segment`. The `patch` under the point and the `start_patch` used for a sweep give flags, height, surface type, and source IDs when available. An `edge` gives the record ID, material, and projected contact point. On a crossing, `push_target`, `push_target_patch`, `push`, and `normal_speed` describe the response. A static point query includes the nearest EDG edge.
+
+The pinned OpenUnleashed wall rules report `wall_contact`, `on_road_suppression`, `missing_start_patch`, `push_target_off_road`, or `no_contact`. The probe covers patch and EDG geometry for one evaluation. Vehicle dynamics, scene props, damage, and full-lap behavior are checked in the game. The probe preserves the document revision and history.
 
 ## Verify a collision edge in OpenUnleashed
 

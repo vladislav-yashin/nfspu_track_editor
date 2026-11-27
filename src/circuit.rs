@@ -1,16 +1,13 @@
 use crate::{
+    circuit_gameplay::{Gameplay, GameplayError, PreparedGameplay},
     circuit_registration::{self as registration, Target},
-    crp_export::{NewPart, floats, primitive_parts, sort_parts, write_circuit},
+    crp_export::{NewPart, floats, primitive_parts, sort_parts, surface_materials, write_circuit},
     import::Installation,
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Vec2, Vec3};
 use nfs_assets::{GamePaths, track::TrackAssets};
-use nfs_formats::{
-    ais::RacingLine,
-    crp::{Crp, Primitive, prim_type, tags},
-    edg::EdgeFile,
-};
+use nfs_formats::crp::{Crp, Primitive, prim_type, tags};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -33,7 +30,7 @@ pub fn is_generated_road(name: &str, tag: u32) -> bool {
                 .is_some_and(|start| start.parse::<usize>().is_ok()))
 }
 
-#[derive(Deserialize, Serialize, rmcp::schemars::JsonSchema)]
+#[derive(Clone, Deserialize, Serialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
 pub struct Circuit {
@@ -49,20 +46,22 @@ pub struct Circuit {
     /// Use placed GLBs as the visual road in the final staged circuit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_imported_road: bool,
+    #[serde(flatten)]
+    pub gameplay: Gameplay,
 }
 
 #[derive(Clone, Copy)]
-struct Slice {
-    center: Vec3,
-    forward: Vec3,
-    right: Vec3,
-    up: Vec3,
-    left_edge: Vec3,
-    right_edge: Vec3,
+pub(crate) struct Slice {
+    pub center: Vec3,
+    pub forward: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub left_edge: Vec3,
+    pub right_edge: Vec3,
 }
 
 impl Slice {
-    fn half_width(self) -> f32 {
+    pub(crate) fn half_width(self) -> f32 {
         self.left_edge.distance(self.right_edge) * 0.5
     }
 }
@@ -78,7 +77,7 @@ impl Circuit {
         serde_json::from_slice(&json).context("Invalid circuit JSON")
     }
 
-    fn slices(&self) -> Result<Vec<Slice>> {
+    pub(crate) fn slices(&self) -> Result<Vec<Slice>> {
         ensure!(
             (1..=19).contains(&self.id.len())
                 && self.id.as_bytes()[0].is_ascii_lowercase()
@@ -216,6 +215,11 @@ impl Circuit {
         validate_ribbon(&slices)?;
         Ok(slices)
     }
+
+    pub(crate) fn prepare_gameplay(&self) -> Result<PreparedGameplay> {
+        let slices = self.slices()?;
+        Ok(self.gameplay.prepare(&slices)?)
+    }
 }
 
 fn planar(p: Vec3) -> Vec2 {
@@ -306,6 +310,7 @@ pub fn generate(
     targets: &[Target],
 ) -> Result<PathBuf> {
     let slices = circuit.slices()?;
+    let gameplay = circuit.gameplay.prepare(&slices)?;
     let source = Installation::discover(root)?;
     let parent = parent
         .canonicalize()
@@ -362,6 +367,8 @@ pub fn generate(
         &fs::read(source.root.join(&template_file.geometry))?,
         &slices,
         id,
+        &gameplay.surfaces,
+        gameplay.start_slice,
     )?;
     let geom = if circuit.use_imported_road {
         geom
@@ -392,36 +399,16 @@ pub fn generate(
         "CAMERA_ELEMENT 4\n{x} {y} {z}\n1 0 0 0 1 0 0 0 1\n0 0 1\n1 1 12 0 1 3 1 37.5 0.6\n0 0 0\nCircuit camera\n"
     );
     fs::write(track_dir.join(format!("{id}_cameras.scn")), camera)?;
-    for suffix in ["_fstart.scn", "_bstart.scn"] {
-        fs::write(track_dir.join(format!("{id}{suffix}")), b"")?;
-    }
-    let mut edg = 29087u32.to_le_bytes().to_vec();
-    for i in 0..slices.len() {
-        let a = slices[i];
-        let b = slices[(i + 1) % slices.len()];
-        for (p, q) in [(a.right_edge, b.right_edge), (b.left_edge, a.left_edge)] {
-            edg.extend(0x10u32.to_le_bytes());
-            edg.extend(floats(p.to_array().into_iter().chain(q.to_array())));
-        }
-    }
-    ensure!(
-        EdgeFile::parse(&edg)?.segments.len() == 2 * slices.len(),
-        "Invalid generated barriers"
-    );
-    fs::write(track_dir.join(format!("{id}.edg")), edg)?;
-    let mut lsp = 1u32.to_le_bytes().to_vec();
-    lsp.extend(floats(
-        slices
-            .iter()
-            .flat_map(|slice| [slice.center.x, slice.center.z]),
-    ));
-    ensure!(
-        RacingLine::parse(&lsp)?.points.len() == slices.len(),
-        "Invalid generated racing line"
-    );
-    for backwards in [false, true] {
-        // The runtime indexes both files by the original slice ID, including in reverse.
-        fs::write(scratch.path().join(line_path(id, backwards)), &lsp)?;
+    fs::write(track_dir.join(format!("{id}.edg")), &gameplay.edges)?;
+    for (index, suffix) in ["_fstart.scn", "_bstart.scn"].into_iter().enumerate() {
+        fs::write(
+            track_dir.join(format!("{id}{suffix}")),
+            &gameplay.scenes[index],
+        )?;
+        fs::write(
+            scratch.path().join(line_path(id, index != 0)),
+            &gameplay.lines[index],
+        )?;
     }
     fs::write(
         scratch.path().join(marker(id)),
@@ -436,14 +423,35 @@ pub fn generate(
     let geometry = generated_assets.build_geometry()?;
     let materials = generated_assets.materials()?;
     let grid = geometry.collision_grid(30.0, &|material| materials[usize::from(material)].flags);
-    for (index, slice) in slices.iter().enumerate() {
+    for index in 0..slices.len() {
+        let [a, b, c] = crate::circuit_gameplay::road_triangles(&slices, index)[0];
+        let sample = (a + b + c) / 3.0;
+        let found = grid.find_patch_height(sample + Vec3::Y);
+        let surface = gameplay.surfaces[index];
         ensure!(
-            grid.find_patch_height(slice.center + Vec3::Y)
-                .is_some_and(
-                    |(flags, height)| flags & 0xf == 1 && (height - slice.center.y).abs() < 0.05
-                ),
-            "Generated road does not cover route and start sample {index}"
+            if surface == 0 {
+                found.is_none()
+            } else {
+                found.is_some_and(|(flags, height)| {
+                    flags & 0xf == u32::from(surface) && (height - sample.y).abs() < 0.05
+                })
+            },
+            "Generated road collision does not match surface {surface} at section {index}"
         );
+    }
+    if let Some(position) = circuit.gameplay.start_position {
+        let point = Vec3::from(position);
+        if !grid
+            .find_patch_height(point + Vec3::Y)
+            .is_some_and(|(_, h)| (h - point.y).abs() <= 0.5)
+        {
+            return Err(GameplayError::position(
+                "off_road_start",
+                "Start is outside the drivable road",
+                position,
+            )
+            .into());
+        }
     }
     Installation::discover(scratch.path())?.load(id)?;
     let published = parent.join(format!("track-{id}-{}", uuid::Uuid::new_v4()));
@@ -452,7 +460,13 @@ pub fn generate(
     Ok(published)
 }
 
-fn road_crp(template: &[u8], slices: &[Slice], id: &str) -> Result<Vec<u8>> {
+fn road_crp(
+    template: &[u8],
+    slices: &[Slice],
+    id: &str,
+    surfaces: &[u8],
+    start_slice: usize,
+) -> Result<Vec<u8>> {
     let source = nfs_formats::refpack::maybe_decompress(template)?;
     let crp = Crp::parse(&source)?;
     let materials = crp.materials(&source)?;
@@ -473,7 +487,11 @@ fn road_crp(template: &[u8], slices: &[Slice], id: &str) -> Result<Vec<u8>> {
         );
     }
     let mut simd = Vec::new();
-    for (i, slice) in slices.iter().enumerate() {
+    for (i, slice) in slices[start_slice..]
+        .iter()
+        .chain(&slices[..start_slice])
+        .enumerate()
+    {
         simd.extend(u32::try_from(i)?.to_le_bytes());
         simd.extend(floats(
             [slice.center, slice.up, slice.forward, slice.right]
@@ -503,6 +521,16 @@ fn road_crp(template: &[u8], slices: &[Slice], id: &str) -> Result<Vec<u8>> {
             )
             .with_metadata(entry.kind_byte(), entry.b()),
         );
+    }
+    let material_for_surface = surface_materials(
+        surfaces.iter().map(|&surface| (road, surface)),
+        &material_parts,
+        &materials,
+    )?;
+    for material in material_for_surface.values() {
+        if let Some(part) = &material.part {
+            material_parts.push(part.clone());
+        }
     }
     let texture_reference = crp
         .material_entries
@@ -538,7 +566,7 @@ fn road_crp(template: &[u8], slices: &[Slice], id: &str) -> Result<Vec<u8>> {
                 prim_type: prim_type::LIST,
                 // Static road parts enter the renderer's near list.
                 flags: 0x0202,
-                material: u16::try_from(road)?,
+                material: material_for_surface[&(road, surfaces[i])].index,
                 key_hi: 0x8000,
                 sphere: [
                     center.x,
@@ -583,8 +611,155 @@ fn road_crp(template: &[u8], slices: &[Slice], id: &str) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn oval() -> Circuit {
+        let points: Vec<_> = (0..120)
+            .map(|index| {
+                let angle = std::f32::consts::TAU * index as f32 / 120.0;
+                [120.0 * angle.cos(), 0.0, 80.0 * angle.sin()]
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "id": "gameplay_oval", "width": 14.0, "centerline": points,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn route_gameplay_defaults_and_validation() {
+        use crate::circuit_gameplay::Direction;
+        use nfs_formats::{ais::RacingLine, edg::EdgeFile, scn::Scene};
+        let route = oval();
+        let slices = route.slices().unwrap();
+        let baseline = route.prepare_gameplay().unwrap();
+        assert!(baseline.scenes.iter().all(Vec::is_empty));
+        assert!(baseline.surfaces.iter().all(|&surface| surface == 1));
+        assert_eq!(baseline.lines[0], baseline.lines[1]);
+        assert_eq!(
+            EdgeFile::parse(&baseline.edges).unwrap().segments.len(),
+            slices.len() * 2
+        );
+
+        let mut json = serde_json::to_value(&route).unwrap();
+        assert!(json.get("surfaces").is_none());
+        json["direction"] = serde_json::json!("backward");
+        json["start_position"] = serde_json::json!(route.centerline[0]);
+        json["surfaces"] =
+            serde_json::json!([{"first_section": 2, "end_section": 8, "surface_type": 3}]);
+        json["barriers"] = serde_json::json!({"left_offset": 0.5, "left_material": 32});
+        json["right_barrier_gaps"] = serde_json::json!([{"first_section": 2, "end_section": 3}]);
+        let mut points: Vec<_> = slices
+            .iter()
+            .map(|slice| (slice.center + slice.right).to_array())
+            .collect();
+        points.push(points[0]);
+        json["forward_line"] = serde_json::json!(points);
+        let custom: Circuit = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(custom.gameplay.direction, Some(Direction::Backward));
+        let gameplay = custom.prepare_gameplay().unwrap();
+        assert_eq!(gameplay.start_slice, 0);
+        let scenes = gameplay
+            .scenes
+            .each_ref()
+            .map(|bytes| Scene::parse(std::str::from_utf8(bytes).unwrap()).unwrap());
+        assert_eq!(scenes[0].elements[0].position, route.centerline[0]);
+        assert_eq!(scenes[1].elements[0].position, route.centerline[0]);
+        assert_eq!(scenes[0].elements[0].params[0][0], 2.0);
+        assert_eq!(scenes[1].elements[0].params[0][0], 2.0);
+        assert_eq!(
+            Vec3::from(scenes[0].elements[0].orientation.unwrap()[0]),
+            -Vec3::from(scenes[1].elements[0].orientation.unwrap()[0])
+        );
+        let edg = EdgeFile::parse(&gameplay.edges).unwrap();
+        assert_eq!(edg.segments.len(), slices.len() * 2 - 1);
+        assert_eq!(edg.segments[1].tag, 32);
+        assert_eq!(edg.segments[4].tag, 32);
+        assert!((Vec3::from(edg.segments[1].p2).distance(slices[0].left_edge) - 0.5).abs() < 1e-4);
+        for line in &gameplay.lines {
+            let line = RacingLine::parse(line).unwrap();
+            assert_eq!(
+                line.points,
+                points[..slices.len()]
+                    .iter()
+                    .map(|point| [point[0], point[2]])
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        let expect = |json: serde_json::Value, code| {
+            let error = serde_json::from_value::<Circuit>(json)
+                .unwrap()
+                .prepare_gameplay()
+                .err()
+                .unwrap();
+            assert_eq!(error.downcast_ref::<GameplayError>().unwrap().code, code);
+        };
+        let mut invalid = json.clone();
+        invalid["surfaces"][0]["surface_type"] = 16.into();
+        expect(invalid, "invalid_surface");
+        let mut invalid = json.clone();
+        invalid["barriers"]["left_offset"] = (-1).into();
+        expect(invalid, "invalid_barrier");
+        let mut invalid = json.clone();
+        invalid["start_position"] = serde_json::json!([0, 0, 0]);
+        expect(invalid, "off_road_start");
+        let mut invalid = json.clone();
+        invalid["forward_line"][slices.len()] = serde_json::json!([1, 2, 3]);
+        expect(invalid, "invalid_racing_line");
+        let mut invalid = json.clone();
+        invalid["direction"] = "sideways".into();
+        assert!(serde_json::from_value::<Circuit>(invalid).is_err());
+        json["unexpected"] = true.into();
+        assert!(serde_json::from_value::<Circuit>(json).is_err());
+    }
+
+    #[test]
+    fn road_materials_and_surface_replacement_round_trip() {
+        let route = oval();
+        let slices = route.slices().unwrap();
+        let mut bytes = vec![0; 76];
+        bytes[0..4].copy_from_slice(&1_u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&4_u32.to_le_bytes());
+        bytes[16..22].copy_from_slice(b"Opaque");
+        bytes[40..44].copy_from_slice(b"base");
+        let template = write_circuit(
+            vec![vec![NewPart::level(tags::NAME, b"Template\0".to_vec())]],
+            vec![
+                NewPart::part(tags::MT, 0, 1, bytes),
+                NewPart::part(tags::SN, 0, 1, b"template.fsh\0".to_vec()),
+            ],
+        )
+        .unwrap();
+        let mut surfaces = vec![1; slices.len()];
+        surfaces[..3].copy_from_slice(&[0, 3, 15]);
+        let crp = road_crp(&template, &slices, &route.id, &surfaces, 0).unwrap();
+        let crp = crate::crp_export::static_circuit(&crp, &route.id, &[], false)
+            .unwrap()
+            .0;
+        let check = |bytes: &[u8], expected: &[u8]| {
+            let crp = Crp::parse(bytes).unwrap();
+            let articles = crp.articles(bytes).unwrap();
+            let materials = crp.materials(bytes).unwrap();
+            let road = crp.article_geometry(bytes, &articles[0]).unwrap();
+            assert_eq!(
+                road.primitives[..expected.len()]
+                    .iter()
+                    .map(|primitive| {
+                        let material = &materials[usize::from(primitive.material)];
+                        assert_eq!(material.texture, *b"base");
+                        material.flags as u8 & 0xf
+                    })
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        };
+        check(&crp, &[0, 3, 15, 1]);
+        let edited =
+            crate::crp_export::write_surfaces(&crp, &[((0, 1), 4), ((0, 3), 15)].into()).unwrap();
+        check(&edited, &[0, 4, 15, 15]);
+    }
 
     #[test]
     fn measured_edges_preserve_banking_and_section_width() {
@@ -605,6 +780,7 @@ mod tests {
             centerline: Vec::new(),
             road_edges: edges,
             use_imported_road: false,
+            gameplay: Gameplay::default(),
         };
         let slices = route.slices().unwrap();
         assert_eq!(slices[0].left_edge, Vec3::new(94.0, 1.0, 0.0));
@@ -630,6 +806,7 @@ mod tests {
             width: Some(12.0),
             road_edges: Vec::new(),
             use_imported_road: false,
+            gameplay: Gameplay::default(),
             centerline,
         };
         let slices = circuit.slices().unwrap();
@@ -646,6 +823,7 @@ mod tests {
             width: Some(width),
             road_edges: Vec::new(),
             use_imported_road: false,
+            gameplay: Gameplay::default(),
             centerline: (0..192)
                 .map(|i| {
                     let angle = std::f32::consts::TAU * i as f32 / 192.0;

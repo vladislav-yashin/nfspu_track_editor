@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, ensure};
-use nfs_formats::edg::EdgeSegment;
 use nfs_formats::scn::{ElementKind, Scene};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,6 +18,9 @@ use crate::{
     objects::{LibraryAsset, MeshKey, Object, Transform},
     textures::{Replacements, TextureCatalog, TexturePixels, TexturePreview, TextureState},
 };
+
+#[path = "document_gameplay.rs"]
+mod gameplay;
 
 pub type Position = [f32; 3];
 
@@ -42,10 +44,10 @@ struct Move {
 
 enum Edit {
     Camera(Move),
-    Edge {
-        id: usize,
-        before: EdgeSegment,
-        after: EdgeSegment,
+    Edges(Vec<collision_edges::EdgeChange>),
+    Gameplay {
+        before: Arc<gameplay::GameplayEdits>,
+        after: Arc<gameplay::GameplayEdits>,
     },
     Object {
         id: usize,
@@ -107,6 +109,7 @@ pub struct Document {
     object_scene: Option<Vec<u8>>,
     track_geometry: Vec<u8>,
     pub edges: Option<CollisionEdges>,
+    gameplay: Arc<gameplay::GameplayEdits>,
     saved_cameras: Option<Saved<Vec<Position>>>,
     saved_scene: Option<Saved<Vec<Option<Transform>>>>,
     saved_geometry: Option<Saved<Vec<Option<Transform>>>>,
@@ -246,6 +249,7 @@ impl Document {
             object_scene: None,
             track_geometry: Vec::new(),
             edges: None,
+            gameplay: Arc::default(),
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
@@ -675,12 +679,28 @@ impl Document {
             .as_ref()
             .and_then(|edges| edges.get(id))
             .context("Select an existing collision edge")?;
-        let after = collision_edges::edited_edge(before, endpoints, material)?;
-        let changed = !collision_edges::record_eq(before, after);
-        if changed {
-            self.commit(Edit::Edge { id, before, after });
+        let affected = self.replace_edges(&[collision_edges::EdgeReplacement {
+            id,
+            endpoints: collision_edges::endpoints_differ(before, endpoints).then_some(endpoints),
+            material,
+        }])?;
+        Ok(!affected.is_empty())
+    }
+
+    pub fn replace_edges(
+        &mut self,
+        replacements: &[collision_edges::EdgeReplacement],
+    ) -> Result<Vec<usize>> {
+        let changes = self
+            .edges
+            .as_ref()
+            .context("The active track has no EDG collision records")?
+            .prepare_many(replacements)?;
+        let affected = changes.iter().map(|change| change.id).collect();
+        if !changes.is_empty() {
+            self.commit(Edit::Edges(changes));
         }
-        Ok(changed)
+        Ok(affected)
     }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
@@ -711,11 +731,17 @@ impl Document {
 
     fn apply(&mut self, edit: &Edit, forward: bool) {
         match *edit {
-            Edit::Edge { id, before, after } => {
+            Edit::Edges(ref changes) => {
                 self.edges
                     .as_mut()
                     .expect("Edge history has an EDG")
-                    .set(id, if forward { after } else { before });
+                    .set_many(changes, forward);
+            }
+            Edit::Gameplay {
+                ref before,
+                ref after,
+            } => {
+                self.gameplay = Arc::clone(if forward { after } else { before });
             }
             Edit::Camera(ref movement) => {
                 self.cameras[movement.id].position = if forward {
@@ -824,7 +850,7 @@ impl Document {
     }
 
     pub fn has_unsaved_changes(&self) -> bool {
-        self.has_in_place_changes() || self.has_edge_changes()
+        self.has_in_place_changes() || self.has_edge_changes() || self.gameplay.changed()
     }
 
     pub fn has_edge_changes(&self) -> bool {
@@ -932,6 +958,7 @@ impl Document {
 
     pub fn can_stage_track(&self) -> bool {
         self.can_import_objects()
+            || (self.gameplay.changed() && self.textures.is_some())
             || (self.edges.is_some() && self.files.edg.is_some() && self.textures.is_some())
     }
 
@@ -963,15 +990,14 @@ impl Document {
             "Choose a staging directory outside the source installation"
         );
         let marker = crate::circuit::marker(&self.files.id);
-        let manifest_path = self.installation.join(&marker);
-        let generated = manifest_path.is_file();
+        let circuit = self.generated_circuit()?;
+        let generated = circuit.is_some();
         ensure!(
             generated || targets.is_empty(),
             "Registration requires a generated circuit"
         );
-        let crp = self.geometry_bytes()?;
-        let (crp, baked) = if generated {
-            let circuit = crate::circuit::Circuit::read(&manifest_path)?;
+        let crp = self.gameplay_geometry_bytes()?;
+        let (crp, baked) = if let Some(circuit) = &circuit {
             crate::crp_export::static_circuit(
                 &crp,
                 &self.files.id,
@@ -992,6 +1018,15 @@ impl Document {
             (self.files.geometry.clone(), crp),
             (self.files.fsh.clone(), fsh),
         ];
+        let active_gameplay = circuit
+            .as_ref()
+            .filter(|circuit| {
+                self.gameplay.route.is_some()
+                    || circuit.gameplay.start_position.is_some()
+                    || circuit.gameplay.direction.is_some()
+            })
+            .map(|circuit| circuit.prepare_gameplay())
+            .transpose()?;
         if let Some((path, _)) = self
             .files
             .object_scene
@@ -1006,11 +1041,22 @@ impl Document {
                 |object| matches!(object.source, MeshKey::Scn(tag) if baked.contains(&tag)),
             )?;
             if generated {
+                let backwards = active_gameplay.as_ref().map_or_else(
+                    || Ok(scene.clone()),
+                    |gameplay| {
+                        crate::circuit_gameplay::merge_start_scene(&scene, &gameplay.scenes[1])
+                    },
+                )?;
                 resources.push((
                     path.with_file_name(format!("{}_bstart.scn", self.files.id)),
-                    scene.clone(),
+                    backwards,
                 ));
             }
+            let scene = if let Some(gameplay) = &active_gameplay {
+                crate::circuit_gameplay::merge_start_scene(&scene, &gameplay.scenes[0])?
+            } else {
+                scene
+            };
             resources.push((path.clone(), scene));
         }
         if let Some((path, edges)) = self.files.edg.as_ref().zip(self.edges.as_ref()) {
@@ -1022,7 +1068,21 @@ impl Document {
             if !targets.is_empty() {
                 registrations.retain(|entry| entry.directory.as_os_str().is_empty());
             }
-            let mut paths = vec![marker];
+            let mut paths = Vec::new();
+            if let (Some(circuit), Some(gameplay)) = (&self.gameplay.route, &active_gameplay) {
+                resources.push((marker, serde_json::to_vec(circuit.as_ref())?));
+                for (index, bytes) in gameplay.lines.iter().enumerate() {
+                    resources.push((
+                        crate::circuit::line_path(&self.files.id, index != 0),
+                        bytes.clone(),
+                    ));
+                }
+            } else {
+                paths.push(marker);
+                paths.extend(
+                    [false, true].map(|reverse| crate::circuit::line_path(&self.files.id, reverse)),
+                );
+            }
             if registrations.is_empty() {
                 paths.push(PathBuf::from(crate::circuit::TRACK_TABLE));
             }
@@ -1040,9 +1100,6 @@ impl Document {
             if !registrations.is_empty() {
                 resources.push(registration::manifest(&registrations)?);
             }
-            paths.extend(
-                [false, true].map(|reverse| crate::circuit::line_path(&self.files.id, reverse)),
-            );
             let dir = self
                 .files
                 .geometry

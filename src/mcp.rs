@@ -1,5 +1,8 @@
 use crate::{
     circuit::{self, Circuit},
+    circuit_gameplay::{Direction, GameplayError, PrimitiveSurfaceAssignment, SurfaceAssignment},
+    collision_edges::{self, EdgeEditError, EdgeReplacement, EffectiveEdge},
+    collision_probe::CarBox,
     document::{Document, EditConflict, MoveRequest, ObjectEdit, Position},
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     textures::MAX_PNG_BYTES,
@@ -74,6 +77,62 @@ struct StageCircuitRequest {
     staging_directory: PathBuf,
     #[serde(default)]
     registration_targets: Vec<crate::circuit_registration::Target>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct GameplayTarget {
+    document_id: String,
+    expected_revision: u64,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ReplaceEdgesRequest {
+    #[serde(flatten)]
+    target: GameplayTarget,
+    replacements: Vec<EdgeReplacement>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct AssignSurfacesRequest {
+    #[serde(flatten)]
+    target: GameplayTarget,
+    #[serde(default)]
+    sections: Vec<SurfaceAssignment>,
+    #[serde(default)]
+    primitives: Vec<PrimitiveSurfaceAssignment>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct SetStartRequest {
+    #[serde(flatten)]
+    target: GameplayTarget,
+    /// Game-space XYZ metres on the road.
+    position: Option<Position>,
+    /// Forward or backward. Omit to keep the current direction.
+    direction: Option<String>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct SetRacingLineRequest {
+    #[serde(flatten)]
+    target: GameplayTarget,
+    /// Forward or backward. Supply points in original route order.
+    direction: String,
+    /// XYZ metres, one point per slice. Omit to restore the derived line.
+    points: Option<Vec<Position>>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ProbeCollisionRequest {
+    position: Position,
+    velocity: Option<Position>,
+    car_box: Option<CarBox>,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -206,6 +265,33 @@ fn texture_error(error: anyhow::Error, code: &str) -> CallToolResult {
     }))
 }
 
+fn gameplay_error(error: anyhow::Error, code: &str) -> CallToolResult {
+    if let Some(error) = error.downcast_ref::<GameplayError>() {
+        return CallToolResult::structured_error(json!(error));
+    }
+    if let Some(error) = error.downcast_ref::<EdgeEditError>() {
+        return CallToolResult::structured_error(json!({
+            "code": "invalid_edge", "edge_id": error.edge_id, "message": error.message,
+        }));
+    }
+    texture_error(error, code)
+}
+
+fn parse_direction(direction: &str, position: Option<Position>) -> Result<Direction> {
+    match direction {
+        "forward" => Ok(Direction::Forward),
+        "backward" => Ok(Direction::Backward),
+        _ => Err(GameplayError {
+            position,
+            ..GameplayError::new(
+                "invalid_direction",
+                format!("Unsupported race direction {direction:?}; use forward or backward"),
+            )
+        }
+        .into()),
+    }
+}
+
 fn path_import_error(error: anyhow::Error, path: &std::path::Path) -> CallToolResult {
     CallToolResult::structured_error(json!({
         "code": if error.is::<EditConflict>() { "conflict" } else { "invalid_import" },
@@ -248,6 +334,41 @@ fn inspection(document: &Document, prepared: &Prepared, bindings: &Bindings) -> 
 }
 
 impl EditorTools {
+    fn read_gameplay(
+        &self,
+        read: impl FnOnce(&Document) -> Result<serde_json::Value>,
+    ) -> CallToolResult {
+        let active = self.document.lock().expect("editor state");
+        let result = active
+            .as_ref()
+            .ok_or_else(|| GameplayError::new("no_document", "Open a track first").into())
+            .and_then(read);
+        match result {
+            Ok(result) => CallToolResult::structured(result),
+            Err(error) => gameplay_error(error, "cannot_read_gameplay"),
+        }
+    }
+
+    fn edit_gameplay(
+        &self,
+        target: GameplayTarget,
+        edit: impl FnOnce(&mut Document) -> Result<serde_json::Value>,
+    ) -> CallToolResult {
+        let mut active = self.document.lock().expect("editor state");
+        let result = (|| {
+            let document = active.as_mut().ok_or(EditConflict)?;
+            document.check_revision(&target.document_id, target.expected_revision)?;
+            edit(document)
+        })();
+        match result {
+            Ok(result) => {
+                self.ui.request_repaint();
+                CallToolResult::structured(result)
+            }
+            Err(error) => gameplay_error(error, "invalid_gameplay_edit"),
+        }
+    }
+
     fn prepare_path_import(
         &self,
         request: &InspectObjectImportPathRequest,
@@ -302,14 +423,14 @@ impl EditorTools {
                 &request.registration_targets,
             )?;
             let registration = crate::circuit_registration::registrations(&path)?;
-            Ok(json!({ "package": path, "track_id": request.circuit.id, "track_resources": "GameData/Track", "registration": registration }))
+            Ok(json!({ "package": path, "track_id": request.circuit.id, "track_resources": "GameData/Track", "registration": registration, "direction": request.circuit.gameplay.direction.unwrap_or_default() }))
         })
         .await
         .context("Circuit generator stopped")
         .and_then(|result| result);
         match result {
             Ok(result) => CallToolResult::structured(result),
-            Err(error) => texture_error(error, "invalid_circuit"),
+            Err(error) => gameplay_error(error, "invalid_circuit"),
         }
     }
 
@@ -363,8 +484,109 @@ impl EditorTools {
         .and_then(|result| result);
         match result {
             Ok(result) => CallToolResult::structured(result),
-            Err(error) => texture_error(error, "cannot_stage_track"),
+            Err(error) => gameplay_error(error, "cannot_stage_track"),
         }
+    }
+
+    #[tool(
+        description = "List the active track's existing EDG records, material bytes, and effective endpoints."
+    )]
+    fn list_collision_edges(&self) -> CallToolResult {
+        self.read_gameplay(|document| {
+            let edges = document.edges.as_ref().ok_or_else(|| GameplayError::new("no_collision_data", "The active track has no EDG data"))?;
+            let records = edges.iter().map(|(id, edge)| {
+                let effective = EffectiveEdge::new(edge);
+                let material = edge.loaded().2 as u8;
+                json!({
+                    "id": id, "endpoints": [edge.p1, edge.p2], "material": material,
+                    "material_name": collision_edges::material_name(material),
+                    "effective_endpoints": effective.endpoints, "filtered": effective.filtered,
+                    "collapsed": effective.collapsed,
+                })
+            }).collect::<Vec<_>>();
+            Ok(json!({ "document_id": Document::context(Some(document)).document_id, "revision": document.revision(), "edges": records }))
+        })
+    }
+
+    #[tool(
+        description = "Replace endpoints or material on existing EDG records in one undoable edit."
+    )]
+    fn replace_collision_edges(
+        &self,
+        Parameters(request): Parameters<ReplaceEdgesRequest>,
+    ) -> CallToolResult {
+        self.edit_gameplay(request.target, |document| {
+            let ids = document.replace_edges(&request.replacements)?;
+            Ok(json!({ "revision": document.revision(), "changed": !ids.is_empty(), "affected_ids": ids }))
+        })
+    }
+
+    #[tool(
+        description = "List current road surface types with route section or CRP primitive IDs."
+    )]
+    fn get_surface_map(&self) -> CallToolResult {
+        self.read_gameplay(|document| {
+            Ok(json!({ "document_id": Document::context(Some(document)).document_id, "revision": document.revision(), "surfaces": document.surface_map()? }))
+        })
+    }
+
+    #[tool(
+        description = "Assign surface types 0–15 to generated circuit sections or existing road primitives as one undoable edit."
+    )]
+    fn assign_surfaces(
+        &self,
+        Parameters(request): Parameters<AssignSurfacesRequest>,
+    ) -> CallToolResult {
+        self.edit_gameplay(request.target, |document| {
+            let (changed, surfaces) =
+                document.assign_surfaces(&request.sections, &request.primitives)?;
+            Ok(json!({ "revision": document.revision(), "changed": changed, "surfaces": surfaces }))
+        })
+    }
+
+    #[tool(
+        description = "Set a generated circuit's on-road start position and preferred race direction."
+    )]
+    fn set_circuit_start(
+        &self,
+        Parameters(request): Parameters<SetStartRequest>,
+    ) -> CallToolResult {
+        self.edit_gameplay(request.target, |document| {
+            let direction = request
+                .direction
+                .as_deref()
+                .map(|direction| parse_direction(direction, request.position))
+                .transpose()?;
+            let (changed, start) = document.set_start(request.position, direction)?;
+            Ok(json!({ "revision": document.revision(), "changed": changed, "start": start }))
+        })
+    }
+
+    #[tool(
+        description = "Set a generated circuit's forward or backward racing line using original route slice order."
+    )]
+    fn set_racing_line(
+        &self,
+        Parameters(request): Parameters<SetRacingLineRequest>,
+    ) -> CallToolResult {
+        self.edit_gameplay(request.target, |document| {
+            let direction = parse_direction(&request.direction, None)?;
+            let (changed, line) = document.set_racing_line(direction, request.points)?;
+            Ok(json!({ "revision": document.revision(), "changed": changed, "line": line }))
+        })
+    }
+
+    #[tool(
+        description = "Probe patch and wall contact at a game-space point or for an oriented car box. Does not edit the document."
+    )]
+    fn probe_collision(
+        &self,
+        Parameters(request): Parameters<ProbeCollisionRequest>,
+    ) -> CallToolResult {
+        self.read_gameplay(|document| {
+            let probes = document.probe_collision(request.position, request.velocity, request.car_box)?;
+            Ok(json!({ "document_id": Document::context(Some(document)).document_id, "revision": document.revision(), "probes": probes }))
+        })
     }
 
     #[tool(
@@ -764,6 +986,336 @@ mod tests {
         net::TcpStream,
         time::Duration,
     };
+
+    #[test]
+    fn collision_edge_batch_is_atomic_over_mcp() {
+        use crate::collision_edges::CollisionEdges;
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for (id, x) in [0.0f32, 1.0, 2.0].into_iter().enumerate() {
+            edg.extend((0x40000010u32 + ((id as u32) << 8)).to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.edges = Some(CollisionEdges::parse(edg.clone()).unwrap());
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]["structuredContent"]
+                .clone()
+        };
+        let list = tool(2, "list_collision_edges", json!({}));
+        assert_eq!(list["revision"], 0);
+        assert_eq!(list["edges"].as_array().unwrap().len(), 3);
+        let request = |replacements| json!({"document_id": list["document_id"], "expected_revision": 0, "replacements": replacements});
+        let invalid = tool(
+            3,
+            "replace_collision_edges",
+            request(json!([
+                {"id": 0, "material": 32}, {"id": 2, "endpoints": [[0, 0, 0], [0, 1, 0]]}
+            ])),
+        );
+        assert_eq!(invalid["code"], "invalid_edge");
+        assert_eq!(invalid["edge_id"], 2);
+        assert_eq!(tool(4, "list_collision_edges", json!({})), list);
+        let request = request(json!([{"id": 0, "material": 32}, {"id": 2, "material": 48}]));
+        let result = tool(5, "replace_collision_edges", request.clone());
+        assert_eq!(
+            result,
+            json!({"revision": 1, "changed": true, "affected_ids": [0, 2]})
+        );
+        assert_eq!(
+            tool(6, "replace_collision_edges", request)["code"],
+            "conflict"
+        );
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        let after = document.edges.as_ref().unwrap().serialize().unwrap();
+        let mut expected = edg.clone();
+        expected[4] = 32;
+        expected[4 + 2 * 28] = 48;
+        assert_eq!(after, expected);
+        document.undo();
+        assert_eq!(document.edges.as_ref().unwrap().serialize().unwrap(), edg);
+        assert!(!document.can_undo());
+        document.redo();
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed Porsche Unleashed data; writes to external staging only"]
+    fn gameplay_package_round_trip_through_mcp() {
+        use crate::{circuit::tests::oval, import::Installation};
+        use nfs_assets::{GamePaths, track::TrackAssets};
+        use nfs_formats::scn::ElementKind;
+        use std::{fs, path::Path};
+        let root = PathBuf::from(std::env::var_os("TRACK_EDITOR_TEST_INSTALLATION").unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let external_stage =
+            std::env::var_os("TRACK_EDITOR_TEST_GAMEPLAY_STAGE").map(PathBuf::from);
+        let stage = external_stage.as_deref().unwrap_or(temp.path());
+        let shared = Arc::new(Mutex::new(None));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect_with_timeout(&endpoint, Duration::from_secs(60));
+        let tool = |id, name, arguments| {
+            let result = call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            );
+            assert!(
+                result["result"]["structuredContent"].is_object(),
+                "{result:#}"
+            );
+            result["result"]["structuredContent"].clone()
+        };
+        let route = oval();
+        let slices = route.slices().unwrap();
+        let forward: Vec<_> = slices
+            .iter()
+            .map(|slice| (slice.center + slice.right * 0.5).to_array())
+            .collect();
+        let backward: Vec<_> = slices
+            .iter()
+            .map(|slice| (slice.center - slice.right * 0.5).to_array())
+            .collect();
+        let start = slices[35].center.to_array();
+        let mut circuit = serde_json::to_value(&route).unwrap();
+        circuit["surfaces"] = json!([{"first_section": 8, "end_section": 15, "surface_type": 3}]);
+        circuit["left_barrier_gaps"] = json!([{"first_section": 5, "end_section": 7}]);
+        circuit["barriers"] = json!({"left_offset": 0.5, "left_material": 32});
+        circuit["direction"] = json!("backward");
+        circuit["start_position"] = json!(start);
+        circuit["forward_line"] = json!(forward);
+        circuit["backward_line"] = json!(backward);
+        let generated = tool(
+            2,
+            "create_circuit",
+            json!({
+                "source_installation": root, "template_track_id": "alps", "staging_directory": stage, "circuit": circuit,
+            }),
+        );
+        let package = Path::new(
+            generated["package"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{generated:#}")),
+        );
+        assert_eq!(generated["direction"], "backward");
+        let track = Installation::discover(package)
+            .unwrap()
+            .load(&route.id)
+            .unwrap();
+        let mut doc =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        doc.load_objects(track.objects, track.object_scene, track.track_geometry);
+        doc.load_assets(track.assets);
+        doc.load_textures(track.texture_catalog);
+        doc.edges = track.edges;
+        *shared.lock().unwrap() = Some(doc);
+        let map = tool(3, "get_surface_map", json!({}));
+        assert_eq!(map["surfaces"][8]["surface_type"], 3);
+        assert_eq!(map["surfaces"][7]["template_default"], true);
+        let target =
+            |revision| json!({"document_id": map["document_id"], "expected_revision": revision});
+        let mut args = target(0);
+        args["sections"] = json!([{"first_section": 8, "end_section": 10, "surface_type": 5}]);
+        let edit = tool(4, "assign_surfaces", args.clone());
+        assert_eq!(edit["revision"], 1, "{edit:#}");
+        assert_eq!(edit["surfaces"][8]["surface_type"], 5);
+        {
+            let mut active = shared.lock().unwrap();
+            let document = active.as_mut().unwrap();
+            document.undo();
+            assert_eq!(document.revision(), 2);
+            assert!(!document.can_undo());
+        }
+        assert_eq!(
+            tool(5, "get_surface_map", json!({}))["surfaces"][8]["surface_type"],
+            3
+        );
+        args["expected_revision"] = json!(2);
+        assert_eq!(tool(6, "assign_surfaces", args)["revision"], 3);
+        let mut args = target(3);
+        let moved_start = slices[37].center.to_array();
+        args["position"] = json!(moved_start);
+        assert_eq!(tool(7, "set_circuit_start", args)["start"]["slice"], 37);
+        let mut args = target(4);
+        args["position"] = json!([0, 0, 0]);
+        let invalid_start = tool(8, "set_circuit_start", args);
+        assert_eq!(invalid_start["code"], "off_road_start");
+        assert_eq!(invalid_start["position"], json!([0.0, 0.0, 0.0]));
+        let mut args = target(4);
+        args["direction"] = json!("forward");
+        args["points"] = json!([[0, 0, 0]]);
+        let bad_line = tool(9, "set_racing_line", args.clone());
+        assert_eq!(bad_line["code"], "invalid_racing_line");
+        assert_eq!(bad_line["point_index"], 1);
+        let corrected_forward: Vec<_> = slices
+            .iter()
+            .map(|slice| (slice.center + slice.right * 0.25).to_array())
+            .collect();
+        args["points"] = json!(corrected_forward);
+        let line = tool(10, "set_racing_line", args);
+        assert_eq!(line["revision"], 5, "{line:#}");
+        let probe = tool(11, "probe_collision", json!({"position": moved_start}));
+        assert_eq!(probe["revision"], 5, "{probe:#}");
+        assert_eq!(probe["probes"][0]["reason"], "on_road_suppression");
+        assert_eq!(probe["probes"][0]["patch"]["surface_type"], 1);
+        assert!(probe["probes"][0]["edge"]["edge_id"].is_number());
+        let slice = slices[37];
+        let center = slice.center + slice.right * 6.75 + glam::Vec3::Y * 0.5;
+        let yaw = slice.forward.x.atan2(slice.forward.z).to_degrees();
+        let sweep = tool(
+            14,
+            "probe_collision",
+            json!({
+                "position": center.to_array(), "velocity": (slice.right * 16.0).to_array(),
+                "car_box": {"half_extents": [1.0, 0.5, 1.0], "yaw_degrees": yaw},
+            }),
+        );
+        let hits = sweep["probes"].as_array().unwrap();
+        assert_eq!(hits.len(), 8);
+        assert!(
+            hits.iter().any(|hit| hit["contact"] == true
+                && hit["edge"]["material"] == 16
+                && hit["edge"]["contact_point"].is_array()),
+            "{sweep:#}"
+        );
+        assert!(
+            hits.iter()
+                .any(|hit| hit["reason"] == "on_road_suppression")
+        );
+        assert_eq!(tool(12, "get_editor_context", json!({}))["revision"], 5);
+        let mut args = target(5);
+        args["staging_directory"] = json!(stage);
+        let output = tool(13, "stage_track", args);
+        let staged = Path::new(
+            output["package"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{output:#}")),
+        );
+        println!("Gameplay package {}", staged.display());
+        let reopened = Installation::discover(staged)
+            .unwrap()
+            .load(&route.id)
+            .unwrap();
+        assert_eq!(reopened.edges.unwrap().len(), slices.len() * 2 - 2);
+        let paths = GamePaths {
+            root: staged.to_owned(),
+        };
+        let assets = TrackAssets::load(&paths, &route.id).unwrap();
+        let sim = assets
+            .crp
+            .level
+            .iter()
+            .find(|entry| entry.is_level(b"SimD"))
+            .unwrap();
+        let bytes = assets.crp.entry_data(&assets.crp_data, sim).unwrap();
+        let first = std::array::from_fn::<_, 3, _>(|axis| {
+            f32::from_le_bytes(bytes[4 + axis * 4..8 + axis * 4].try_into().unwrap())
+        });
+        assert_eq!(first, moved_start);
+        let materials = assets.materials().unwrap();
+        let grid = assets
+            .build_geometry()
+            .unwrap()
+            .collision_grid(20.0, &|index| materials[index as usize].flags);
+        for (index, surface) in [(7, 1), (8, 5), (9, 5), (10, 3), (14, 3), (15, 1)] {
+            let point = slices[index].center.midpoint(slices[index + 1].center);
+            assert_eq!(grid.find_patch_height(point).unwrap().0 & 0xf, surface);
+        }
+        for scene in [
+            assets.start_forward.as_ref().unwrap(),
+            assets.start_backward.as_ref().unwrap(),
+        ] {
+            let triggers: Vec<_> = scene.of_kind(&ElementKind::Trigger).collect();
+            assert_eq!(triggers.len(), 1);
+            assert_eq!(triggers[0].position, moved_start);
+        }
+        for reverse in [false, true] {
+            let line = assets.racing_line(&paths, reverse).unwrap();
+            let expected = if reverse {
+                &backward
+            } else {
+                &corrected_forward
+            };
+            assert_eq!(
+                line.points,
+                expected[37..]
+                    .iter()
+                    .chain(&expected[..37])
+                    .map(|point| [point[0], point[2]])
+                    .collect::<Vec<_>>()
+            );
+        }
+        for reverse in [false, true] {
+            let original = fs::read(package.join(circuit::line_path(&route.id, reverse))).unwrap();
+            let expected = if reverse { &backward } else { &forward };
+            let original = nfs_formats::ais::RacingLine::parse(&original).unwrap();
+            assert_eq!(
+                original.points,
+                expected[35..]
+                    .iter()
+                    .chain(&expected[..35])
+                    .map(|point| [point[0], point[2]])
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        let track = Installation::discover(&root).unwrap().load("alps").unwrap();
+        let geometry_path = track.files.geometry.clone();
+        let mut doc =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        doc.load_objects(track.objects, track.object_scene, track.track_geometry);
+        doc.load_textures(track.texture_catalog);
+        doc.edges = track.edges;
+        *shared.lock().unwrap() = Some(doc);
+        let map = tool(15, "get_surface_map", json!({}));
+        let primitive = map["surfaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["surface_type"] == 1)
+            .unwrap();
+        let ids = json!({
+            "document_id": map["document_id"], "expected_revision": 0,
+            "primitives": [{"article_id": primitive["article_id"], "primitive_id": primitive["primitive_id"], "surface_type": 4}],
+        });
+        let mut invalid = ids.clone();
+        invalid["primitives"][0]["surface_type"] = json!(-1);
+        let error = tool(16, "assign_surfaces", invalid);
+        assert_eq!(error["surface_type"], -1);
+        assert_eq!(error["article_id"], primitive["article_id"]);
+        let updated = tool(17, "assign_surfaces", ids);
+        assert_eq!(updated["revision"], 1, "{updated:#}");
+        let mut snapshot = target(1);
+        snapshot["document_id"] = map["document_id"].clone();
+        snapshot["staging_directory"] = json!(temp.path());
+        let output = tool(18, "stage_track", snapshot);
+        let staged = Path::new(
+            output["package"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{output:#}")),
+        );
+        let bytes = fs::read(staged.join(geometry_path)).unwrap();
+        let crp = nfs_formats::crp::Crp::parse(&bytes).unwrap();
+        let articles = crp.articles(&bytes).unwrap();
+        let materials = crp.materials(&bytes).unwrap();
+        let article = &articles[primitive["article_id"].as_u64().unwrap() as usize];
+        let geometry = crp.article_geometry(&bytes, article).unwrap();
+        let index = primitive["primitive_id"].as_u64().unwrap() as usize;
+        assert_eq!(
+            materials[usize::from(geometry.primitives[index].material)].flags & 0xf,
+            4
+        );
+    }
 
     #[test]
     fn local_endpoint_rejects_browser_and_untrusted_host_requests() {

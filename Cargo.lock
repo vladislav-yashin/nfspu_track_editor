@@ -2495,6 +2495,7 @@ dependencies = [
  "jpeg-decoder",
  "nfs-assets",
  "nfs-formats",
+ "nfs-physics",
  "png",
  "rfd",
  "rmcp",

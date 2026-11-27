@@ -1,0 +1,452 @@
+use crate::{
+    circuit_gameplay::GameplayError,
+    collision_edges::{self, CollisionEdges, EffectiveEdge},
+    document::Position,
+};
+use anyhow::Result;
+use glam::{Vec2, Vec3};
+use nfs_formats::crp::{Base, BundleKind, Crp, tags};
+use nfs_physics::{
+    collision::{PatchSource, TriangleGrid},
+    track_tree::{TrackTree, TreeItem},
+    walls::{Wall, WallSet},
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct CarBox {
+    pub half_extents: Position,
+    #[serde(default)]
+    pub yaw_degrees: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    WallContact,
+    OnRoadSuppression,
+    MissingStartPatch,
+    PushTargetOffRoad,
+    NoContact,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PatchHit {
+    flags: u32,
+    surface_type: u32,
+    height: f32,
+    article_id: Option<usize>,
+    primitive_id: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EdgeHit {
+    edge_id: usize,
+    material: u8,
+    material_name: &'static str,
+    contact_point: Position,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Probe {
+    reason: Reason,
+    contact: bool,
+    on_road_suppressed: bool,
+    segment: [Position; 2],
+    patch: Option<PatchHit>,
+    start_patch: Option<PatchHit>,
+    edge: Option<EdgeHit>,
+    push_target: Option<Position>,
+    push_target_patch: Option<PatchHit>,
+    push: Position,
+    normal_speed: Option<f32>,
+}
+
+struct Collision {
+    grid: TriangleGrid,
+    walls: WallSet,
+    edges: Vec<(usize, u8)>,
+    tree: TrackTree,
+}
+
+impl Collision {
+    fn build(
+        grid: TriangleGrid,
+        edges: &CollisionEdges,
+        bundle_ranks: &[Option<usize>],
+    ) -> Result<Self> {
+        if grid.triangle_count() == 0 {
+            return Err(GameplayError::new(
+                "no_collision_data",
+                "The active track has no collision triangles",
+            )
+            .into());
+        }
+        let records: Vec<_> = edges
+            .iter()
+            .filter(|(_, edge)| !EffectiveEdge::new(*edge).filtered)
+            .collect();
+        if records.iter().any(|(_, edge)| {
+            edge.p1
+                .into_iter()
+                .chain(edge.p2)
+                .any(|value| !value.is_finite())
+        }) {
+            return Err(GameplayError::new(
+                "invalid_collision_data",
+                "An active EDG record has non-finite endpoints",
+            )
+            .into());
+        }
+        // WallSet allocates a dense grid over the loaded wall bounds.
+        let (min, max) = records
+            .iter()
+            .flat_map(|(_, edge)| {
+                let (a, b, _) = edge.loaded();
+                [a, b]
+            })
+            .map(|p| xz(p.into()))
+            .fold(
+                (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)),
+                |(min, max), point| (min.min(point), max.max(point)),
+            );
+        let cells = ((max - min) / 30.0).ceil().max(Vec2::ONE);
+        if cells.x * cells.y > 4_000_000.0 {
+            return Err(GameplayError::new(
+                "invalid_collision_data",
+                "The active EDG bounds exceed the collision probe grid limit",
+            )
+            .into());
+        }
+        let walls = WallSet::build(records.iter().map(|(_, edge)| edge.loaded()), 30.0);
+        let edges = records
+            .iter()
+            .map(|(id, edge)| (*id, edge.loaded().2 as u8))
+            .collect();
+        let patches = grid.patches();
+        let mut patch_order: Vec<_> = patches
+            .iter()
+            .enumerate()
+            .filter_map(|(index, patch)| {
+                let rank = if bundle_ranks.is_empty() {
+                    0
+                } else {
+                    bundle_ranks.get(patch.article).copied().flatten()?
+                };
+                Some((rank, patch.article, patch.primitive, index))
+            })
+            .collect();
+        patch_order.sort_unstable();
+        let order: Vec<_> = patch_order
+            .into_iter()
+            .map(|(_, _, _, index)| TreeItem::Patch(index))
+            .chain((0..walls.len()).map(TreeItem::Wall))
+            .collect();
+        let tree = TrackTree::build(&patches, &[], walls.walls(), &order);
+        Ok(Self {
+            grid,
+            walls,
+            edges,
+            tree,
+        })
+    }
+
+    fn patch(&self, point: Vec3) -> Option<PatchHit> {
+        let (flags, height) = self.grid.find_patch_height(point)?;
+        let source = self
+            .grid
+            .patches_at(point)
+            .find(|(triangle, h)| triangle.surface == flags && *h == height)
+            .and_then(|(triangle, _)| triangle.source);
+        let (article_id, primitive_id) = match source {
+            Some(PatchSource {
+                article, primitive, ..
+            }) => (Some(article), Some(primitive)),
+            None => (None, None),
+        };
+        Some(PatchHit {
+            flags,
+            surface_type: flags & 0xf,
+            height,
+            article_id,
+            primitive_id,
+        })
+    }
+
+    fn edge(&self, index: usize, projection: Vec2) -> EdgeHit {
+        let (edge_id, material) = self.edges[index];
+        let wall = &self.walls.walls()[index];
+        let delta = wall.b - wall.a;
+        let t = (projection - wall.a).dot(delta) / delta.length_squared();
+        EdgeHit {
+            edge_id,
+            material,
+            material_name: collision_edges::material_name(material),
+            contact_point: [
+                projection.x,
+                wall.ya + (wall.yb - wall.ya) * t,
+                projection.y,
+            ],
+        }
+    }
+
+    fn nearest_edge(&self, point: Vec3) -> Option<EdgeHit> {
+        self.walls
+            .walls()
+            .iter()
+            .enumerate()
+            .map(|(index, wall)| {
+                let delta = wall.b - wall.a;
+                let t = ((xz(point) - wall.a).dot(delta) / delta.length_squared()).clamp(0.0, 1.0);
+                let projection = wall.a + delta * t;
+                (
+                    index,
+                    projection,
+                    projection.distance_squared(xz(point)),
+                    (wall.y_mid - point.y).abs(),
+                )
+            })
+            .min_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.3.total_cmp(&b.3)))
+            .map(|(index, projection, _, _)| self.edge(index, projection))
+    }
+
+    fn crossed_edge(&self, from: Vec3, corner: Vec3) -> Option<(usize, Vec2, Vec2)> {
+        let mut best: Option<(usize, Vec2, Vec2, f32)> = None;
+        for item in self
+            .tree
+            .query_segment((from.x, from.z), (corner.x, corner.z))
+        {
+            let TreeItem::Wall(index) = item else {
+                continue;
+            };
+            let Wall { y_mid, .. } = self.walls.walls()[index];
+            let height_delta = (y_mid - (from.y + corner.y) * 0.5).abs();
+            if best.as_ref().is_none_or(|best| height_delta < best.3)
+                && let Some((normal, projection, _)) = self.walls.segment_hit(from, corner, [index])
+            {
+                best = Some((index, normal, projection, height_delta));
+            }
+        }
+        best.map(|(index, normal, projection, _)| (index, normal, projection))
+    }
+
+    fn corner(&self, body: Vec3, corner: Vec3, velocity: Vec3, backed_off: Vec3) -> (Probe, Vec3) {
+        let on_road = |patch: &PatchHit| (patch.height - body.y).abs() <= 4.0;
+        let patch = self.patch(corner);
+        let mut result = Probe {
+            reason: Reason::NoContact,
+            contact: false,
+            on_road_suppressed: false,
+            segment: [body.to_array(), corner.to_array()],
+            patch,
+            start_patch: None,
+            edge: None,
+            push_target: None,
+            push_target_patch: None,
+            push: [0.0; 3],
+            normal_speed: None,
+        };
+        if result.patch.as_ref().is_some_and(on_road) {
+            result.reason = Reason::OnRoadSuppression;
+            result.on_road_suppressed = true;
+            return (result, Vec3::ZERO);
+        }
+        let direct_patch = self.patch(body).filter(on_road);
+        let (from, start_patch) = if let Some(patch) = direct_patch {
+            (body, patch)
+        } else {
+            result.segment[0] = backed_off.to_array();
+            let Some(patch) = self.patch(backed_off) else {
+                result.reason = Reason::MissingStartPatch;
+                return (result, Vec3::ZERO);
+            };
+            (backed_off, patch)
+        };
+        result.start_patch = Some(start_patch);
+        let Some((index, normal, projection)) = self.crossed_edge(from, corner) else {
+            return (result, Vec3::ZERO);
+        };
+        result.edge = Some(self.edge(index, projection));
+        let push = Vec3::new(projection.x - corner.x, 0.0, projection.y - corner.z) * 1.01;
+        let target = corner + push;
+        let normal = Vec3::new(normal.x, 0.0, normal.y);
+        let normal_speed = -velocity.dot(normal);
+        result.push_target = Some(target.to_array());
+        result.push_target_patch = self.patch(target);
+        result.normal_speed = Some(normal_speed);
+        if normal_speed > 0.0 {
+            result.contact = true;
+            result.reason = if result.push_target_patch.is_some() {
+                result.push = (push * 1.05).to_array();
+                Reason::WallContact
+            } else {
+                Reason::PushTargetOffRoad
+            };
+        }
+        (result, normal * (1.1 * normal_speed.max(0.0)))
+    }
+}
+
+fn xz(point: Vec3) -> Vec2 {
+    Vec2::new(point.x, point.z)
+}
+
+pub fn probe(
+    grid: TriangleGrid,
+    edges: &CollisionEdges,
+    crp: &Crp,
+    bytes: &[u8],
+    position: Position,
+    velocity: Option<Position>,
+    car_box: Option<CarBox>,
+) -> Result<Vec<Probe>> {
+    let position = Vec3::from(position);
+    let velocity = velocity.map(Vec3::from);
+    if !position.is_finite()
+        || position.abs().max_element() > 100_000.0
+        || velocity.is_some_and(|value| !value.is_finite() || value.abs().max_element() > 100_000.0)
+        || car_box.as_ref().is_some_and(|value| {
+            let half = Vec3::from(value.half_extents);
+            !half.is_finite()
+                || half.min_element() <= 0.0
+                || half.max_element() > 100.0
+                || !value.yaw_degrees.is_finite()
+        })
+    {
+        return Err(GameplayError::position(
+            "invalid_probe",
+            "Probe position, motion, or car box is outside the supported bounds",
+            position.to_array(),
+        )
+        .into());
+    }
+    let ranks = crp
+        .articles(bytes)?
+        .iter()
+        .map(|article| -> Result<Option<usize>> {
+            let rank = match crp.bundle_of(bytes, article)? {
+                BundleKind::Instance => 0,
+                BundleKind::Static => 1,
+                _ => return Ok(None),
+            };
+            if let Some(entry) = article.level(tags::BASE)
+                && Base::parse(crp.entry_data(bytes, entry)?, entry.data_offset())?.is_library()
+            {
+                return Ok(None);
+            }
+            Ok(Some(rank))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let collision = Collision::build(grid, edges, &ranks)?;
+    let mut body = position;
+    let mut speed = velocity.unwrap_or(Vec3::ZERO);
+    let tick = speed / 32.0;
+    let Some(car_box) = car_box else {
+        let (mut result, _) = collision.corner(body, body, speed, body - tick);
+        if velocity.is_none() && result.edge.is_none() {
+            result.edge = collision.nearest_edge(position);
+        }
+        return Ok(vec![result]);
+    };
+    let [hw, hh, hl] = car_box.half_extents;
+    let (sin, cos) = car_box.yaw_degrees.rem_euclid(360.0).to_radians().sin_cos();
+    let right = Vec3::new(cos, 0.0, -sin);
+    let forward = Vec3::new(sin, 0.0, cos);
+    let mut results = Vec::with_capacity(8);
+    for z in [-1.0, 1.0] {
+        for x in [-1.0, 1.0] {
+            for (y, length) in [(-hh, hl), (hh, hl * 0.5)] {
+                let corner = position + Vec3::Y * y + right * (x * hw) + forward * (z * length);
+                let (result, velocity_change) = collision.corner(body, corner, speed, body - tick);
+                speed += velocity_change;
+                body += Vec3::from(result.push);
+                results.push(result);
+            }
+        }
+    }
+    Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nfs_physics::collision::{PatchKind, Triangle};
+
+    fn collision(wall_x: f32) -> Collision {
+        let a = Vec3::new(-5.0, 0.0, -5.0);
+        let b = Vec3::new(-5.0, 0.0, 5.0);
+        let c = Vec3::new(0.0, 0.0, -5.0);
+        let d = Vec3::new(0.0, 0.0, 5.0);
+        let triangles = [(a, b, c), (b, d, c)]
+            .into_iter()
+            .enumerate()
+            .map(|(primitive, (a, b, c))| Triangle {
+                source: Some(PatchSource {
+                    article: 0,
+                    primitive,
+                    kind: PatchKind::Triangle,
+                }),
+                ..Triangle::new(a, b, c, 3)
+            })
+            .collect();
+        let grid = TriangleGrid::build(triangles, 20.0);
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for (p1, p2) in [
+            (c, c),
+            (Vec3::new(wall_x, 0.0, -5.0), Vec3::new(wall_x, 0.0, 5.0)),
+        ] {
+            edg.extend(0x20u32.to_le_bytes());
+            edg.extend(crate::crp_export::floats(
+                p1.to_array().into_iter().chain(p2.to_array()),
+            ));
+        }
+        Collision::build(grid, &CollisionEdges::parse(edg).unwrap(), &[]).unwrap()
+    }
+
+    #[test]
+    fn probe_candidates_and_wall_reasons() {
+        let query = collision(0.0);
+        let body = Vec3::new(-1.0, 0.5, 0.0);
+        let outside = Vec3::new(1.0, 0.5, 0.0);
+        let speed = Vec3::X * 16.0;
+        let contact = query.corner(body, outside, speed, body - speed / 32.0).0;
+        assert_eq!(contact.reason, Reason::WallContact);
+        assert!(contact.contact);
+        assert_eq!(contact.start_patch.unwrap().flags, 3);
+        let edge = contact.edge.unwrap();
+        assert_eq!(
+            (edge.edge_id, edge.material, edge.contact_point),
+            (1, 0x20, [0.0; 3])
+        );
+        assert_eq!(contact.push_target_patch.unwrap().surface_type, 3);
+        assert!(
+            query
+                .tree
+                .query_segment((-1.0, 0.0), (1.0, 0.0))
+                .any(|item| item == TreeItem::Wall(0))
+        );
+        assert!(
+            query
+                .tree
+                .query_segment((-1.0, 0.0), (1.0, 0.0))
+                .any(|item| matches!(item, TreeItem::Patch(_)))
+        );
+        let skipped = query.corner(body, body, speed, body).0;
+        assert_eq!(skipped.reason, Reason::OnRoadSuppression);
+        assert_eq!(skipped.patch.unwrap().height, 0.0);
+        let missing = query
+            .corner(outside, outside, speed, outside - speed / 32.0)
+            .0;
+        assert_eq!(missing.reason, Reason::MissingStartPatch);
+        assert_eq!(missing.segment[0], [0.5, 0.5, 0.0]);
+        let glancing = query.corner(body, outside, -speed, body).0;
+        assert_eq!(glancing.reason, Reason::NoContact);
+        assert!(!glancing.contact);
+        let reduced = collision(0.5).corner(body, outside, speed, body).0;
+        assert_eq!(reduced.reason, Reason::PushTargetOffRoad);
+        assert!(reduced.contact && reduced.push_target_patch.is_none());
+        assert_eq!(reduced.push, [0.0; 3]);
+    }
+}
