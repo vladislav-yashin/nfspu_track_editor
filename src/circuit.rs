@@ -378,7 +378,7 @@ pub fn generate(
     fs::write(track_dir.join(format!("{id}.crp")), geom)?;
     fs::write(
         track_dir.join(format!("{id}.fsh")),
-        crate::fsh_export::circuit_archive(&fs::read(source.root.join(&template_file.fsh))?)?,
+        fs::read(source.root.join(&template_file.fsh))?,
     )?;
     fs::copy(template_env, track_dir.join(format!("{id}.env")))?;
     let source_sky = source_dir.join("Sky");

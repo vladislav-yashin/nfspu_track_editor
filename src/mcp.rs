@@ -1181,6 +1181,51 @@ mod tests {
     }
 
     #[test]
+    fn staging_reports_large_textures_without_blocking_publication() {
+        use crate::textures::test_support::{document, encode_png};
+
+        let root = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut document = document(root.path());
+        document.load_objects(
+            Vec::new(),
+            Some(b"CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nCamera\n".to_vec()),
+            crate::document::tests::minimal_crp(),
+        );
+        document
+            .replace_texture("base", &encode_png(1024, 1024, [40, 80, 120, 255]))
+            .unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]["structuredContent"]
+                .clone()
+        };
+        let context = tool(1, "get_editor_context", json!({}));
+        let staged = tool(
+            2,
+            "stage_track",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": context["revision"],
+                "staging_directory": staging.path(),
+            }),
+        );
+        assert_eq!(staged["validation"]["publishable"], true, "{staged:#}");
+        assert!(
+            staged["validation"]["codes"]
+                .as_array()
+                .is_some_and(|codes| codes.iter().any(|code| code == "fsh_large_texture")),
+            "{staged:#}"
+        );
+    }
+
+    #[test]
     #[ignore = "requires installed Porsche Unleashed data; writes to external staging only"]
     fn gameplay_package_round_trip_through_mcp() {
         use crate::{circuit::tests::oval, import::Installation};

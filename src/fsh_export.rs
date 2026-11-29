@@ -8,34 +8,29 @@ use std::{collections::BTreeMap, ops::Range};
 use crate::textures::{Replacements, TexturePixels};
 
 pub(crate) const MAX_BLOCK_SIZE: u64 = 0xFF_FFFF;
-pub(crate) const CIRCUIT_TEXTURE_DIMENSION: u32 = 256;
+pub(crate) const MAX_FSH_DIMENSION: u32 = 2048;
+pub(crate) const CIRCUIT_TEXTURE_COMFORT_DIMENSION: u32 = 256;
 pub(crate) const CIRCUIT_TEXTURE_BUDGET: u64 = 64 * 1024 * 1024;
 
-pub fn circuit_archive(source: &[u8]) -> Result<Vec<u8>> {
+/// Check the hard resource limits shared by saving and staging.
+pub fn validate_archive(source: &[u8]) -> Result<()> {
     let bytes = maybe_decompress(source)?;
-    let archive = Fsh::parse(&bytes).context("Cannot parse circuit FSH")?;
-    let mut replacements = Replacements::new();
+    let archive = Fsh::parse(&bytes).context("Cannot parse FSH archive")?;
     let mut total = 0;
-    for (index, entry) in archive.entries.iter().enumerate() {
-        let image = entry
-            .blocks
-            .first()
-            .context("Circuit FSH entry has no payload")?;
-        let (mut width, mut height) = (u32::from(image.width), u32::from(image.height));
+    for entry in &archive.entries {
+        let Some(image) = entry.blocks.first() else {
+            continue;
+        };
+        let (width, height) = (u32::from(image.width), u32::from(image.height));
         if width == 0 || height == 0 {
             continue;
         }
-        let mut reduction = 0;
-        while width.max(height) > CIRCUIT_TEXTURE_DIMENSION {
-            reduction += 1;
-            width = (width / 2).max(1);
-            height = (height / 2).max(1);
-        }
-        let levels = if reduction > 0 {
-            width.max(height).ilog2() + 1
-        } else {
-            image.mip_levels()
-        };
+        ensure!(
+            width.max(height) <= MAX_FSH_DIMENSION,
+            "Texture {} is {width}×{height}; the maximum supported dimension is {MAX_FSH_DIMENSION} pixels",
+            entry.name
+        );
+        let levels = image.mip_levels().max(1);
         let (mut w, mut h) = (width, height);
         for _ in 0..levels {
             total += u64::from(w) * u64::from(h) * 4;
@@ -43,28 +38,13 @@ pub fn circuit_archive(source: &[u8]) -> Result<Vec<u8>> {
         }
         ensure!(
             total <= CIRCUIT_TEXTURE_BUDGET,
-            "Circuit FSH exceeds the 64 MiB decoded texture budget at {}",
+            "Decoded textures exceed the 64 MiB budget at {}",
             entry.name
         );
-        if reduction > 0 {
-            ensure!(
-                u32::from(image.width).max(u32::from(image.height)) <= 2048,
-                "Circuit texture {} exceeds the 2048 px resampling input limit",
-                entry.name
-            );
-            let first = archive
-                .decode_levels(&bytes, index, 1)
-                .with_context(|| format!("Cannot resample circuit texture {}", entry.name))?
-                .remove(0);
-            let pixels = TexturePixels::new(first.width, first.height, first.rgba, reduction + 1);
-            let rgba = pixels.mips.into_iter().last().unwrap();
-            replacements.insert(
-                index,
-                std::sync::Arc::new(TexturePixels::new(width, height, rgba, levels)),
-            );
-        }
+        check_image_block_size(width, height, levels)
+            .with_context(|| format!("Texture {}", entry.name))?;
     }
-    write_archive(&bytes, &replacements, true)
+    Ok(())
 }
 
 pub fn attachments(entry: &FshEntry) -> impl Iterator<Item = &FshBlock> {
@@ -89,20 +69,16 @@ pub fn check_image_block_size(mut width: u32, mut height: u32, levels: u32) -> R
     }
     ensure!(
         size <= MAX_BLOCK_SIZE,
-        "FSH image block is too large to retain its attachments"
+        "FSH image block exceeds the 16 MiB block limit"
     );
     Ok(())
 }
 
 pub fn write(original: &[u8], replacements: &Replacements) -> Result<Vec<u8>> {
-    write_archive(original, replacements, false)
+    write_archive(original, replacements)
 }
 
-fn write_archive(
-    original: &[u8],
-    replacements: &Replacements,
-    align_replacements: bool,
-) -> Result<Vec<u8>> {
+fn write_archive(original: &[u8], replacements: &Replacements) -> Result<Vec<u8>> {
     if replacements.is_empty() {
         return Ok(original.to_vec());
     }
@@ -133,26 +109,15 @@ fn write_archive(
 
     for (&index, image) in replacements {
         let entry = fsh.entries.get(index).context("Missing source FSH entry")?;
-        if align_replacements {
-            output.resize(output.len().next_multiple_of(16), 0);
-        }
+        output.resize(output.len().next_multiple_of(16), 0);
         set_entry_offset(&mut output, index)?;
         let end = ranges[&(entry.offset as usize)].end;
         write_entry(&mut output, &source, entry, end, image)?;
     }
-    if align_replacements {
-        output.resize(output.len().next_multiple_of(16), 0);
-    }
+    output.resize(output.len().next_multiple_of(16), 0);
     let size = u32::try_from(output.len())?;
     output[4..8].copy_from_slice(&size.to_le_bytes());
-    verify(
-        &source,
-        &fsh,
-        &output,
-        replacements,
-        &ranges,
-        align_replacements,
-    )?;
+    verify(&source, &fsh, &output, replacements, &ranges)?;
     Ok(output)
 }
 
@@ -320,7 +285,6 @@ fn verify(
     output: &[u8],
     replacements: &Replacements,
     ranges: &BTreeMap<usize, Range<usize>>,
-    allow_padding: bool,
 ) -> Result<()> {
     let staged = Fsh::parse(output).context("Cannot reparse staged FSH")?;
     ensure!(
@@ -352,11 +316,11 @@ fn verify(
             let staged_payload = &output[b];
             ensure!(
                 source_payload == staged_payload
-                    || (allow_padding
-                        && staged_payload
-                            .strip_prefix(source_payload)
-                            .is_some_and(|padding| padding.len() <= 15
-                                && padding.iter().all(|&byte| byte == 0))),
+                    || staged_payload
+                        .strip_prefix(source_payload)
+                        .is_some_and(
+                            |padding| padding.len() <= 15 && padding.iter().all(|&byte| byte == 0)
+                        ),
                 "Unrelated texture {} changed",
                 before.name
             );
@@ -372,20 +336,68 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn circuit_textures_fit_stock_dimensions_and_keep_a_complete_mip_chain() {
-        let rgba = [40, 80, 120, 255];
+    fn preflight_enforces_dimension_block_and_budget_limits() {
+        let dimension = archive_headers(&[(b"wide", 2049, 1, 0)]);
+        let error = validate_archive(&dimension).unwrap_err().to_string();
+        assert!(error.contains("2048"), "{error}");
+
+        let block = archive_headers(&[(b"big!", 2048, 2048, 1)]);
+        let error = format!("{:#}", validate_archive(&block).unwrap_err());
+        assert!(error.contains("16 MiB"), "{error}");
+
+        let entries: Vec<_> = (0..9).map(|_| (b"tile", 2048, 1024, 0)).collect();
+        let budget = archive_headers(&entries);
+        let error = validate_archive(&budget).unwrap_err().to_string();
+        assert!(error.contains("64 MiB"), "{error}");
+    }
+
+    #[test]
+    fn preflight_accepts_full_resolution_textures() {
+        let archive = archive_headers(&[(b"1024", 1024, 1024, 9)]);
+        validate_archive(&archive).unwrap();
+    }
+
+    fn archive_headers(entries: &[(&[u8; 4], u16, u16, u16)]) -> Vec<u8> {
+        let first = (16 + 8 * entries.len()) as u32;
+        let mut data = b"SHPI".to_vec();
+        data.extend((first + 16 * entries.len() as u32).to_le_bytes());
+        data.extend((entries.len() as u32).to_le_bytes());
+        data.extend(b"GIMX");
+        for (index, (name, _, _, _)) in entries.iter().enumerate() {
+            data.extend(*name);
+            data.extend((first + 16 * index as u32).to_le_bytes());
+        }
+        for (_, width, height, extra_mips) in entries {
+            data.push(block_code::ARGB8888);
+            data.extend([0, 0, 0]);
+            data.extend(width.to_le_bytes());
+            data.extend(height.to_le_bytes());
+            data.extend([0, 0, 0, 0, 0, 0]);
+            data.extend((extra_mips << 12).to_le_bytes());
+        }
+        data
+    }
+
+    #[test]
+    fn write_aligns_replacements_and_preserves_untouched_mip_chains() {
         let source = archive();
-        let large = TexturePixels::new(1024, 512, rgba.repeat(1024 * 512), 1);
-        let source = append_entries(&source, [(b"test", &large)]).unwrap();
-        let output = circuit_archive(&source).unwrap();
-        let parsed = Fsh::parse(&output).unwrap();
-        let index = parsed.entries.len() - 1;
-        let levels = parsed.decode_levels(&output, index, 9).unwrap();
-        assert_eq!(parsed.entries[index].offset % 16, 0);
-        assert_eq!((levels[0].width, levels[0].height), (256, 128));
-        assert_eq!(levels[0].rgba, rgba.repeat(256 * 128));
-        assert_eq!(levels[8].rgba, rgba);
-        assert_eq!(circuit_archive(&output).unwrap(), output);
+        let mut document = document(std::path::Path::new(""));
+        let png = encode_png(4, 4, [150, 60, 20, 129]);
+        document.replace_texture("othr", &png).unwrap();
+        let output = write(&source, document.replacements()).unwrap();
+        let new = Fsh::parse(&output).unwrap();
+        assert_eq!(new.entries[1].offset % 16, 0);
+        let original = Fsh::parse(&source).unwrap();
+        for index in [0, 2, 3, 4] {
+            assert_eq!(
+                new.entries[index].blocks[0].mip_levels(),
+                original.entries[index].blocks[0].mip_levels()
+            );
+        }
+        let levels = new.decode_levels(&output, 1, 3).unwrap();
+        assert_eq!((levels[0].width, levels[0].height), (4, 4));
+        assert_eq!((levels[1].width, levels[1].height), (2, 2));
+        assert_eq!((levels[2].width, levels[2].height), (1, 1));
     }
 
     #[test]

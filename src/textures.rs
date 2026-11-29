@@ -17,8 +17,15 @@ use crate::{
 
 pub const MAX_PNG_BYTES: usize = 1024 * 1024;
 const MAX_REPLACEMENT_DIMENSION: u32 = 2048;
+/// Maximum mip levels an FSH image block can describe.
+pub const MAX_MIP_LEVELS: u32 = 16;
 
 pub type Replacements = BTreeMap<usize, Arc<TexturePixels>>;
+
+/// Full mip chain length for the output dimensions, clamped to the FSH limit.
+pub fn mip_levels(width: u32, height: u32) -> u32 {
+    (width.max(height).max(1).ilog2() + 1).min(MAX_MIP_LEVELS)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct TexturePixels {
@@ -32,7 +39,6 @@ struct TextureEntry {
     name: String,
     width: u32,
     height: u32,
-    mip_count: u32,
     has_alpha: bool,
     has_attachments: bool,
     original: Box<[u8]>,
@@ -117,7 +123,6 @@ impl TextureCatalog {
                     name: entry.name.clone(),
                     width: image.width,
                     height: image.height,
-                    mip_count: entry.blocks[0].mip_levels(),
                     has_alpha: image.has_alpha,
                     has_attachments: crate::fsh_export::attachments(entry).next().is_some(),
                     original: image.mips[0].clone().into_boxed_slice(),
@@ -192,7 +197,7 @@ impl TextureCatalog {
             width,
             height,
             rgba,
-            entry.mip_count,
+            mip_levels(width, height),
         ))))
     }
 
@@ -215,7 +220,6 @@ impl TextureCatalog {
                     name,
                     width: pixels.width,
                     height: pixels.height,
-                    mip_count: pixels.mips.len() as u32,
                     has_alpha: pixels.has_alpha,
                     has_attachments: false,
                     original: pixels.mips[0].clone().into_boxed_slice(),
@@ -279,9 +283,13 @@ impl TextureCatalog {
 impl TexturePixels {
     pub fn new(width: u32, height: u32, rgba: Vec<u8>, levels: u32) -> Self {
         let has_alpha = rgba.chunks_exact(4).any(|pixel| pixel[3] < 255);
+        let levels = levels.clamp(1, MAX_MIP_LEVELS);
         let mut mips = vec![rgba];
         let (mut w, mut h) = (width as usize, height as usize);
         for _ in 1..levels {
+            if w == 1 && h == 1 {
+                break;
+            }
             let next = downsample(mips.last().unwrap(), w, h);
             mips.push(next);
             (w, h) = ((w / 2).max(1), (h / 2).max(1));
@@ -326,7 +334,7 @@ fn decode_png(bytes: &[u8], entry: &TextureEntry) -> Result<([u32; 2], Vec<u8>)>
         "PNG exceeds the maximum dimensions of {max_width} × {max_height} pixels"
     );
     if entry.has_attachments {
-        crate::fsh_export::check_image_block_size(width, height, entry.mip_count)?;
+        crate::fsh_export::check_image_block_size(width, height, mip_levels(width, height))?;
     }
     read_png_pixels(decoder, width, height)
 }
@@ -443,6 +451,53 @@ pub mod test_support {
         data
     }
 
+    pub fn sized_archive(width: u16, height: u16) -> Vec<u8> {
+        use nfs_formats::fsh::block_code;
+        let rgba = [10, 20, 30, 255].repeat(usize::from(width) * usize::from(height));
+        let image = TexturePixels::new(
+            u32::from(width),
+            u32::from(height),
+            rgba,
+            mip_levels(u32::from(width), u32::from(height)),
+        );
+        let block_size = 16 + image.mips.iter().map(Vec::len).sum::<usize>();
+        let first = 24u32;
+        let mut data = b"SHPI".to_vec();
+        data.extend((first + block_size as u32).to_le_bytes());
+        data.extend(1u32.to_le_bytes());
+        data.extend(b"GIMX");
+        data.extend(b"base");
+        data.extend(first.to_le_bytes());
+        data.push(block_code::ARGB8888);
+        data.extend([0, 0, 0]);
+        data.extend(width.to_le_bytes());
+        data.extend(height.to_le_bytes());
+        data.extend([0, 0, 0, 0, 0, 0]);
+        data.extend(((image.mips.len() as u16 - 1) << 12).to_le_bytes());
+        for mip in &image.mips {
+            for pixel in mip.chunks_exact(4) {
+                data.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+            }
+        }
+        data
+    }
+
+    pub fn catalog_from(source: Vec<u8>) -> TextureCatalog {
+        let images = decode_pack_mipped(Path::new("fixture.fsh"), &source).unwrap();
+        TextureCatalog::new(
+            source,
+            &TrackGeometry {
+                world: Vec::new(),
+                library: Vec::new(),
+                instances: Vec::new(),
+                skipped_primitives: 0,
+            },
+            &[],
+            &images,
+        )
+        .unwrap()
+    }
+
     pub fn catalog() -> TextureCatalog {
         let source = archive();
         let images = decode_pack_mipped(Path::new("fixture.fsh"), &source).unwrap();
@@ -536,6 +591,23 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use crate::document::ObjectEdit;
+
+    #[test]
+    fn mip_chains_follow_the_output_dimensions_without_duplicate_levels() {
+        assert_eq!(mip_levels(1, 1), 1);
+        assert_eq!(mip_levels(64, 64), 7);
+        assert_eq!(mip_levels(256, 128), 9);
+        assert_eq!(mip_levels(2048, 1024), 12);
+        assert_eq!(mip_levels(65536, 1), MAX_MIP_LEVELS);
+
+        let image = TexturePixels::new(4, 2, [1, 2, 3, 4].repeat(8), MAX_MIP_LEVELS);
+        assert_eq!(image.mips.len(), 3);
+        assert_eq!(image.mips[1].len(), 2 * 4);
+        assert_eq!(image.mips[2], vec![1, 2, 3, 4]);
+
+        let single = TexturePixels::new(1, 1, vec![1, 2, 3, 4], MAX_MIP_LEVELS);
+        assert_eq!(single.mips, [vec![1, 2, 3, 4]]);
+    }
 
     #[test]
     fn crp_and_scn_share_entries_and_omit_ambiguous_or_unresolved_textures() {

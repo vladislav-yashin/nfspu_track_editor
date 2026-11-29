@@ -96,13 +96,13 @@ Choose **Save changes** to write the imported library article, its texture entri
 
 Select a CRP or SCN object and scroll to **Textures** in the inspector. Click a thumbnail to enlarge it. The checkerboard shows transparent areas, and **Close** or **Esc** returns to the inspector.
 
-Choose **Replace PNG…** for an entry in the track's FSH. Use a single-image PNG up to 1 MiB at the original dimensions or larger with exactly the same aspect ratio. For example, a 128 × 64 texture accepts a 256 × 128 replacement. Each side is limited to 2048 pixels or its original size if larger. FSH entries with attachments can have a lower limit due to the archive format.
+Choose **Replace PNG…** for an entry in the track's FSH. Use a single-image PNG up to 1 MiB at the original dimensions or larger with exactly the same aspect ratio. For example, a 128 × 64 texture accepts a 256 × 128 replacement. Each side is limited to 2048 pixels or its original size if larger. FSH entries with attachments can have a lower limit due to the archive format. Saving and staging keep the replacement dimensions and build a full mip chain for them; the editor never resamples a texture to a smaller size.
 
 The inspector shows the current dimensions, and the replacement appears on every surface that uses the entry. **Undo** and **Redo** work for replacements made in the editor or through MCP.
 
 Choose **Save changes** to write the edited FSH to `GameData/Track` in the installation from which you opened the track. If any changed resource changed on disk since it was opened or last saved, the editor reports the conflict, writes nothing, and keeps the edit in memory. To restore a previous texture on disk, use **Undo** and then **Save changes**.
 
-Choose **Export textures…** to create a separate snapshot outside the source installation. Each export includes the current FSH at its original relative path. You can save a staged edit in place or export an edit after saving it.
+Choose **Export textures…** to create a separate snapshot outside the source installation. Each export includes the current FSH at its original relative path and the same dimensions and pixels as **Save changes**. You can save a staged edit in place or export an edit after saving it.
 
 ## Connect an MCP client
 
@@ -246,7 +246,7 @@ The test oval example uses all the defaults. Supply `start_position` or `directi
 
 To do the same through MCP, call `create_circuit` with `source_installation`, `template_track_id`, `staging_directory` and `circuit` containing the JSON route as an object. Call `open_circuit` with the returned `package` path, then use scene tools such as `inspect_object_import`, `import_object` and `move_camera`. Call `stage_track` with the latest `document_id`, `expected_revision` and `staging_directory`. The result is a fresh playable snapshot.
 
-The original PC v3.5 renderer sets the common export profile. Imported placements become static geometry in the snapshot, and circuit textures are reduced to fit a 256-pixel maximum dimension and a 64 MiB decoded texture budget. The same `GameData/Track` files go to both engines.
+The original PC v3.5 renderer sets the common export profile. Imported placements become static geometry in the snapshot. Saving and staging serialize the same FSH entries, and circuit textures keep their source dimensions, including 1024 × 1024 entries. The hard limits are 2048 pixels per side, a 64 MiB decoded texture budget, and a 16 MiB FSH image block. The original v3.5 renderer is only verified up to 256 pixels per side, so larger entries produce an `fsh_large_texture` warning; the package remains publishable and OpenUnleashed is the primary target for full-resolution packages. The same `GameData/Track` files go to both engines.
 
 Use **Track… → Stage circuit for installations…** to select additional game-data roots and, optionally, their existing save directories. For OpenUnleashed, select the directory containing `GameData` and `FEData`, then select the profile folder containing its `nfs5.trk` when preserving existing records. MCP accepts the same inputs as an optional `registration_targets` array on `create_circuit` and `stage_track`. Each item contains `installation` and an optional `save_directory`. Omit the array on later staging calls to carry forward the registration in the open package.
 

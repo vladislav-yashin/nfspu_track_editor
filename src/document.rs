@@ -1014,12 +1014,8 @@ impl Document {
         } else {
             (crp, Default::default())
         };
-        let mut fsh = self.texture_bytes()?;
+        let fsh = self.texture_bytes()?;
         self.validate_import_textures(&fsh)?;
-        if generated {
-            fsh = crate::fsh_export::circuit_archive(&fsh)
-                .with_context(|| format!("Circuit textures {}", self.files.fsh.display()))?;
-        }
         let mut resources = vec![
             (self.files.geometry.clone(), crp),
             (self.files.fsh.clone(), fsh),
@@ -1218,7 +1214,9 @@ impl Document {
                 .map(|(name, pixels)| (name, pixels.as_ref()))
         });
         let fsh = crate::fsh_export::append_entries(catalog.source(), textures)?;
-        crate::fsh_export::write(&fsh, &self.current_replacements())
+        let fsh = crate::fsh_export::write(&fsh, &self.current_replacements())?;
+        crate::fsh_export::validate_archive(&fsh)?;
+        Ok(fsh)
     }
 
     fn validate_import_textures(&self, fsh: &[u8]) -> Result<()> {
@@ -1774,6 +1772,70 @@ pub(crate) mod tests {
         assert!(report.failed.is_empty(), "{:?}", report.failed);
         assert_eq!(report.saved, [fsh.clone()]);
         assert_eq!(fs::read(&fsh).unwrap(), replaced_fsh);
+    }
+
+    #[test]
+    fn save_and_stage_share_the_fsh_path_and_rebuild_replacement_mips() {
+        use crate::textures::test_support::{catalog_from, encode_png, sized_archive};
+        use nfs_formats::fsh::Fsh;
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let original = sized_archive(64, 64);
+        document.load_textures(catalog_from(original.clone()));
+        let fsh = write_resource(&document.installation, &document.files.fsh, &original);
+        document.load_objects(Vec::new(), Some(SOURCE.as_bytes().to_vec()), minimal_crp());
+
+        let png = encode_png(256, 256, [40, 80, 120, 255]);
+        document.replace_texture("base", &png).unwrap();
+        let staged = document.stage_track(staging.path()).unwrap();
+        let staged_fsh = fs::read(staged.join(&document.files.fsh)).unwrap();
+
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [fsh.clone()]);
+        let saved_fsh = fs::read(&fsh).unwrap();
+        assert_eq!(staged_fsh, saved_fsh);
+
+        let parsed = Fsh::parse(&saved_fsh).unwrap();
+        let levels = parsed.decode_levels(&saved_fsh, 0, 9).unwrap();
+        assert_eq!(levels.len(), 9);
+        assert_eq!((levels[0].width, levels[0].height), (256, 256));
+        assert_eq!(levels[0].rgba, [40, 80, 120, 255].repeat(256 * 256));
+        assert_eq!((levels[8].width, levels[8].height), (1, 1));
+    }
+
+    #[test]
+    fn save_and_stage_share_preflight_failures() {
+        use crate::textures::test_support::{catalog_from, encode_png, sized_archive};
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let original = sized_archive(2049, 1);
+        document.load_textures(catalog_from(original.clone()));
+        write_resource(&document.installation, &document.files.fsh, &original);
+        document.load_objects(Vec::new(), Some(SOURCE.as_bytes().to_vec()), minimal_crp());
+        document
+            .replace_texture("base", &encode_png(2049, 1, [40, 80, 120, 255]))
+            .unwrap();
+
+        let staged = document
+            .stage_track(staging.path())
+            .unwrap_err()
+            .to_string();
+        assert!(staged.contains("maximum supported dimension"), "{staged}");
+        let report = document.save_changes();
+        assert!(report.saved.is_empty());
+        assert!(
+            report
+                .failed
+                .iter()
+                .any(|message| message.contains("maximum supported dimension")),
+            "{:?}",
+            report.failed
+        );
     }
 
     #[test]

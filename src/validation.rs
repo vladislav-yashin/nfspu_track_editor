@@ -11,7 +11,10 @@ use crate::{
         CATALOGUE, ENHANCED_LOCALE, LOCALE, RECORDS, SELECTOR_OFFSET, Target, display_name,
     },
     collision_edges::{CollisionEdges, EffectiveEdge},
-    fsh_export::{CIRCUIT_TEXTURE_BUDGET, MAX_BLOCK_SIZE},
+    fsh_export::{
+        CIRCUIT_TEXTURE_BUDGET, CIRCUIT_TEXTURE_COMFORT_DIMENSION, MAX_BLOCK_SIZE,
+        MAX_FSH_DIMENSION,
+    },
 };
 use anyhow::{Context, Result};
 use glam::{Vec2, Vec3};
@@ -44,8 +47,6 @@ const MAX_PER_CODE: usize = 24;
 pub const DEFAULT_RACER_COUNT: usize = 8;
 /// Largest supported start-grid request.
 pub const MAX_RACER_COUNT: usize = 64;
-/// Maximum supported FSH dimension before resampling.
-const MAX_FSH_DIMENSION: u32 = 2048;
 /// Maximum supported EDG record count.
 const MAX_EDG_RECORDS: usize = 65_535;
 /// Maximum supported SCN element count.
@@ -747,6 +748,22 @@ fn check_fsh(builder: &mut Builder, path: &Path, bytes: &[u8]) {
                 .object(entry.name.clone())
                 .measured(width.max(height) as f32)
                 .expected(MAX_FSH_DIMENSION as f32),
+            );
+        }
+        if width.max(height) > CIRCUIT_TEXTURE_COMFORT_DIMENSION {
+            builder.push(
+                Diagnostic::warning(
+                    "fsh_large_texture",
+                    format!(
+                        "Texture {} is {width}×{height}; the original PC v3.5 renderer is only verified up to {CIRCUIT_TEXTURE_COMFORT_DIMENSION}×{CIRCUIT_TEXTURE_COMFORT_DIMENSION} pixels",
+                        entry.name,
+                    ),
+                )
+                .resource(resource.clone())
+                .object(entry.name.clone())
+                .measured(width.max(height) as f32)
+                .expected(CIRCUIT_TEXTURE_COMFORT_DIMENSION as f32)
+                .suggest("Keep the texture only if OpenUnleashed is the intended target"),
             );
         }
         let levels = block.mip_levels().max(1);
@@ -2866,6 +2883,39 @@ mod tests {
             record[0x6e..0x70].copy_from_slice(&1u16.to_le_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn large_textures_warn_without_blocking_publication() {
+        let mut builder = Builder::default();
+        check_fsh(
+            &mut builder,
+            Path::new("large.fsh"),
+            &huge_fsh(1024, 1024, 0),
+        );
+        let report = builder.finish();
+        assert!(report.publishable, "{report:#?}");
+        assert_eq!(report.warning_count, 1, "{report:#?}");
+        let warning = report
+            .diagnostics
+            .iter()
+            .find(|entry| entry.code == "fsh_large_texture")
+            .expect("large-texture warning");
+        assert_eq!(warning.severity, Severity::Warning);
+        assert_eq!(warning.object.as_deref(), Some("huge"));
+        assert!(warning.message.contains("1024×1024"), "{warning:#?}");
+        assert_eq!(warning.measured, Some(1024.0));
+
+        let mut builder = Builder::default();
+        check_fsh(&mut builder, Path::new("small.fsh"), &huge_fsh(256, 256, 0));
+        let report = builder.finish();
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|entry| entry.code == "fsh_large_texture"),
+            "{report:#?}"
+        );
     }
 
     #[test]
