@@ -155,6 +155,13 @@ pub fn run(installation: Option<PathBuf>, track_id: Option<String>) -> Result<()
     .map_err(|error| anyhow::anyhow!("Cannot open the desktop editor: {error}"))
 }
 
+struct EnhancedExportDraft {
+    id: String,
+    name: String,
+    version: String,
+    author: String,
+}
+
 struct Draft {
     revision: u64,
     position: Position,
@@ -400,6 +407,7 @@ struct Editor {
     gizmo_mode: GizmoMode,
     object_drag: Option<ObjectDrag>,
     delete_request: Option<usize>,
+    enhanced_export: Option<EnhancedExportDraft>,
     texture_import: Option<(String, u64, String)>,
     texture_previews: TexturePreviews,
     mcp: Option<Endpoint>,
@@ -489,6 +497,7 @@ impl Editor {
             gizmo_mode: GizmoMode::Move,
             object_drag: None,
             delete_request: None,
+            enhanced_export: None,
             texture_import: None,
             texture_previews: TexturePreviews::default(),
             mcp: None,
@@ -567,6 +576,7 @@ impl Editor {
             self.create_object_draft = None;
             self.object_drag = None;
             self.delete_request = None;
+            self.enhanced_export = None;
             self.object_filter.clear();
             self.reveal_selection = false;
             let recovery = if recovered {
@@ -602,6 +612,7 @@ impl Editor {
             let mut browse = false;
             let mut create_circuit = false;
             let mut register_circuit = false;
+            let mut export_enhanced = false;
             let generated = self.document.lock().expect("editor state").as_ref()
                 .is_some_and(Document::is_generated_circuit);
             let mut requested_track = None;
@@ -625,10 +636,25 @@ impl Editor {
                     egui::Button::new("Create circuit from JSON…")).clicked();
                 register_circuit = ui.add_enabled(generated,
                     egui::Button::new("Stage circuit for installations…")).clicked();
-                if browse || create_circuit || register_circuit || requested_track.is_some() {
+                export_enhanced = ui.add_enabled(generated,
+                    egui::Button::new("Export Enhanced package…")).clicked();
+                if browse || create_circuit || register_circuit || export_enhanced
+                    || requested_track.is_some()
+                {
                     ui.close();
                 }
             });
+            if export_enhanced
+                && let Some(id) = track_id.clone()
+            {
+                let metadata = crate::enhanced_export::Metadata::for_id(&id);
+                self.enhanced_export = Some(EnhancedExportDraft {
+                    id,
+                    name: metadata.name,
+                    version: metadata.version.unwrap_or_default(),
+                    author: metadata.author.unwrap_or_default(),
+                });
+            }
             if create_circuit
                 && let Some(template) = track_id.as_deref()
                 && let Some(source) = &self.installation
@@ -823,6 +849,125 @@ impl Editor {
             let requested_track = self.pending_track_open.take();
             if confirm && let Some(id) = requested_track {
                 self.open_track(&id, gl, true);
+            }
+        }
+    }
+
+    fn enhanced_export_dialog(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.enhanced_export.as_mut() else {
+            return;
+        };
+        let mut export = None;
+        let mut cancel = false;
+        let dialog = egui::Modal::new(egui::Id::new("export-enhanced-package")).show(ctx, |ui| {
+            ui.set_width(470.0);
+            ui.heading("Export Enhanced package");
+            ui.label(
+                RichText::new(format!(
+                    "Track ID {} stays the same across exports.",
+                    draft.id
+                ))
+                .color(MUTED),
+            );
+            ui.add_space(8.0);
+            egui::Grid::new("enhanced-export-metadata")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label("Display name");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .desired_width(300.0)
+                            .hint_text("Circuit name in the track list"),
+                    );
+                    ui.end_row();
+                    ui.label("Version");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.version)
+                            .desired_width(160.0)
+                            .hint_text("Optional"),
+                    );
+                    ui.end_row();
+                    ui.label("Author");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.author)
+                            .desired_width(300.0)
+                            .hint_text("Optional"),
+                    );
+                    ui.end_row();
+                });
+            let metadata = crate::enhanced_export::Metadata {
+                name: draft.name.clone(),
+                version: Some(draft.version.trim().to_owned()).filter(|value| !value.is_empty()),
+                author: Some(draft.author.trim().to_owned()).filter(|value| !value.is_empty()),
+            };
+            let valid = crate::enhanced_export::validate(&draft.id, &metadata);
+            if let Err(error) = &valid {
+                ui.add_space(4.0);
+                ui.label(RichText::new(format!("{error:#}")).color(DANGER));
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(
+                    "The ZIP contains CustomTracks/<track-id>/ and README.txt. It does not \
+                     include nfs5_custom_tracks.asi; players install a schema 1 loader separately.",
+                )
+                .color(MUTED),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        valid.is_ok(),
+                        egui::Button::new("Choose folder and export…"),
+                    )
+                    .clicked()
+                {
+                    export = Some(metadata);
+                }
+                cancel = ui.button("Cancel").clicked();
+            });
+        });
+        if dialog.should_close() {
+            cancel = true;
+        }
+        if cancel {
+            self.enhanced_export = None;
+            return;
+        }
+        let Some(metadata) = export else {
+            return;
+        };
+        let Some(parent) = rfd::FileDialog::new()
+            .set_title("Select a folder for the Enhanced package archive")
+            .pick_folder()
+        else {
+            return;
+        };
+        let result = {
+            let guard = self.document.lock().expect("editor state");
+            guard
+                .as_ref()
+                .context("No track open")
+                .and_then(|document| document.export_enhanced_package(&parent, &metadata))
+        };
+        match result {
+            Ok(exported) => {
+                self.enhanced_export = None;
+                let warnings = exported.validation.warning_count;
+                let suffix = if warnings == 0 {
+                    String::new()
+                } else {
+                    format!(" ({warnings} warning(s))")
+                };
+                self.report(Ok(format!(
+                    "Exported Enhanced package {}{suffix}",
+                    exported.archive.display()
+                )));
+            }
+            Err(error) => {
+                self.enhanced_export = None;
+                self.report(Err(error));
             }
         }
     }
@@ -3064,6 +3209,7 @@ impl eframe::App for Editor {
             .frame(workspace_frame(GRAPHITE).inner_margin(egui::Margin::symmetric(12, 8)))
             .show_inside(ui, |ui| self.toolbar(ui, frame));
         self.track_open_dialog(ui.ctx(), frame.gl().map(Arc::as_ref));
+        self.enhanced_export_dialog(ui.ctx());
         egui::Panel::bottom("status")
             .frame(workspace_frame(GRAPHITE).inner_margin(egui::Margin::symmetric(12, 5)))
             .show_inside(ui, |ui| self.footer(ui));

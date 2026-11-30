@@ -260,9 +260,36 @@ $env:NFS5_SAVE_DIR = "<temporary-saves>"
 & "<OpenUnleashed.exe>" test_oval --opponents 2
 ```
 
+### Export an Enhanced package
+
+Open a generated circuit and choose **Track… → Export Enhanced package…**. The dialog prefills the display name from the track ID, a `1.0.0` version and an empty author. The name accepts 1–19 printable ASCII characters without surrounding whitespace, the version up to 32 characters, and the author up to 64. The track ID is fixed by the circuit and is not derived from the display name, so renaming keeps the same package identity.
+
+The editor prepares a fresh snapshot before writing anything. Export validates the files the archive ships — geometry, textures, edges, environment, map, both start scenes and the manifest — plus the built-in identity. Missing or invalid resources or invalid metadata keep the ZIP unpublished, and the message names the error codes, their counts and `validation/report.json`. Route-relative staging findings are not part of this gate: the archive has no route metadata or racing lines, and a package that races correctly in the game may legitimately disagree with the editor's route. Export also never ships the editor's registration overlay (`FEData`, locale, saved records). The export folder receives `<track-id>-enhanced-<unique>.zip`:
+
+```text
+CustomTracks/<track-id>/manifest.json
+CustomTracks/<track-id>/README.txt
+CustomTracks/<track-id>/<track-id>.crp
+CustomTracks/<track-id>/<track-id>.fsh
+CustomTracks/<track-id>/<track-id>.edg
+CustomTracks/<track-id>/<track-id>.env
+CustomTracks/<track-id>/<track-id>.map
+CustomTracks/<track-id>/<track-id>_fstart.scn
+CustomTracks/<track-id>/<track-id>_bstart.scn
+CustomTracks/<track-id>/<track-id>_cameras.scn   (when present)
+```
+
+The manifest uses custom track package schema 1 and package-relative file names. ZIP entries are stored without compression and carry a fixed timestamp, so exporting the same snapshot twice produces identical bytes. The archive root contains only `CustomTracks/`; the README lives inside the package directory so extracting the archive cannot overwrite a stock `readme.txt` on a case-insensitive file system. The archive does not include the loader. The README states that players need NFS5 Enhanced and a compatible `nfs5_custom_tracks.asi` build that supports schema 1, and gives the extraction steps. Extract the archive into the game root next to `Porsche.exe`; it only creates `CustomTracks/` and never edits stock `GameData`, `FEData`, locale or save files.
+
+The export compares the track ID with the source installation catalogue and reports a warning when the catalogue already has that record. The warning does not block the archive: the source catalogue can contain rows that earlier staging appended for other custom circuits, and the editor cannot tell them from built-in ones. The loader remains the authority and rejects a package whose identity belongs to a built-in circuit.
+
+Through MCP, call `export_enhanced_package` with `document_id`, `expected_revision`, `staging_directory`, `name` and optional `version`/`author`. The response returns `archive`, `track_id`, `package_path`, `manifest`, the external `loader_required` file name, and the validation summary. Invalid metadata or a failed resource check returns an error and writes no archive.
+
 ## Validate a track package
 
 The editor validates a prepared package before publishing it. Validation collects every finding instead of stopping at the first error, writes the report to `validation/report.json` in the scratch package, and blocks publication while any error remains. Warnings are published with the package and remain visible in the report. The check is static: it never launches OpenUnleashed and never writes to the source installation.
+
+Barrier coverage follows the corridor: a section is bounded when an EDG record crosses its outward ray up to 12 m outside the road edge, at three points along the section. Stock tracks keep their walls on the runoff, so an exact edge match is a fast path but is not required. A local gap in a route-shaped wall file is still a `barrier_missing` error, and a wall file with no usable records is an error. When more than a quarter of the section sides have no wall in the corridor, the wall file belongs to another geometry: the validator reports one `barrier_coverage` warning and the package keeps its own walls, because the engine rebuilds its cache from the track mesh. The start grid keeps the game's 0.5 m placement lift, and the validator compares each slot with the road surface under it, so a banked or graded start passes while a slot over grass or a hole still fails as `grid_off_road`.
 
 The report has this shape. `publishable` is `false` whenever `error_count` is non-zero.
 

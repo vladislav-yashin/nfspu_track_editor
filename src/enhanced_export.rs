@@ -1,0 +1,762 @@
+//! Enhanced custom-track package export.
+//!
+//! Writes the redistributable layout understood by `nfs5_track_loader`:
+//! `CustomTracks/<track-id>/manifest.json` plus the circuit resources and a
+//! README. The loader ASI is external and is never bundled.
+
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use std::{
+    fs,
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
+};
+
+const SCHEMA: u32 = 1;
+const MAX_ID_LEN: usize = 19;
+const MAX_NAME_LEN: usize = 19;
+const MAX_VERSION_LEN: usize = 32;
+const MAX_AUTHOR_LEN: usize = 64;
+const TRACK_DIR: &str = "GameData/Track";
+const PACKAGE_ROOT: &str = "CustomTracks";
+const MANIFEST: &str = "manifest.json";
+const README: &str = "README.txt";
+pub const LOADER: &str = "nfs5_custom_tracks.asi";
+
+/// Author-supplied manifest metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Metadata {
+    pub name: String,
+    pub version: Option<String>,
+    pub author: Option<String>,
+}
+
+impl Metadata {
+    /// Prefills the name from the stable track ID and a default version.
+    #[must_use]
+    pub fn for_id(id: &str) -> Self {
+        Self {
+            name: crate::circuit_registration::display_name(id),
+            version: Some("1.0.0".to_owned()),
+            author: None,
+        }
+    }
+
+    fn version(&self) -> Option<&str> {
+        self.version.as_deref().filter(|value| !value.is_empty())
+    }
+
+    fn author(&self) -> Option<&str> {
+        self.author.as_deref().filter(|value| !value.is_empty())
+    }
+}
+
+/// A finished export.
+#[derive(Debug)]
+pub struct Export {
+    pub archive: PathBuf,
+    pub track_id: String,
+    pub manifest: serde_json::Value,
+    pub validation: crate::validation::ValidationReport,
+}
+
+#[derive(Serialize)]
+struct Manifest {
+    schema: u32,
+    id: String,
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<String>,
+    resources: Resources,
+}
+
+#[derive(Serialize)]
+struct Resources {
+    geometry: String,
+    textures: String,
+    edges: String,
+    environment: String,
+    map: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cameras: Option<String>,
+    start_forward: String,
+    start_backward: String,
+}
+
+/// Validates the stable ID, display name and optional package metadata.
+pub fn validate(id: &str, metadata: &Metadata) -> Result<()> {
+    ensure!(
+        !id.is_empty() && id.len() <= MAX_ID_LEN,
+        "Track ID '{id}' must be 1-{MAX_ID_LEN} characters for an Enhanced package"
+    );
+    ensure!(
+        id.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+        "Track ID '{id}' must contain only ASCII letters, digits, '_' and '-'"
+    );
+    for (name, extension) in [
+        (format!("{id}.crp"), "crp"),
+        (format!("{id}.fsh"), "fsh"),
+        (format!("{id}.edg"), "edg"),
+        (format!("{id}.env"), "env"),
+        (format!("{id}.map"), "map"),
+        (format!("{id}_fstart.scn"), "scn"),
+        (format!("{id}_bstart.scn"), "scn"),
+        (format!("{id}_cameras.scn"), "scn"),
+    ] {
+        validate_resource_reference(&name, extension)?;
+    }
+
+    let name = &metadata.name;
+    ensure!(!name.trim().is_empty(), "Display name must not be empty");
+    ensure!(
+        name.len() <= MAX_NAME_LEN,
+        "Display name '{name}' is {} characters; the limit is {MAX_NAME_LEN}",
+        name.len()
+    );
+    ensure!(
+        name == name.trim(),
+        "Display name '{name}' must not start or end with whitespace"
+    );
+    ensure!(
+        name.chars().all(|c| c.is_ascii_graphic() || c == ' '),
+        "Display name '{name}' contains a character the circuit list cannot store"
+    );
+
+    if let Some(version) = metadata.version() {
+        validate_printable("Package version", version, MAX_VERSION_LEN)?;
+    }
+    if let Some(author) = metadata.author() {
+        validate_printable("Author", author, MAX_AUTHOR_LEN)?;
+    }
+    Ok(())
+}
+
+fn validate_printable(field: &str, value: &str, limit: usize) -> Result<()> {
+    ensure!(
+        value.len() <= limit,
+        "{field} '{value}' is {} characters; the limit is {limit}",
+        value.len()
+    );
+    ensure!(
+        value.chars().all(|c| c.is_ascii_graphic() || c == ' '),
+        "{field} '{value}' contains an unprintable character"
+    );
+    Ok(())
+}
+
+fn validate_resource_reference(name: &str, extension: &str) -> Result<()> {
+    ensure!(
+        name.len() <= 96,
+        "Package resource '{name}' exceeds the 96-character file name limit"
+    );
+    ensure!(
+        !name
+            .chars()
+            .any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control()),
+        "Package resource '{name}' must be a single plain file name"
+    );
+    ensure!(
+        name == name.trim() && !name.ends_with('.'),
+        "Package resource '{name}' has surrounding whitespace or a trailing dot"
+    );
+    ensure!(
+        !is_reserved_device_name(name),
+        "Package resource '{name}' uses a reserved Windows device name"
+    );
+    ensure!(
+        name.rsplit_once('.')
+            .is_some_and(|(_, actual)| actual.eq_ignore_ascii_case(extension)),
+        "Package resource '{name}' must have the '.{extension}' extension"
+    );
+    Ok(())
+}
+
+fn is_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem[3..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn manifest(id: &str, metadata: &Metadata, staged: &Path) -> Result<Manifest> {
+    let cameras = format!("{id}_cameras.scn");
+    let cameras = staged
+        .join(TRACK_DIR)
+        .join(&cameras)
+        .is_file()
+        .then_some(cameras);
+    Ok(Manifest {
+        schema: SCHEMA,
+        id: id.to_owned(),
+        name: metadata.name.clone(),
+        version: metadata.version().map(str::to_owned),
+        author: metadata.author().map(str::to_owned),
+        resources: Resources {
+            geometry: format!("{id}.crp"),
+            textures: format!("{id}.fsh"),
+            edges: format!("{id}.edg"),
+            environment: format!("{id}.env"),
+            map: format!("{id}.map"),
+            cameras,
+            start_forward: format!("{id}_fstart.scn"),
+            start_backward: format!("{id}_bstart.scn"),
+        },
+    })
+}
+
+fn readme(id: &str, metadata: &Metadata) -> String {
+    let mut details = format!("Track ID: {id}\n");
+    if let Some(version) = metadata.version() {
+        details.push_str(&format!("Version: {version}\n"));
+    }
+    if let Some(author) = metadata.author() {
+        details.push_str(&format!("Author: {author}\n"));
+    }
+    format!(
+        "{name}\n\
+         ============================================================\n\
+         {details}\n\
+         Requirements\n\
+         ------------\n\
+         - Need for Speed: Porsche Unleashed (PC v3.5).\n\
+         - NFS5 Enhanced.\n\
+         - A compatible {LOADER} loader (not included in this archive).\n\
+         - A loader build that supports custom track package schema {SCHEMA}.\n\
+         \n\
+         Installation\n\
+         ------------\n\
+         1. Close the game.\n\
+         2. Extract this archive into the game root, next to Porsche.exe, so that\n\
+            {PACKAGE_ROOT}/{id}/{MANIFEST} exists.\n\
+         3. Install {LOADER} into the game root if it is not installed yet.\n\
+         4. Start the game and select the circuit beside the built-in circuits.\n\
+         \n\
+         This package does not modify stock GameData, FEData, locale or save files.\n\
+         Remove the {PACKAGE_ROOT}/{id} folder to uninstall the circuit.\n",
+        name = metadata.name,
+    )
+}
+
+/// Builds the archive from a validated staging snapshot.
+pub fn export(
+    staged: &Path,
+    id: &str,
+    metadata: &Metadata,
+    parent: &Path,
+    validation: crate::validation::ValidationReport,
+) -> Result<Export> {
+    validate(id, metadata)?;
+    let staged = staged
+        .canonicalize()
+        .context("Cannot open the staged circuit")?;
+    let parent = parent
+        .canonicalize()
+        .context("Cannot open the export directory")?;
+    let manifest = manifest(id, metadata, &staged)?;
+    let manifest_bytes =
+        serde_json::to_vec_pretty(&manifest).context("Cannot serialize the package manifest")?;
+    let manifest_value =
+        serde_json::to_value(&manifest).context("Cannot serialize the package manifest")?;
+    let package = format!("{PACKAGE_ROOT}/{id}");
+
+    let temporary =
+        tempfile::NamedTempFile::new_in(&parent).context("Cannot create the package archive")?;
+    let mut zip = ZipWriter::new(BufWriter::new(temporary.as_file()));
+    zip.add(
+        &format!("{package}/{README}"),
+        readme(id, metadata).as_bytes(),
+    )
+    .context("Cannot write the package README")?;
+    zip.add(&format!("{package}/{MANIFEST}"), &manifest_bytes)
+        .context("Cannot write the package manifest")?;
+
+    let required = [
+        &manifest.resources.geometry,
+        &manifest.resources.textures,
+        &manifest.resources.edges,
+        &manifest.resources.environment,
+        &manifest.resources.map,
+        &manifest.resources.start_forward,
+        &manifest.resources.start_backward,
+    ];
+    let optional = manifest.resources.cameras.iter();
+    for name in required.into_iter().chain(optional) {
+        let path = staged.join(TRACK_DIR).join(name);
+        let bytes = fs::read(&path).with_context(|| {
+            format!(
+                "The staged package is missing required resource {}",
+                path.display()
+            )
+        })?;
+        zip.add(&format!("{package}/{name}"), &bytes)
+            .with_context(|| format!("Cannot add {name} to the package archive"))?;
+    }
+    let mut writer = zip.finish().context("Cannot finish the package archive")?;
+    writer.flush().context("Cannot flush the package archive")?;
+    drop(writer);
+    temporary
+        .as_file()
+        .sync_all()
+        .context("Cannot flush the package archive")?;
+    let archive = parent.join(format!("{id}-enhanced-{}.zip", uuid::Uuid::new_v4()));
+    temporary
+        .persist_noclobber(&archive)
+        .map_err(|error| error.error)
+        .context("Cannot publish the package archive")?;
+    Ok(Export {
+        archive,
+        track_id: id.to_owned(),
+        manifest: manifest_value,
+        validation,
+    })
+}
+
+struct CentralEntry {
+    name: Vec<u8>,
+    crc: u32,
+    size: u32,
+    offset: u32,
+}
+
+struct ZipWriter<W> {
+    writer: W,
+    entries: Vec<CentralEntry>,
+    offset: u32,
+}
+
+impl<W: Write> ZipWriter<W> {
+    fn new(writer: W) -> Self {
+        Self {
+            writer,
+            entries: Vec::new(),
+            offset: 0,
+        }
+    }
+
+    fn add(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        ensure!(
+            self.entries.len() < usize::from(u16::MAX),
+            "The package has too many files for a ZIP archive"
+        );
+        ensure!(
+            name.len() <= usize::from(u16::MAX),
+            "The package file name is too long: {name}"
+        );
+        let size =
+            u32::try_from(data.len()).context("A package file exceeds the ZIP size limit")?;
+        let crc = crc32(data);
+        let offset = self.offset;
+        let name = name.as_bytes();
+
+        self.write_u32(0x0403_4b50)?;
+        self.write_u16(20)?;
+        self.write_u16(0x0800)?;
+        self.write_u16(0)?;
+        self.write_u16(0)?;
+        self.write_u16(0x0021)?;
+        self.write_u32(crc)?;
+        self.write_u32(size)?;
+        self.write_u32(size)?;
+        self.write_u16(u16::try_from(name.len())?)?;
+        self.write_u16(0)?;
+        self.writer.write_all(name)?;
+        self.writer.write_all(data)?;
+
+        self.entries.push(CentralEntry {
+            name: name.to_vec(),
+            crc,
+            size,
+            offset,
+        });
+        self.offset = offset
+            .checked_add(30)
+            .and_then(|value| value.checked_add(u32::try_from(name.len()).ok()?))
+            .and_then(|value| value.checked_add(size))
+            .context("The package archive exceeds the ZIP size limit")?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<W> {
+        let start = self.offset;
+        for index in 0..self.entries.len() {
+            let crc = self.entries[index].crc;
+            let size = self.entries[index].size;
+            let offset = self.entries[index].offset;
+            let name_len = u16::try_from(self.entries[index].name.len())?;
+            self.write_u32(0x0201_4b50)?;
+            self.write_u16(20)?;
+            self.write_u16(20)?;
+            self.write_u16(0x0800)?;
+            self.write_u16(0)?;
+            self.write_u16(0)?;
+            self.write_u16(0x0021)?;
+            self.write_u32(crc)?;
+            self.write_u32(size)?;
+            self.write_u32(size)?;
+            self.write_u16(name_len)?;
+            self.write_u16(0)?;
+            self.write_u16(0)?;
+            self.write_u16(0)?;
+            self.write_u16(0)?;
+            self.write_u32(0)?;
+            self.write_u32(offset)?;
+            self.writer.write_all(&self.entries[index].name)?;
+        }
+        let size = self
+            .offset
+            .checked_sub(start)
+            .context("The package archive exceeds the ZIP size limit")?;
+        let count = u16::try_from(self.entries.len()).context("Too many package files")?;
+        self.write_u32(0x0605_4b50)?;
+        self.write_u16(0)?;
+        self.write_u16(0)?;
+        self.write_u16(count)?;
+        self.write_u16(count)?;
+        self.write_u32(size)?;
+        self.write_u32(start)?;
+        self.write_u16(0)?;
+        Ok(self.writer)
+    }
+
+    fn write_u16(&mut self, value: u16) -> io::Result<()> {
+        self.writer.write_all(&value.to_le_bytes())
+    }
+
+    fn write_u32(&mut self, value: u32) -> io::Result<()> {
+        self.writer.write_all(&value.to_le_bytes())
+    }
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::validation::ValidationReport;
+
+    fn report() -> ValidationReport {
+        ValidationReport {
+            publishable: true,
+            error_count: 0,
+            warning_count: 0,
+            diagnostics: Vec::new(),
+        }
+    }
+
+    fn staged() -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        let track = root.path().join(TRACK_DIR);
+        fs::create_dir_all(&track).unwrap();
+        for name in [
+            "test_oval.crp",
+            "test_oval.fsh",
+            "test_oval.edg",
+            "test_oval.env",
+            "test_oval.map",
+            "test_oval_fstart.scn",
+            "test_oval_bstart.scn",
+            "test_oval_cameras.scn",
+        ] {
+            fs::write(track.join(name), name.as_bytes()).unwrap();
+        }
+        root
+    }
+
+    fn metadata(name: &str) -> Metadata {
+        Metadata {
+            name: name.to_owned(),
+            version: Some("2.3".to_owned()),
+            author: Some("Circuit Author".to_owned()),
+        }
+    }
+
+    fn unzip(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+        let end = bytes.len() - 22;
+        assert_eq!(&bytes[end..end + 4], b"PK\x05\x06");
+        let count = u16::from_le_bytes(bytes[end + 10..end + 12].try_into().unwrap()) as usize;
+        let start = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
+        let mut at = start;
+        let mut entries = Vec::new();
+        for _ in 0..count {
+            assert_eq!(&bytes[at..at + 4], b"PK\x01\x02");
+            let crc = u32::from_le_bytes(bytes[at + 16..at + 20].try_into().unwrap());
+            let size = u32::from_le_bytes(bytes[at + 24..at + 28].try_into().unwrap()) as usize;
+            let name_len = u16::from_le_bytes(bytes[at + 28..at + 30].try_into().unwrap()) as usize;
+            let extra = u16::from_le_bytes(bytes[at + 30..at + 32].try_into().unwrap()) as usize;
+            let comment = u16::from_le_bytes(bytes[at + 32..at + 34].try_into().unwrap()) as usize;
+            let offset = u32::from_le_bytes(bytes[at + 42..at + 46].try_into().unwrap()) as usize;
+            let name = std::str::from_utf8(&bytes[at + 46..at + 46 + name_len])
+                .unwrap()
+                .to_owned();
+            let local = offset;
+            assert_eq!(&bytes[local..local + 4], b"PK\x03\x04");
+            let local_name =
+                u16::from_le_bytes(bytes[local + 26..local + 28].try_into().unwrap()) as usize;
+            let local_extra =
+                u16::from_le_bytes(bytes[local + 28..local + 30].try_into().unwrap()) as usize;
+            let data = local + 30 + local_name + local_extra;
+            assert_eq!(crc32(&bytes[data..data + size]), crc, "{name}");
+            entries.push((name, bytes[data..data + size].to_vec()));
+            at += 46 + name_len + extra + comment;
+        }
+        entries
+    }
+
+    #[test]
+    fn crc32_matches_the_reference_value() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn export_writes_the_contract_layout_without_a_loader_binary() {
+        let staged = staged();
+        let parent = tempfile::tempdir().unwrap();
+        let export = export(
+            staged.path(),
+            "test_oval",
+            &metadata("Test Oval"),
+            parent.path(),
+            report(),
+        )
+        .unwrap();
+        assert_eq!(export.track_id, "test_oval");
+        assert_eq!(export.manifest["schema"], 1);
+        assert_eq!(export.manifest["id"], "test_oval");
+        assert_eq!(export.manifest["name"], "Test Oval");
+        assert_eq!(export.manifest["version"], "2.3");
+        assert_eq!(export.manifest["author"], "Circuit Author");
+        assert_eq!(export.manifest["resources"]["geometry"], "test_oval.crp");
+        assert_eq!(
+            export.manifest["resources"]["start_backward"],
+            "test_oval_bstart.scn"
+        );
+
+        let entries = unzip(&fs::read(&export.archive).unwrap());
+        let names = entries
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"CustomTracks/test_oval/README.txt"));
+        assert!(!names.contains(&"README.txt"));
+        assert!(names.contains(&"CustomTracks/test_oval/manifest.json"));
+        assert!(names.contains(&"CustomTracks/test_oval/test_oval.crp"));
+        assert!(names.contains(&"CustomTracks/test_oval/test_oval_cameras.scn"));
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.to_ascii_lowercase().ends_with(".asi"))
+        );
+        assert!(
+            entries
+                .iter()
+                .find(|(name, _)| name == "CustomTracks/test_oval/README.txt")
+                .unwrap()
+                .1
+                .windows(LOADER.len())
+                .any(|window| window == LOADER.as_bytes())
+        );
+        let readme = std::str::from_utf8(
+            &entries
+                .iter()
+                .find(|(name, _)| name == "CustomTracks/test_oval/README.txt")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert!(readme.contains("NFS5 Enhanced"), "{readme}");
+        assert!(readme.contains("schema 1"), "{readme}");
+        assert!(
+            readme.contains("Extract this archive into the game root"),
+            "{readme}"
+        );
+        let saved: serde_json::Value = serde_json::from_slice(
+            &entries
+                .iter()
+                .find(|(name, _)| name == "CustomTracks/test_oval/manifest.json")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert_eq!(saved, export.manifest);
+    }
+
+    #[test]
+    fn repeated_exports_are_identical_and_keep_the_identity() {
+        let staged = staged();
+        let parent = tempfile::tempdir().unwrap();
+        let first = export(
+            staged.path(),
+            "test_oval",
+            &metadata("First Name"),
+            parent.path(),
+            report(),
+        )
+        .unwrap();
+        let second = export(
+            staged.path(),
+            "test_oval",
+            &metadata("Second Name"),
+            parent.path(),
+            report(),
+        )
+        .unwrap();
+        assert_ne!(first.archive, second.archive);
+        assert_eq!(first.manifest["id"], second.manifest["id"]);
+        assert_eq!(first.manifest["name"], "First Name");
+        assert_eq!(second.manifest["name"], "Second Name");
+        let first_names = unzip(&fs::read(&first.archive).unwrap())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        let second_names = unzip(&fs::read(second.archive).unwrap())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        assert_eq!(first_names, second_names);
+
+        let repeat = export(
+            staged.path(),
+            "test_oval",
+            &metadata("First Name"),
+            parent.path(),
+            report(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(&first.archive).unwrap(),
+            fs::read(&repeat.archive).unwrap()
+        );
+    }
+
+    #[test]
+    fn invalid_metadata_is_rejected_before_writing() {
+        let staged = staged();
+        let parent = tempfile::tempdir().unwrap();
+        let cases = [
+            ("", "Display name"),
+            ("  Padded", "whitespace"),
+            ("Twenty characters ok?", "limit"),
+            ("Abc\u{7}", "circuit list"),
+        ];
+        for (name, expected) in cases {
+            let error = export(
+                staged.path(),
+                "test_oval",
+                &metadata(name),
+                parent.path(),
+                report(),
+            )
+            .err()
+            .unwrap();
+            assert!(
+                format!("{error:#}").contains(expected),
+                "{name:?}: {error:#}"
+            );
+        }
+        let mut long_version = metadata("Test Oval");
+        long_version.version = Some("v".repeat(MAX_VERSION_LEN + 1));
+        assert!(
+            export(
+                staged.path(),
+                "test_oval",
+                &long_version,
+                parent.path(),
+                report()
+            )
+            .is_err()
+        );
+        let mut long_author = metadata("Test Oval");
+        long_author.author = Some("a".repeat(MAX_AUTHOR_LEN + 1));
+        assert!(
+            export(
+                staged.path(),
+                "test_oval",
+                &long_author,
+                parent.path(),
+                report()
+            )
+            .is_err()
+        );
+        let reserved = export(
+            staged.path(),
+            "con",
+            &metadata("Test Oval"),
+            parent.path(),
+            report(),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            format!("{reserved:#}").contains("reserved Windows device name"),
+            "{reserved:#}"
+        );
+        assert!(
+            export(
+                staged.path(),
+                &"a".repeat(20),
+                &metadata("Test Oval"),
+                parent.path(),
+                report()
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn missing_required_resource_keeps_the_archive_unwritten() {
+        let staged = staged();
+        fs::remove_file(staged.path().join(TRACK_DIR).join("test_oval.edg")).unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let error = export(
+            staged.path(),
+            "test_oval",
+            &metadata("Test Oval"),
+            parent.path(),
+            report(),
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains("test_oval.edg"), "{error:#}");
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn optional_metadata_is_omitted_and_cameras_are_optional() {
+        let staged = staged();
+        fs::remove_file(staged.path().join(TRACK_DIR).join("test_oval_cameras.scn")).unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let export = export(
+            staged.path(),
+            "test_oval",
+            &Metadata {
+                name: "Test Oval".to_owned(),
+                version: Some(String::new()),
+                author: None,
+            },
+            parent.path(),
+            report(),
+        )
+        .unwrap();
+        assert!(export.manifest.get("version").is_none());
+        assert!(export.manifest.get("author").is_none());
+        assert!(export.manifest["resources"].get("cameras").is_none());
+    }
+}

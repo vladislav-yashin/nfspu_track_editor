@@ -264,7 +264,6 @@ fn validate_ribbon(slices: &[Slice]) -> Result<()> {
 }
 
 const TRACK_DIR: &str = "GameData/Track";
-pub use registration::CATALOGUE as TRACK_TABLE;
 pub const EXTRA_FILES: &[&str] = &[".map", ".env"];
 pub const SKY_EXTENSIONS: &[&str] = &["bin", "fsh", "txt"];
 

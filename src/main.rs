@@ -8,6 +8,7 @@ mod collision_edges;
 mod collision_probe;
 mod crp_export;
 mod document;
+mod enhanced_export;
 mod file_transaction;
 mod fsh_export;
 mod import;

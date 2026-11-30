@@ -982,6 +982,7 @@ impl Document {
         parent: &Path,
         targets: &[crate::circuit_registration::Target],
         racer_count: usize,
+        distributable: bool,
     ) -> Result<StagedTrack> {
         use crate::circuit_registration as registration;
         ensure!(
@@ -1085,9 +1086,9 @@ impl Document {
                     [false, true].map(|reverse| crate::circuit::line_path(&self.files.id, reverse)),
                 );
             }
-            if registrations.is_empty() {
-                paths.push(PathBuf::from(crate::circuit::TRACK_TABLE));
-            }
+            // A staged package without a registration manifest carries track
+            // resources only. Copying the catalogue alone would demand a locale
+            // table that the package does not ship.
             resources.extend(registration::saved_files(
                 &self.installation,
                 &registrations,
@@ -1138,7 +1139,7 @@ impl Document {
             Some(circuit) => (circuit.slices()?, Some(circuit.prepare_gameplay()?)),
             None => (Vec::new(), None),
         };
-        let report = crate::validation::validate(&crate::validation::PackageInput {
+        let input = crate::validation::PackageInput {
             root: snapshot.path(),
             track_id: &self.files.id,
             circuit: circuit.as_deref(),
@@ -1152,7 +1153,12 @@ impl Document {
             racer_count,
             collision: None,
             visual: None,
-        });
+        };
+        let report = if distributable {
+            crate::validation::validate_distributable(&input)
+        } else {
+            crate::validation::validate(&input)
+        };
         crate::validation::write_report(snapshot.path(), &report)?;
         Ok(StagedTrack { snapshot, report })
     }
@@ -1162,8 +1168,12 @@ impl Document {
         parent: &Path,
         targets: &[crate::circuit_registration::Target],
     ) -> Result<PathBuf> {
-        let staged =
-            self.prepare_track_snapshot(parent, targets, crate::validation::DEFAULT_RACER_COUNT)?;
+        let staged = self.prepare_track_snapshot(
+            parent,
+            targets,
+            crate::validation::DEFAULT_RACER_COUNT,
+            false,
+        )?;
         if !staged.report.publishable {
             let package = staged.snapshot.keep();
             return Err(crate::validation::ValidationFailed::new(staged.report, package).into());
@@ -1177,6 +1187,35 @@ impl Document {
         Ok(path)
     }
 
+    /// Export a redistributable Enhanced package from a freshly validated snapshot.
+    pub fn export_enhanced_package(
+        &self,
+        parent: &Path,
+        metadata: &crate::enhanced_export::Metadata,
+    ) -> Result<crate::enhanced_export::Export> {
+        ensure!(
+            self.is_generated_circuit(),
+            "Enhanced package export requires a generated circuit"
+        );
+        crate::enhanced_export::validate(&self.files.id, metadata)?;
+        let StagedTrack {
+            snapshot,
+            mut report,
+        } =
+            self.prepare_track_snapshot(parent, &[], crate::validation::DEFAULT_RACER_COUNT, true)?;
+        report.merge(crate::validation::validate_stock_identity(
+            &self.files.id,
+            &metadata.name,
+            &self.installation,
+        ));
+        crate::validation::write_report(snapshot.path(), &report)?;
+        if !report.publishable {
+            let package = snapshot.keep();
+            return Err(crate::validation::ValidationFailed::new(report, package).into());
+        }
+        crate::enhanced_export::export(snapshot.path(), &self.files.id, metadata, parent, report)
+    }
+
     /// Validate the active document's staged output without publishing it.
     pub fn validate_staged_for(
         &self,
@@ -1184,7 +1223,7 @@ impl Document {
         targets: &[crate::circuit_registration::Target],
         racer_count: usize,
     ) -> Result<(crate::validation::ValidationReport, PathBuf)> {
-        let staged = self.prepare_track_snapshot(parent, targets, racer_count)?;
+        let staged = self.prepare_track_snapshot(parent, targets, racer_count, false)?;
         let package = staged.snapshot.keep();
         Ok((staged.report, package))
     }
@@ -1997,11 +2036,8 @@ pub(crate) mod tests {
         assert_eq!(document.save_changes().saved, [path.as_path()]);
     }
 
-    #[test]
-    fn validation_gate_keeps_an_invalid_generated_package_unpublished() {
-        let source = tempfile::tempdir().unwrap();
-        let parent = tempfile::tempdir().unwrap();
-        let mut document = document(source.path());
+    fn coastal_fixture(source: &Path, catalogue: &[u8]) -> Document {
+        let mut document = document(source);
         let mut material = vec![0; 76];
         material[0..4].copy_from_slice(&1u32.to_le_bytes());
         material[4..8].copy_from_slice(&4u32.to_le_bytes());
@@ -2056,6 +2092,17 @@ pub(crate) mod tests {
         write_resource(
             &document.installation,
             Path::new(crate::circuit_registration::CATALOGUE),
+            catalogue,
+        );
+        document
+    }
+
+    #[test]
+    fn validation_gate_keeps_an_invalid_generated_package_unpublished() {
+        let source = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let document = coastal_fixture(
+            source.path(),
             &vec![0; nfs_formats::career::TRACK_RECORD_SIZE],
         );
         let error = document.stage_track(parent.path()).unwrap_err();
@@ -2064,11 +2111,77 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("unexpected error: {error:#}"));
         assert!(!failed.report.publishable);
         assert!(failed.package.join("validation/report.json").is_file());
+        // Without a registration manifest the staged package carries no
+        // catalogue, so registration and locale checks do not run.
+        assert!(
+            failed
+                .report
+                .diagnostics
+                .iter()
+                .all(|entry| !entry.code.starts_with("registration_")),
+            "{:#?}",
+            failed.report.diagnostics
+        );
+        assert!(
+            !failed
+                .package
+                .join(crate::circuit_registration::CATALOGUE)
+                .exists()
+        );
         assert!(fs::read_dir(parent.path()).unwrap().flatten().all(|entry| {
             !entry
                 .file_name()
                 .to_string_lossy()
                 .starts_with("track-coastal-")
+        }));
+    }
+
+    #[test]
+    fn enhanced_export_warns_about_a_catalogue_identity() {
+        let source = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let mut stock = vec![0; nfs_formats::career::TRACK_RECORD_SIZE];
+        stock[0..4].copy_from_slice(&1u32.to_le_bytes());
+        stock[4..8].copy_from_slice(&5u32.to_le_bytes());
+        stock[8..15].copy_from_slice(b"coastal");
+        stock[0x30..0x37].copy_from_slice(b"Coastal");
+        let mut catalogue = stock.clone();
+        catalogue.extend_from_slice(&stock);
+        let mut document = coastal_fixture(source.path(), &catalogue);
+        // The loader package ships the collision edges, so the export needs one.
+        write_resource(
+            &document.installation,
+            Path::new("GameData/Track/coastal.edg"),
+            &4u32.to_le_bytes(),
+        );
+        document.files.edg = Some(PathBuf::from("GameData/Track/coastal.edg"));
+        document.edges = Some(
+            crate::collision_edges::CollisionEdges::parse(4u32.to_le_bytes().to_vec()).unwrap(),
+        );
+        let metadata = crate::enhanced_export::Metadata {
+            name: "Test Oval".to_owned(),
+            version: None,
+            author: None,
+        };
+        let exported = document
+            .export_enhanced_package(parent.path(), &metadata)
+            .unwrap();
+        assert!(exported.archive.is_file());
+        assert!(exported.validation.publishable);
+        assert!(
+            exported.validation.diagnostics.iter().any(|entry| {
+                entry.code == "registration_duplicate_track_file"
+                    && entry.severity == crate::validation::Severity::Warning
+            }),
+            "{:?}",
+            exported.validation.diagnostics
+        );
+        assert!(fs::read_dir(parent.path()).unwrap().flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".zip")
         }));
     }
 

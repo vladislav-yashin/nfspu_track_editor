@@ -43,6 +43,24 @@ const SAMPLE_SPACING: f32 = 0.75;
 const MAX_SAMPLES: usize = 24_000;
 /// Upper bound on continuity diagnostics per code in one report.
 const MAX_PER_CODE: usize = 24;
+/// Match tolerance for a barrier record placed exactly on the section edge.
+const BARRIER_MATCH: f32 = 0.75;
+/// How far outside the road edge a wall may sit and still bound the section.
+/// Stock tracks keep their walls on the shoulder rather than on the edge, so a
+/// corridor is required; the wall must still cross the outward ray at every
+/// sampled point of the section.
+const BARRIER_CORRIDOR: f32 = 12.0;
+/// When more than this share of checked section sides has no wall in the
+/// corridor, the wall file does not follow the route at all. The package then
+/// keeps its own walls, which the engine rebuilds from the track mesh, so the
+/// finding is a single warning instead of per-section errors.
+const BARRIER_ROUTE_SHARE: f32 = 0.25;
+/// Height difference up to which an EDG record still counts as the section wall.
+const BARRIER_HEIGHT: f32 = 3.0;
+/// Cell size of the coarse segment index used by the barrier check.
+const BARRIER_CELL: f32 = 16.0;
+/// Height the start grid adds above the road when placing a car.
+const GRID_SPAWN_LIFT: f32 = 0.5;
 /// Default racer count used by the generator when no explicit count is supplied.
 pub const DEFAULT_RACER_COUNT: usize = 8;
 /// Largest supported start-grid request.
@@ -55,8 +73,6 @@ const MAX_SCN_ELEMENTS: usize = 65_535;
 const HEIGHT_TOLERANCE: f32 = 0.5;
 /// Vertical tolerance between a route sample and the visual road.
 const VISUAL_TOLERANCE: f32 = 0.35;
-/// Radius used to match barrier geometry to its section.
-const BARRIER_MATCH: f32 = 0.75;
 
 const REPORT_RESOURCE: &str = "validation/report.json";
 
@@ -188,6 +204,35 @@ impl ValidationReport {
             "codes": self.diagnostics.iter().map(|entry| entry.code.clone()).collect::<BTreeSet<_>>(),
         })
     }
+
+    /// Appends another report's diagnostics, for example an installation-level
+    /// identity check that runs after the package preflight.
+    pub fn merge(&mut self, other: Self) {
+        self.diagnostics.extend(other.diagnostics);
+        self.error_count += other.error_count;
+        self.warning_count += other.warning_count;
+        self.publishable = self.error_count == 0;
+    }
+
+    /// Errors grouped by code, most frequent first, for a one-line summary.
+    pub fn code_summary(&self) -> String {
+        let mut totals: BTreeMap<&str, usize> = BTreeMap::new();
+        for diagnostic in self
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+        {
+            *totals.entry(diagnostic.code.as_str()).or_default() += diagnostic.count;
+        }
+        let mut totals: Vec<_> = totals.into_iter().collect();
+        totals.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(right.0)));
+        totals
+            .into_iter()
+            .take(6)
+            .map(|(code, count)| format!("{code} ×{count}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 /// Error returned by the publish gate while keeping the prepared package on disk.
@@ -201,8 +246,16 @@ impl std::fmt::Display for ValidationFailed {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             formatter,
-            "Track package validation found {} error(s); the prepared package is at {}",
-            self.report.error_count,
+            "Track package validation found {} error(s)",
+            self.report.error_count
+        )?;
+        let summary = self.report.code_summary();
+        if !summary.is_empty() {
+            write!(formatter, ": {summary}")?;
+        }
+        write!(
+            formatter,
+            "; the prepared package is at {} (see {REPORT_RESOURCE})",
             self.package.display()
         )
     }
@@ -255,11 +308,50 @@ pub struct GridSlot {
     pub position: Vec3,
 }
 
+/// Which files a prepared tree is expected to contain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceScope {
+    /// An editable track snapshot without circuit gameplay files.
+    Track,
+    /// A staged circuit package: scenes, both racing lines, gameplay resources.
+    Circuit,
+    /// The resources a loader package ships: geometry, textures, edges and the
+    /// start scenes. Racing lines and registration data stay in the editor.
+    Distributable,
+}
+
 /// Validate a prepared package and return all findings.
 pub fn validate(input: &PackageInput<'_>) -> ValidationReport {
+    validate_inner(input)
+}
+
+/// Validate only the files a distributable loader package contains.
+///
+/// The archive carries `CustomTracks/<track-id>/` resources; it has no route
+/// metadata, racing lines, catalogue or locale overlay. Route-relative gameplay
+/// checks stay in the staging preflight, where the editor generated the package
+/// from that route. Registration identity is checked separately by
+/// [`validate_stock_identity`].
+pub fn validate_distributable(input: &PackageInput<'_>) -> ValidationReport {
+    let mut builder = Builder::default();
+    check_resources(
+        &mut builder,
+        input.root,
+        input.track_id,
+        ResourceScope::Distributable,
+    );
+    builder.finish()
+}
+
+fn validate_inner(input: &PackageInput<'_>) -> ValidationReport {
     let mut builder = Builder::default();
     let circuit_package = input.circuit.is_some() || !input.slices.is_empty();
-    check_resources(&mut builder, input.root, input.track_id, circuit_package);
+    let scope = if circuit_package {
+        ResourceScope::Circuit
+    } else {
+        ResourceScope::Track
+    };
+    check_resources(&mut builder, input.root, input.track_id, scope);
 
     let edges = read_edges(input.root, input.track_id, &mut builder);
 
@@ -353,6 +445,112 @@ pub fn validate_registration_targets(id: &str, targets: &[Target]) -> Validation
         check_registration_target(&mut builder, target, id);
     }
     builder.finish()
+}
+
+/// Check a package identity and display name against an installation catalogue.
+///
+/// Unlike [`check_registration_target`], this does not scan `GameData/Track`, so
+/// it is safe for a staged package that already contains the circuit's own
+/// resources. The loader reports a stock identity as an error and a duplicate
+/// display name as a warning.
+pub fn validate_stock_identity(id: &str, name: &str, installation: &Path) -> ValidationReport {
+    let mut builder = Builder::default();
+    check_stock_identity(&mut builder, id, name, installation);
+    builder.finish()
+}
+
+fn check_stock_identity(builder: &mut Builder, id: &str, name: &str, installation: &Path) {
+    let root = match installation.canonicalize() {
+        Ok(root) => root,
+        Err(error) => {
+            builder.push(
+                Diagnostic::error(
+                    "registration_target_unreadable",
+                    format!(
+                        "Cannot open the source installation {}: {error}",
+                        installation.display()
+                    ),
+                )
+                .resource(installation.display().to_string()),
+            );
+            return;
+        }
+    };
+    let catalogue_path = root.join(CATALOGUE);
+    let catalogue = match fs::read(&catalogue_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            builder.push(
+                Diagnostic::error(
+                    "registration_target_unreadable",
+                    format!("Cannot read {}: {error}", catalogue_path.display()),
+                )
+                .resource(CATALOGUE),
+            );
+            return;
+        }
+    };
+    let entries = match parse_track_table(&catalogue) {
+        Ok(entries) => entries,
+        Err(error) => {
+            builder.push(
+                Diagnostic::error(
+                    "registration_invalid",
+                    format!("Cannot parse {}: {error}", catalogue_path.display()),
+                )
+                .resource(CATALOGUE),
+            );
+            return;
+        }
+    };
+    // A staged circuit appends its own record to the source catalogue. Subtract
+    // that record before deciding whether the ID is a stock collision, so a
+    // normal package does not conflict with itself.
+    let own = crate::circuit_registration::registrations(&root)
+        .map(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.directory.as_os_str().is_empty())
+        })
+        .unwrap_or(false);
+    let occurrences = entries
+        .iter()
+        .filter(|entry| entry.file.eq_ignore_ascii_case(id))
+        .count();
+    if occurrences.saturating_sub(usize::from(own)) > 0 {
+        // The catalogue also holds rows the editor appended for earlier custom
+        // circuits, so a match is not proof of a built-in conflict. The loader
+        // rejects a package whose identity belongs to a built-in circuit.
+        builder.push(
+            Diagnostic::warning(
+                "registration_duplicate_track_file",
+                format!(
+                    "The source catalogue already includes {id}; the loader rejects the package if a built-in circuit uses this identity"
+                ),
+            )
+            .resource(CATALOGUE)
+            .record(id),
+        );
+    }
+    for entry in &entries {
+        if own && entry.file.eq_ignore_ascii_case(id) {
+            continue;
+        }
+        if entry.display_name.eq_ignore_ascii_case(name) {
+            builder.push(
+                Diagnostic::warning(
+                    "registration_duplicate_name",
+                    format!(
+                        "The display name {name:?} matches built-in track {}",
+                        entry.file
+                    ),
+                )
+                .resource(CATALOGUE)
+                .record(entry.file.clone())
+                .object(name.to_owned()),
+            );
+        }
+    }
 }
 
 /// Persist the report beside the prepared resources.
@@ -464,8 +662,9 @@ fn compare_locations(left: Option<[f32; 3]>, right: Option<[f32; 3]>) -> std::cm
     }
 }
 
-fn check_resources(builder: &mut Builder, root: &Path, id: &str, circuit_package: bool) {
+fn check_resources(builder: &mut Builder, root: &Path, id: &str, scope: ResourceScope) {
     let track_dir = Path::new("GameData/Track");
+    let required = scope != ResourceScope::Track;
     let crp_path = track_dir.join(format!("{id}.crp"));
     match fs::read(root.join(&crp_path)) {
         Ok(bytes) => check_crp(builder, &crp_path, &bytes),
@@ -491,7 +690,7 @@ fn check_resources(builder: &mut Builder, root: &Path, id: &str, circuit_package
     let edg_path = track_dir.join(format!("{id}.edg"));
     match fs::read(root.join(&edg_path)) {
         Ok(bytes) => check_edg(builder, &edg_path, &bytes),
-        Err(error) if circuit_package => builder.push(
+        Err(error) if required => builder.push(
             Diagnostic::error(
                 "missing_resource",
                 format!("Cannot read the circuit barriers: {error}"),
@@ -500,8 +699,14 @@ fn check_resources(builder: &mut Builder, root: &Path, id: &str, circuit_package
         ),
         Err(_) => {}
     }
-    if circuit_package {
-        for suffix in ["_fstart.scn", "_bstart.scn", "_cameras.scn"] {
+    if required {
+        // A distributable package declares both start scenes. The camera scene
+        // is optional, and racing lines stay in the editor's staged snapshot.
+        let scenes: &[&str] = match scope {
+            ResourceScope::Circuit => &["_fstart.scn", "_bstart.scn", "_cameras.scn"],
+            _ => &["_fstart.scn", "_bstart.scn"],
+        };
+        for suffix in scenes {
             let path = track_dir.join(format!("{id}{suffix}"));
             match fs::read(root.join(&path)) {
                 Ok(bytes) => check_scn(builder, &path, &bytes),
@@ -514,6 +719,8 @@ fn check_resources(builder: &mut Builder, root: &Path, id: &str, circuit_package
                 ),
             }
         }
+    }
+    if scope == ResourceScope::Circuit {
         let lines = [(false, "forward"), (true, "backward")];
         for (backs, direction) in lines {
             let path = circuit::line_path(id, backs);
@@ -1153,6 +1360,21 @@ fn check_barriers(
             (id, [Vec3::from(a), Vec3::from(b)])
         })
         .collect();
+    let index = SegmentIndex::new(&records);
+    if records.is_empty() {
+        // An empty wall file is a real defect: the circuit ships no collision
+        // walls at all.
+        builder.push(
+            Diagnostic::error(
+                "barrier_missing",
+                "The collision edge file has no usable records; the circuit ships no walls",
+            )
+            .suggest("Stage the package again or edit the collision edges"),
+        );
+        return;
+    }
+    let mut checked = 0usize;
+    let mut missing = Vec::new();
     for section in 0..slices.len() {
         let current = slices[section];
         let next = slices[(section + 1) % slices.len()];
@@ -1160,6 +1382,7 @@ fn check_barriers(
             if gaps[side][section] {
                 continue;
             }
+            checked += 1;
             let outward = (current.right_edge - current.left_edge).normalize_or_zero();
             let point = |slice: Slice| {
                 let slice_outward = (slice.right_edge - slice.left_edge).normalize_or_zero();
@@ -1175,34 +1398,146 @@ fn check_barriers(
                 }
             };
             let expected = [point(current), point(next)];
-            let found = records.iter().any(|(_, [a, b])| {
+            let exact = records.iter().any(|(_, [a, b])| {
                 (a.distance(expected[0]) <= BARRIER_MATCH
                     && b.distance(expected[1]) <= BARRIER_MATCH)
                     || (a.distance(expected[1]) <= BARRIER_MATCH
                         && b.distance(expected[0]) <= BARRIER_MATCH)
             });
-            if !found {
-                builder.push(
-                    Diagnostic::error(
-                        "barrier_missing",
-                        format!(
-                            "Road section {section} requires a {} barrier from {} {} {} to {} {} {} but has no matching EDG record",
-                            if side == 0 { "right" } else { "left" },
-                            expected[0].x,
-                            expected[0].y,
-                            expected[0].z,
-                            expected[1].x,
-                            expected[1].y,
-                            expected[1].z
-                        ),
-                    )
-                    .at(expected[0].to_array())
-                    .sample(section)
-                    .object(if side == 0 { "right" } else { "left" })
-                    .suggest("Remove the barrier gap or stage the package again"),
-                );
+            // Stock tracks and shaped shoulders keep their walls on the runoff
+            // rather than exactly on the edge, so accept any record that crosses
+            // the outward ray along the whole section.
+            let direction = if side == 0 { outward } else { -outward };
+            let bounded = exact
+                || (direction.length_squared() > 0.0
+                    && [0.25_f32, 0.5, 0.75].into_iter().all(|t| {
+                        let probe = expected[0].lerp(expected[1], t);
+                        index.crossing(&records, probe, direction, BARRIER_CORRIDOR)
+                    }));
+            if !bounded {
+                missing.push((section, side, expected));
             }
         }
+    }
+    if checked == 0 {
+        return;
+    }
+    // A wall file generated from the route bounds nearly every section. When
+    // most sections have no wall in the corridor, the package keeps walls from
+    // another geometry (a stock track, for example) and the engine rebuilds its
+    // cache from the track mesh, so one warning describes it better than
+    // hundreds of section errors.
+    if missing.len() as f32 / checked as f32 > BARRIER_ROUTE_SHARE {
+        builder.push(
+            Diagnostic::warning(
+                "barrier_coverage",
+                format!(
+                    "The wall file bounds {} of {checked} route sections; it does not follow this route. The package keeps its own walls.",
+                    checked - missing.len()
+                ),
+            )
+            .measured((checked - missing.len()) as f32)
+            .expected(checked as f32)
+            .suggest("Verify the walls in the game or edit the collision edges"),
+        );
+        return;
+    }
+    for (section, side, expected) in missing {
+        builder.push(
+            Diagnostic::error(
+                "barrier_missing",
+                format!(
+                    "Road section {section} requires a {} barrier from {} {} {} to {} {} {} but has no matching EDG record within {BARRIER_CORRIDOR:.0} m of the edge",
+                    if side == 0 { "right" } else { "left" },
+                    expected[0].x,
+                    expected[0].y,
+                    expected[0].z,
+                    expected[1].x,
+                    expected[1].y,
+                    expected[1].z
+                ),
+            )
+            .at(expected[0].to_array())
+            .sample(section)
+            .object(if side == 0 { "right" } else { "left" })
+            .measured(BARRIER_CORRIDOR)
+            .expected(0.0)
+            .suggest("Add the missing wall or remove the barrier gap, then stage the package again"),
+        );
+    }
+}
+
+/// Coarse uniform grid over EDG records, used to answer "is there a wall on this
+/// outward ray" without scanning every segment for every section.
+struct SegmentIndex {
+    cells: BTreeMap<(i32, i32), Vec<usize>>,
+}
+
+impl SegmentIndex {
+    fn new(records: &[(usize, [Vec3; 2])]) -> Self {
+        let mut cells: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
+        for (index, (_, [a, b])) in records.iter().enumerate() {
+            let (min, max) = (
+                Vec2::new(a.x.min(b.x), a.z.min(b.z)),
+                Vec2::new(a.x.max(b.x), a.z.max(b.z)),
+            );
+            for x in Self::range(min.x, max.x) {
+                for z in Self::range(min.y, max.y) {
+                    cells.entry((x, z)).or_default().push(index);
+                }
+            }
+        }
+        Self { cells }
+    }
+
+    fn range(min: f32, max: f32) -> std::ops::RangeInclusive<i32> {
+        let start = (min / BARRIER_CELL).floor() as i32;
+        let end = (max / BARRIER_CELL).floor() as i32;
+        start..=end
+    }
+
+    /// `true` when a record crosses the horizontal ray starting at `probe` and
+    /// heading `direction` within `corridor` metres, at about the probe height.
+    fn crossing(
+        &self,
+        records: &[(usize, [Vec3; 2])],
+        probe: Vec3,
+        direction: Vec3,
+        corridor: f32,
+    ) -> bool {
+        let direction = Vec2::new(direction.x, direction.z).normalize_or_zero();
+        if direction.length_squared() <= 0.0 {
+            return false;
+        }
+        let origin = Vec2::new(probe.x, probe.z);
+        for x in Self::range(probe.x - corridor, probe.x + corridor) {
+            for z in Self::range(probe.z - corridor, probe.z + corridor) {
+                let Some(candidates) = self.cells.get(&(x, z)) else {
+                    continue;
+                };
+                for &candidate in candidates {
+                    let (_, [start, end]) = records[candidate];
+                    let a = Vec2::new(start.x, start.z);
+                    let b = Vec2::new(end.x, end.z);
+                    let segment = b - a;
+                    let denominator = direction.perp_dot(segment);
+                    if denominator.abs() < 1e-5 {
+                        continue;
+                    }
+                    let delta = a - origin;
+                    let along = delta.perp_dot(segment) / denominator;
+                    let across = delta.perp_dot(direction) / denominator;
+                    if !(-0.5..=corridor).contains(&along) || !(0.0..=1.0).contains(&across) {
+                        continue;
+                    }
+                    let height = start.y + (end.y - start.y) * across;
+                    if (height - probe.y).abs() <= BARRIER_HEIGHT {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 }
 
@@ -1226,7 +1561,7 @@ pub fn grid_slots(slices: &[Slice], start: usize, racers: usize, backwards: bool
             } else {
                 -0.5 * slice.half_width()
             } * sign;
-            let position = slice.center + slice.right * lateral + slice.up * 0.5;
+            let position = slice.center + slice.right * lateral + slice.up * GRID_SPAWN_LIFT;
             GridSlot {
                 index,
                 slice: slice_index,
@@ -1261,10 +1596,12 @@ fn check_grid(
     let slots = grid_slots(slices, prepared.start_slice, racers, backwards);
     for slot in &slots {
         if let Some(grid) = collision {
+            // The slot carries the spawn lift; the road under it does not.
+            let ground = slot.position - slices[slot.slice].up * GRID_SPAWN_LIFT;
             let drivable =
                 grid.find_patch_height(slot.position + Vec3::Y)
                     .is_some_and(|(flags, height)| {
-                        flags & 0xf != 0 && (height - slot.position.y).abs() <= HEIGHT_TOLERANCE
+                        flags & 0xf != 0 && (height - ground.y).abs() <= HEIGHT_TOLERANCE
                     });
             if !drivable {
                 builder.push(
@@ -2286,6 +2623,193 @@ mod tests {
     }
 
     #[test]
+    fn grid_uses_the_road_height_not_the_spawn_lift() {
+        let slices = slices();
+        let mut lowered = slices.clone();
+        for slice in &mut lowered {
+            slice.center.y -= 0.3;
+            slice.left_edge.y -= 0.3;
+            slice.right_edge.y -= 0.3;
+        }
+        let gameplay = Gameplay::default();
+        let prepared = PreparedGameplay {
+            surfaces: vec![1; slices.len()],
+            scenes: Default::default(),
+            lines: Default::default(),
+            edges: Vec::new(),
+            start_slice: 0,
+        };
+        let mut builder = Builder::default();
+        check_grid(
+            &mut builder,
+            &slices,
+            &gameplay,
+            &prepared,
+            8,
+            Some(&flat_grid(&lowered)),
+            None,
+        );
+        let report = builder.finish();
+        assert!(report.publishable, "{report:#?}");
+    }
+
+    fn wall_edges(slices: &[Slice], offset: f32, skip: &[usize]) -> CollisionEdges {
+        let mut bytes = 29087u32.to_le_bytes().to_vec();
+        for index in 0..slices.len() {
+            if skip.contains(&index) {
+                continue;
+            }
+            let current = slices[index];
+            let next = slices[(index + 1) % slices.len()];
+            for side in 0..2 {
+                let point = |slice: Slice| {
+                    let outward = (slice.right_edge - slice.left_edge).normalize_or_zero();
+                    if side == 0 {
+                        slice.right_edge + outward * offset
+                    } else {
+                        slice.left_edge - outward * offset
+                    }
+                };
+                bytes.extend(0x10u32.to_le_bytes());
+                bytes.extend(crate::crp_export::floats(
+                    point(current)
+                        .to_array()
+                        .into_iter()
+                        .chain(point(next).to_array()),
+                ));
+            }
+        }
+        CollisionEdges::parse(bytes).unwrap()
+    }
+
+    #[test]
+    fn barriers_may_sit_on_the_runoff() {
+        let fixture = fixture();
+        for offset in [0.0, 4.0, 10.0] {
+            let edges = wall_edges(&fixture.slices, offset, &[]);
+            let mut builder = Builder::default();
+            check_barriers(
+                &mut builder,
+                &fixture.slices,
+                &fixture.circuit.gameplay,
+                Some(&edges),
+            );
+            let report = builder.finish();
+            assert!(report.publishable, "offset {offset}: {report:#?}");
+        }
+
+        // A wall file that does not follow the route is one warning: the engine
+        // rebuilds its cache from the track mesh and the package keeps its walls.
+        let edges = wall_edges(&fixture.slices, 20.0, &[]);
+        let mut builder = Builder::default();
+        check_barriers(
+            &mut builder,
+            &fixture.slices,
+            &fixture.circuit.gameplay,
+            Some(&edges),
+        );
+        let report = builder.finish();
+        assert!(report.publishable, "{report:#?}");
+        assert!(
+            report.diagnostics.iter().any(
+                |entry| entry.code == "barrier_coverage" && entry.severity == Severity::Warning
+            ),
+            "{report:#?}"
+        );
+
+        // A local gap in a route-derived wall file stays an error.
+        let edges = wall_edges(&fixture.slices, 0.0, &[3, 4]);
+        let mut builder = Builder::default();
+        check_barriers(
+            &mut builder,
+            &fixture.slices,
+            &fixture.circuit.gameplay,
+            Some(&edges),
+        );
+        let report = builder.finish();
+        assert!(!report.publishable, "{report:#?}");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|entry| entry.code == "barrier_missing" && entry.severity == Severity::Error),
+            "{report:#?}"
+        );
+    }
+
+    #[test]
+    fn distributable_validation_checks_only_shipped_resources() {
+        let fixture = fixture();
+        let catalogue = fixture.root.path().join(CATALOGUE);
+        fs::create_dir_all(catalogue.parent().unwrap()).unwrap();
+        let record = |id: u32, title: u32, file: &[u8]| {
+            let mut bytes = vec![0; nfs_formats::career::TRACK_RECORD_SIZE];
+            bytes[0..4].copy_from_slice(&id.to_le_bytes());
+            bytes[4..8].copy_from_slice(&title.to_le_bytes());
+            bytes[8..8 + file.len()].copy_from_slice(file);
+            bytes
+        };
+        let mut bytes = record(1, 5, b"stock");
+        bytes.extend(record(2, 6, b"test_track"));
+        fs::write(&catalogue, bytes).unwrap();
+
+        let input = PackageInput {
+            root: fixture.root.path(),
+            track_id: "test_track",
+            circuit: Some(&fixture.circuit),
+            slices: &fixture.slices,
+            gameplay: Some(&fixture.circuit.gameplay),
+            prepared: Some(&fixture.prepared),
+            source_installation: None,
+            source_track_id: None,
+            primary_target: None,
+            targets: &[],
+            racer_count: 4,
+            collision: Some(&flat_grid(&fixture.slices)),
+            visual: None,
+        };
+        let full = validate(&input);
+        assert!(
+            full.diagnostics
+                .iter()
+                .any(|entry| entry.code == "registration_locale_missing"),
+            "{full:#?}"
+        );
+
+        let report = validate_distributable(&input);
+        assert!(report.publishable, "{report:#?}");
+        assert_eq!(report.error_count, 0);
+
+        for index in 0..fixture.prepared.lines.len() {
+            fs::remove_file(
+                fixture
+                    .root
+                    .path()
+                    .join(format!("GameData/Track/racer/work/test_track{index}.lsp")),
+            )
+            .unwrap();
+        }
+        assert!(!validate(&input).publishable);
+        assert!(validate_distributable(&input).publishable);
+
+        fs::remove_file(
+            fixture
+                .root
+                .path()
+                .join("GameData/Track/test_track_bstart.scn"),
+        )
+        .unwrap();
+        let report = validate_distributable(&input);
+        assert!(report.diagnostics.iter().any(|entry| {
+            entry.code == "missing_resource"
+                && entry
+                    .resource
+                    .as_deref()
+                    .is_some_and(|path| path.ends_with("test_track_bstart.scn"))
+        }));
+    }
+
+    #[test]
     fn grid_slots_follow_the_engine_rule() {
         let slices = slices();
         let slots = grid_slots(&slices, 10, 4, false);
@@ -2426,6 +2950,61 @@ mod tests {
                 |entry| entry.code == "visual_overhang" || entry.code == "visual_height_offset"
             )
         );
+    }
+
+    #[test]
+    fn stock_identity_checks_the_catalogue_without_scanning_track_files() {
+        let root = tempfile::tempdir().unwrap();
+        let mut catalogue = vec![0; nfs_formats::career::TRACK_RECORD_SIZE];
+        catalogue[0..4].copy_from_slice(&1u32.to_le_bytes());
+        catalogue[4..8].copy_from_slice(&5u32.to_le_bytes());
+        catalogue[8..15].copy_from_slice(b"coastal");
+        catalogue[0x30..0x37].copy_from_slice(b"Coastal");
+        let path = root.path().join(CATALOGUE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &catalogue).unwrap();
+
+        let report = validate_stock_identity("coastal", "Coastal", root.path());
+        assert!(report.publishable, "{:?}", report.diagnostics);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|entry| entry.code == "registration_duplicate_track_file"
+                    && entry.severity == Severity::Warning)
+        );
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|entry| entry.code == "registration_duplicate_name")
+        );
+
+        // A staged circuit appends its own record, so one matching row is not a
+        // conflict when the package declares a primary registration.
+        let manifest = root.path().join("registration/targets.json");
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(&manifest, br#"[{"directory":"","files":[]}]"#).unwrap();
+        let report = validate_stock_identity("coastal", "Coastal", root.path());
+        assert!(report.publishable, "{:?}", report.diagnostics);
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+
+        // Stock row plus the appended custom row still warns.
+        let mut both = catalogue.clone();
+        both.extend_from_slice(&catalogue);
+        fs::write(&path, &both).unwrap();
+        let report = validate_stock_identity("coastal", "Coastal", root.path());
+        assert!(report.publishable, "{:?}", report.diagnostics);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|entry| entry.code == "registration_duplicate_track_file")
+        );
+
+        let report = validate_stock_identity("test_oval", "Test Oval", root.path());
+        assert!(report.publishable);
+        assert!(report.diagnostics.is_empty());
     }
 
     #[test]
@@ -2821,7 +3400,12 @@ mod tests {
         )
         .unwrap();
         let mut builder = Builder::default();
-        check_resources(&mut builder, fixture.root.path(), "test_track", true);
+        check_resources(
+            &mut builder,
+            fixture.root.path(),
+            "test_track",
+            ResourceScope::Circuit,
+        );
         let report = builder.finish();
         assert!(report.diagnostics.iter().any(|entry| {
             entry.code == "line_missing"

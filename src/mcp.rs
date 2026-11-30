@@ -81,6 +81,23 @@ struct StageCircuitRequest {
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+struct ExportEnhancedRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// Folder that receives the ZIP archive.
+    staging_directory: PathBuf,
+    /// Display name stored in the manifest, 1-19 printable ASCII characters.
+    name: String,
+    /// Optional informational package version, up to 32 printable ASCII characters.
+    #[serde(default)]
+    version: Option<String>,
+    /// Optional informational author, up to 64 printable ASCII characters.
+    #[serde(default)]
+    author: Option<String>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct ValidatePackageRequest {
     /// Prepared package to validate. Omit to validate the active document's staged output.
     package: Option<PathBuf>,
@@ -519,6 +536,44 @@ impl EditorTools {
         match result {
             Ok(result) => CallToolResult::structured(result),
             Err(error) => gameplay_error(error, "cannot_stage_track"),
+        }
+    }
+
+    #[tool(
+        description = "Export the active generated circuit as a redistributable NFS5 Enhanced CustomTracks package. Validates first, writes a ZIP with CustomTracks/<track-id>/manifest.json and README, and does not bundle the loader ASI."
+    )]
+    async fn export_enhanced_package(
+        &self,
+        Parameters(request): Parameters<ExportEnhancedRequest>,
+    ) -> CallToolResult {
+        let document = self.document.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let active = document.lock().expect("editor state");
+            let doc = active.as_ref().ok_or(EditConflict)?;
+            doc.check_revision(&request.document_id, request.expected_revision)?;
+            let metadata = crate::enhanced_export::Metadata {
+                name: request.name,
+                version: request.version,
+                author: request.author,
+            };
+            let exported = doc.export_enhanced_package(&request.staging_directory, &metadata)?;
+            let package_path = format!("CustomTracks/{}/", exported.track_id);
+            Ok(json!({
+                "code": "exported",
+                "archive": exported.archive,
+                "track_id": exported.track_id,
+                "package_path": package_path,
+                "manifest": exported.manifest,
+                "loader_required": crate::enhanced_export::LOADER,
+                "validation": exported.validation.summary(),
+            }))
+        })
+        .await
+        .context("Enhanced package export stopped")
+        .and_then(|result| result);
+        match result {
+            Ok(result) => CallToolResult::structured(result),
+            Err(error) => gameplay_error(error, "cannot_export_enhanced_package"),
         }
     }
 
@@ -2267,7 +2322,7 @@ mod tests {
             PathBuf::from("GameData/Track/test_circuit.edg"),
             PathBuf::from("GameData/Track/test_circuit_fstart.scn"),
             PathBuf::from("GameData/Track/test_circuit_bstart.scn"),
-            std::path::PathBuf::from(circuit::TRACK_TABLE),
+            std::path::PathBuf::from(crate::circuit_registration::CATALOGUE),
             circuit::sky_path(&id, "fsh"),
         ] {
             assert_eq!(

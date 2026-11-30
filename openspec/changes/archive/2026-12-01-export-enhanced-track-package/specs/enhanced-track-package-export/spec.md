@@ -1,0 +1,95 @@
+## Purpose
+
+Exports a generated circuit as an installable NFS5 Enhanced ZIP package so an author can distribute it without shipping stock game data or the external loader.
+
+## ADDED Requirements
+
+### Requirement: Export an installable archive
+
+The editor SHALL export a ZIP whose root mirrors the game root and contains `CustomTracks/<track-id>/manifest.json`, the circuit's required resources and `CustomTracks/<track-id>/README.txt`. The manifest SHALL use package contract schema 1 and package-relative file names. The archive SHALL be extractable into an NFS5 Enhanced game root without overwriting built-in game data.
+
+#### Scenario: Export a validated circuit
+
+- **WHEN** the active document is a generated circuit whose staged resources pass validation
+- **THEN** the editor writes a ZIP containing `CustomTracks/<track-id>/manifest.json` and the geometry, textures, edges, environment, map, forward start and backward start resources
+- **AND** the archive root contains only `CustomTracks/`, and the README is `CustomTracks/<track-id>/README.txt`
+- **AND** extracting the archive creates no file at the game root, so a stock case-insensitive `readme.txt` cannot be overwritten
+- **AND** no stock `GameData`, `FEData` or save file is written
+
+#### Scenario: Keep the loader outside the archive
+
+- **WHEN** the editor writes the archive
+- **THEN** the archive does not contain an ASI file
+- **AND** the README states that NFS5 Enhanced and `nfs5_custom_tracks.asi` are required, names the supported manifest schema, and gives the extraction steps
+- **AND** the result identifies the loader file as an external requirement
+
+### Requirement: Author package metadata
+
+The editor SHALL let the author set the manifest display name, version and author through the desktop UI and through MCP. The display name SHALL be 1-19 printable ASCII characters without leading or trailing whitespace. The version SHALL be optional and at most 32 printable ASCII characters. The author SHALL be optional and at most 64 printable ASCII characters. The UI SHALL prefill the name from the stable track ID and a default version.
+
+#### Scenario: Export with custom metadata
+
+- **WHEN** the author supplies a display name and optional version and author
+- **THEN** the manifest contains those values under the schema 1 field names
+- **AND** empty optional values are omitted from the manifest
+
+#### Scenario: Reject invalid metadata
+
+- **WHEN** the display name is empty, too long, or has surrounding whitespace, or the version or author exceeds its limit or contains an unprintable character
+- **THEN** the editor reports the failing field and limit
+- **AND** the editor writes no archive
+
+### Requirement: Validate before distribution
+
+The editor SHALL validate a fresh staging snapshot against the files the archive ships: the manifest schema, identity, metadata limits, package-relative references, and the geometry, textures, edges and start scenes. It SHALL withhold the ZIP while such an error remains; warnings SHALL NOT block it. Route-relative staging findings SHALL NOT block distribution because the archive carries no route metadata or racing lines.
+
+#### Scenario: Export with missing resources
+
+- **WHEN** a required resource, such as the collision edges or a start scene, is absent from the staged package
+- **THEN** the editor reports the missing resource
+- **AND** the editor writes no ZIP
+- **AND** the staged package and its diagnostics remain available for correction
+
+#### Scenario: Export a package with route-relative findings
+
+- **WHEN** the document's route metadata disagrees with the packaged geometry, so the staging preflight reports route, barrier or grid findings
+- **THEN** the editor still writes the archive when the shipped resources and identity pass
+- **AND** the result reports the resource validation summary
+
+#### Scenario: Export with a warning
+
+- **WHEN** resource validation reports only warnings
+- **THEN** the editor writes the archive
+- **AND** the result includes the validation summary
+
+#### Scenario: Report a failed export with codes
+
+- **WHEN** the export gate rejects the package
+- **THEN** the message names the error codes with their counts
+- **AND** it points to `validation/report.json` in the kept package
+
+### Requirement: Warn about a catalogue identity
+
+The editor SHALL compare the track ID with the source installation catalogue and SHALL report a warning when the catalogue already contains that ID. The warning SHALL NOT block the archive. The package's own appended registration row SHALL NOT produce the warning.
+
+#### Scenario: Catalogue already contains the ID
+
+- **WHEN** the source catalogue contains a record with the circuit ID that the package cannot prove is its own registration
+- **THEN** the editor reports a warning that the loader rejects the package if a built-in circuit uses this identity
+- **AND** the archive is still written when the shipped resources pass
+
+#### Scenario: Export a normally registered package
+
+- **WHEN** the source catalogue contains the circuit's own appended registration row and no other row uses the ID
+- **THEN** the editor reports no identity finding
+- **AND** the export may proceed
+
+### Requirement: Preserve identity across exports
+
+The editor SHALL take the package ID from the generated circuit, not from the display name, and SHALL keep the same `CustomTracks/<track-id>/` path for every export of that circuit unless the author changes the circuit identity.
+
+#### Scenario: Rename and re-export
+
+- **WHEN** the author changes only the circuit's display name and exports again
+- **THEN** the manifest keeps the original ID and package path
+- **AND** only the manifest `name` and the ZIP file name change
