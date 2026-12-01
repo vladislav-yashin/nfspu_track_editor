@@ -17,6 +17,7 @@ mod object_import;
 mod objects;
 mod settings;
 mod textures;
+mod theme;
 mod validation;
 mod viewport;
 

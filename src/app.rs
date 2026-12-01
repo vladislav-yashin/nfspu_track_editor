@@ -8,6 +8,7 @@ use crate::{
     objects::{MeshKey, Transform},
     settings::Settings,
     textures::{TexturePixels, TexturePreview, read_png},
+    theme::{IMAGE_TINT, Palette},
     viewport::{self, Preview, View},
 };
 use anyhow::{Context as _, Result};
@@ -24,20 +25,12 @@ use std::{
     sync::Arc,
 };
 
-const ACCENT: Color32 = Color32::from_rgb(110, 224, 205);
-const MUTED: Color32 = Color32::from_rgb(163, 174, 183);
-const GRAPHITE: Color32 = Color32::from_rgb(24, 29, 35);
-const SURFACE: Color32 = Color32::from_rgb(33, 40, 48);
-const RECESSED: Color32 = Color32::from_rgb(15, 20, 25);
-const BORDER: Color32 = Color32::from_rgb(53, 64, 74);
-const WARNING: Color32 = Color32::from_rgb(241, 195, 122);
 const COMPACT_WIDTH: f32 = 1000.0;
 const COMPACT_INSPECTOR_WIDTH: f32 = 244.0;
 const SCENE_ROW_HEIGHT: f32 = 28.0;
 const AXIS_X: Color32 = Color32::from_rgb(224, 108, 117);
 const AXIS_Y: Color32 = Color32::from_rgb(152, 195, 121);
 const AXIS_Z: Color32 = Color32::from_rgb(97, 175, 239);
-const DANGER: Color32 = Color32::from_rgb(224, 108, 117);
 const GIZMO_AXIS_PIXELS: f32 = 82.0;
 const GIZMO_RING_PIXELS: f32 = 66.0;
 const GIZMO_HIT_PIXELS: f32 = 9.0;
@@ -448,24 +441,7 @@ impl Editor {
     }
 
     fn new(creation: &eframe::CreationContext<'_>) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = GRAPHITE;
-        visuals.window_fill = GRAPHITE;
-        visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER);
-        visuals.extreme_bg_color = RECESSED;
-        visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
-        visuals.widgets.inactive.weak_bg_fill = SURFACE;
-        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(42, 54, 62);
-        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(45, 60, 67);
-        visuals.selection.bg_fill = Color32::from_rgb(29, 66, 65);
-        visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
-        visuals.hyperlink_color = ACCENT;
-        creation.egui_ctx.global_style_mut(|style| {
-            style.visuals = visuals;
-            style.spacing.item_spacing = egui::vec2(8.0, 5.0);
-            style.spacing.button_padding = egui::vec2(9.0, 4.0);
-            style.spacing.interact_size.y = 25.0;
-        });
+        crate::theme::install(&creation.egui_ctx);
         let settings = Settings::load();
         let mcp_port = settings
             .mcp_port
@@ -589,7 +565,7 @@ impl Editor {
         self.report(outcome);
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+    fn toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, palette: Palette) {
         ui.horizontal(|ui| {
             let (track_id, undo, redo) =
                 self.document.lock().expect("editor state").as_ref().map_or(
@@ -607,7 +583,11 @@ impl Editor {
                 RichText::new(active)
                     .size(16.0)
                     .strong()
-                    .color(if track_id.is_some() { ACCENT } else { MUTED }),
+                    .color(if track_id.is_some() {
+                        palette.accent
+                    } else {
+                        palette.muted
+                    }),
             );
             let mut browse = false;
             let mut create_circuit = false;
@@ -853,7 +833,7 @@ impl Editor {
         }
     }
 
-    fn enhanced_export_dialog(&mut self, ctx: &egui::Context) {
+    fn enhanced_export_dialog(&mut self, ctx: &egui::Context, palette: Palette) {
         let Some(draft) = self.enhanced_export.as_mut() else {
             return;
         };
@@ -867,7 +847,7 @@ impl Editor {
                     "Track ID {} stays the same across exports.",
                     draft.id
                 ))
-                .color(MUTED),
+                .color(palette.muted),
             );
             ui.add_space(8.0);
             egui::Grid::new("enhanced-export-metadata")
@@ -904,7 +884,7 @@ impl Editor {
             let valid = crate::enhanced_export::validate(&draft.id, &metadata);
             if let Err(error) = &valid {
                 ui.add_space(4.0);
-                ui.label(RichText::new(format!("{error:#}")).color(DANGER));
+                ui.label(RichText::new(format!("{error:#}")).color(palette.danger));
             }
             ui.add_space(8.0);
             ui.label(
@@ -912,7 +892,7 @@ impl Editor {
                     "The ZIP contains CustomTracks/<track-id>/ and README.txt. It does not \
                      include nfs5_custom_tracks.asi; players install a schema 1 loader separately.",
                 )
-                .color(MUTED),
+                .color(palette.muted),
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
@@ -972,7 +952,7 @@ impl Editor {
         }
     }
 
-    fn scene_panel(&mut self, ui: &mut egui::Ui) {
+    fn scene_panel(&mut self, ui: &mut egui::Ui, palette: Palette) {
         ui.heading("Scene");
         let previous_tab = self.scene_tab;
         ui.horizontal(|ui| {
@@ -992,14 +972,14 @@ impl Editor {
         let mut state = document.lock().expect("editor state");
         if let Some(document) = state.as_mut() {
             match self.scene_tab {
-                SceneTab::Objects => self.object_list(ui, document),
-                SceneTab::Cameras => self.camera_list(ui, document),
-                SceneTab::Edges => self.edge_list(ui, document),
+                SceneTab::Objects => self.object_list(ui, document, palette),
+                SceneTab::Cameras => self.camera_list(ui, document, palette),
+                SceneTab::Edges => self.edge_list(ui, document, palette),
             }
         }
     }
 
-    fn mcp_controls(&mut self, ui: &mut egui::Ui) {
+    fn mcp_controls(&mut self, ui: &mut egui::Ui, palette: Palette) {
         if self.mcp.is_some() {
             if ui.button("Disable server").clicked() {
                 self.mcp = None;
@@ -1045,9 +1025,13 @@ impl Editor {
             ui.label(
                 RichText::new("Disable the server to change the port.")
                     .small()
-                    .color(MUTED),
+                    .color(palette.muted),
             );
-            ui.label(RichText::new(&endpoint.url).monospace().color(ACCENT));
+            ui.label(
+                RichText::new(&endpoint.url)
+                    .monospace()
+                    .color(palette.accent),
+            );
             if ui.button("Copy endpoint").clicked() {
                 ui.ctx().copy_text(endpoint.url.clone());
             }
@@ -1080,7 +1064,7 @@ impl Editor {
         }
     }
 
-    fn object_list(&mut self, ui: &mut egui::Ui, document: &Document) {
+    fn object_list(&mut self, ui: &mut egui::Ui, document: &Document, palette: Palette) {
         let mut create = false;
         ui.horizontal(|ui| {
             let response = ui.add_enabled(
@@ -1138,7 +1122,7 @@ impl Editor {
             scroll = reveal_scene_row(scroll, ui, index);
         }
         if visible.is_empty() {
-            ui.label(RichText::new("No matching objects").color(MUTED));
+            ui.label(RichText::new("No matching objects").color(palette.muted));
         }
         let selected_group = self
             .selected_object
@@ -1155,6 +1139,7 @@ impl Editor {
                     ),
                     self.selected_object == Some(object.id)
                         || selected_group.is_some() && selected_group == object.model_group,
+                    palette,
                 );
                 if response.clicked() {
                     self.select_object(object.id);
@@ -1166,7 +1151,7 @@ impl Editor {
         });
     }
 
-    fn camera_list(&mut self, ui: &mut egui::Ui, document: &mut Document) {
+    fn camera_list(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
         let mut scroll = egui::ScrollArea::vertical().id_salt("camera-list");
         if std::mem::take(&mut self.reveal_selection)
             && let Some(index) = document
@@ -1185,6 +1170,7 @@ impl Editor {
                     &camera.name,
                     &format!("#{}", camera.id),
                     document.selected == Some(camera.id),
+                    palette,
                 );
                 if response.clicked() {
                     selected = Some(camera.id);
@@ -1213,14 +1199,16 @@ impl Editor {
         }
     }
 
-    fn edge_list(&mut self, ui: &mut egui::Ui, document: &Document) {
+    fn edge_list(&mut self, ui: &mut egui::Ui, document: &Document, palette: Palette) {
         let Some(edges) = &document.edges else {
             ui.label("Collision edges unavailable. This track has no EDG file.");
             return;
         };
         ui.label(format!("{} collision edges", edges.len()));
         if document.has_edge_changes() {
-            ui.label(RichText::new("Edge edits are included in Stage track…").color(WARNING));
+            ui.label(
+                RichText::new("Edge edits are included in Stage track…").color(palette.warning),
+            );
         }
         let mut filter_changed = ui
             .checkbox(&mut self.edge_diagnostics_only, "Diagnostics only")
@@ -1266,6 +1254,7 @@ impl Editor {
                     &format!("Edge #{id}"),
                     diagnostic.unwrap_or_else(|| material_name(edge.tag as u8)),
                     self.selected_edge == Some(*id),
+                    palette,
                 );
                 if response.clicked() {
                     self.select_edge(*id);
@@ -1279,7 +1268,7 @@ impl Editor {
         });
     }
 
-    fn inspector(&mut self, ui: &mut egui::Ui, compact: bool) {
+    fn inspector(&mut self, ui: &mut egui::Ui, compact: bool, palette: Palette) {
         ui.horizontal(|ui| {
             ui.heading("Inspector");
             if compact {
@@ -1297,19 +1286,19 @@ impl Editor {
             egui::ScrollArea::vertical()
                 .id_salt("inspector-properties")
                 .show(ui, |ui| match self.scene_tab {
-                    SceneTab::Objects => self.object_inspector(ui, document),
-                    SceneTab::Cameras => self.camera_inspector(ui, document),
-                    SceneTab::Edges => self.edge_inspector(ui, document),
+                    SceneTab::Objects => self.object_inspector(ui, document, palette),
+                    SceneTab::Cameras => self.camera_inspector(ui, document, palette),
+                    SceneTab::Edges => self.edge_inspector(ui, document, palette),
                 });
         }
     }
 
-    fn object_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document) {
+    fn object_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
         let Some(object) = self.selected_object.and_then(|id| document.object(id)) else {
             self.object_draft = None;
             ui.label(
                 RichText::new("Select an object in the list or click its mesh in the viewport.")
-                    .color(MUTED),
+                    .color(palette.muted),
             );
             return;
         };
@@ -1318,7 +1307,7 @@ impl Editor {
         ui.label(
             RichText::new(format!("{} #{}", object_source(object.source), id))
                 .monospace()
-                .color(MUTED)
+                .color(palette.muted)
                 .small(),
         );
         ui.add_space(5.0);
@@ -1331,7 +1320,7 @@ impl Editor {
         }
         let current = draft.revision == revision;
         ui.label(RichText::new("Position").strong());
-        ui.label(RichText::new("Game-space XYZ").small().color(MUTED));
+        ui.label(RichText::new("Game-space XYZ").small().color(palette.muted));
         coordinate_fields(ui, "object-position", &mut draft.position);
         let move_clicked = ui
             .add_enabled(current, egui::Button::new("Apply position"))
@@ -1341,7 +1330,7 @@ impl Editor {
         ui.label(
             RichText::new("World axes · degrees from import")
                 .small()
-                .color(MUTED),
+                .color(palette.muted),
         );
         coordinate_fields(ui, "object-rotation", &mut draft.rotation);
         let rotate_clicked = ui
@@ -1359,11 +1348,11 @@ impl Editor {
             None
         };
         ui.separator();
-        self.object_texture_list(ui, document, id);
+        self.object_texture_list(ui, document, id, palette);
         if !current {
             ui.label(
                 RichText::new("The scene changed. Refresh the object before applying.")
-                    .color(ACCENT),
+                    .color(palette.accent),
             );
             if ui.button("Refresh").clicked() {
                 self.object_draft = None;
@@ -1395,20 +1384,26 @@ impl Editor {
         self.report(result);
     }
 
-    fn object_texture_list(&mut self, ui: &mut egui::Ui, document: &Document, id: usize) {
+    fn object_texture_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        document: &Document,
+        id: usize,
+        palette: Palette,
+    ) {
         self.texture_previews.select(Some(id));
         ui.label(RichText::new("Textures").strong());
         let Ok(textures) = document.object_textures(id) else {
             return;
         };
         if textures.is_empty() {
-            ui.label(RichText::new("No replaceable track textures").color(MUTED));
+            ui.label(RichText::new("No replaceable track textures").color(palette.muted));
             return;
         }
         ui.label(
             RichText::new("Replacement affects every surface using the texture.")
                 .small()
-                .color(MUTED),
+                .color(palette.muted),
         );
         for texture in textures {
             ui.push_id(texture.name, |ui| {
@@ -1419,12 +1414,19 @@ impl Editor {
                         && let Some(preview) = document.texture_preview(texture.name)
                     {
                         let image = self.texture_previews.image(ui.ctx(), &preview);
-                        paint_texture_preview(&painter, response.rect, &preview, image, 7.0);
+                        paint_texture_preview(
+                            &painter,
+                            response.rect,
+                            &preview,
+                            image,
+                            7.0,
+                            palette,
+                        );
                         let stroke = ui.style().interact(&response).fg_stroke.color;
                         let border = if response.hovered() || response.has_focus() {
                             stroke
                         } else {
-                            BORDER
+                            palette.border
                         };
                         painter.rect_stroke(
                             response.rect,
@@ -1454,9 +1456,9 @@ impl Editor {
                             ))
                             .small()
                             .color(if texture.replaced {
-                                ACCENT
+                                palette.accent
                             } else {
-                                MUTED
+                                palette.muted
                             }),
                         );
                         if ui.button("Replace PNG…").clicked() {
@@ -1473,7 +1475,7 @@ impl Editor {
         }
     }
 
-    fn texture_preview_dialog(&mut self, ctx: &egui::Context) {
+    fn texture_preview_dialog(&mut self, ctx: &egui::Context, palette: Palette) {
         let guard = self.document.lock().expect("editor state");
         let document = guard.as_ref();
         let selection = self.selected_object.filter(|&id| {
@@ -1512,10 +1514,10 @@ impl Editor {
                     "{} × {}{status}",
                     preview.state.width, preview.state.height
                 ))
-                .color(MUTED),
+                .color(palette.muted),
             );
             let (response, painter) = ui.allocate_painter(size, egui::Sense::hover());
-            paint_texture_preview(&painter, response.rect, &preview, image, 14.0);
+            paint_texture_preview(&painter, response.rect, &preview, image, 14.0, palette);
             close
         });
         if modal.inner || modal.should_close() {
@@ -1550,15 +1552,17 @@ impl Editor {
         context.request_repaint();
     }
 
-    fn camera_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document) {
+    fn camera_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
         let Some(camera) = document.selected_camera() else {
-            ui.label(RichText::new("Select a camera in the list or viewport.").color(MUTED));
+            ui.label(
+                RichText::new("Select a camera in the list or viewport.").color(palette.muted),
+            );
             return;
         };
         ui.label(RichText::new(&camera.name).strong());
         ui.add_space(5.0);
         ui.label(RichText::new("Position").strong());
-        ui.label(RichText::new("Game-space XYZ").small().color(MUTED));
+        ui.label(RichText::new("Game-space XYZ").small().color(palette.muted));
         let revision = document.revision();
         let draft = self.draft.get_or_insert_with(|| Draft {
             revision,
@@ -1577,7 +1581,7 @@ impl Editor {
         if stale_draft {
             ui.label(
                 RichText::new("The scene changed. Refresh the coordinates before applying.")
-                    .color(ACCENT),
+                    .color(palette.accent),
             );
             let [x, y, z] = camera.position;
             ui.monospace(format!("Current: {x}, {y}, {z}"));
@@ -1610,7 +1614,7 @@ impl Editor {
         }
     }
 
-    fn edge_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document) {
+    fn edge_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
         let Some(edges) = &document.edges else {
             ui.label("Collision edges unavailable.");
             return;
@@ -1625,7 +1629,7 @@ impl Editor {
         ui.label(RichText::new(format!("Edge #{id}")).strong());
         let effective = EffectiveEdge::new(edge);
         if let Some(diagnostic) = edge_diagnostic(&effective) {
-            ui.label(RichText::new(diagnostic).color(WARNING));
+            ui.label(RichText::new(diagnostic).color(palette.warning));
         }
         if effective.collapsed {
             let [a, b] = effective.endpoints;
@@ -1644,9 +1648,9 @@ impl Editor {
             fields: current_fields.clone(),
             material: None,
         });
-        ui.label(RichText::new("Endpoint 1 (XYZ)").color(ACCENT));
+        ui.label(RichText::new("Endpoint 1 (XYZ)").color(palette.accent));
         coordinate_fields(ui, "edge-first", &mut draft.fields[0]);
-        ui.label(RichText::new("Endpoint 2 (XYZ)").color(WARNING));
+        ui.label(RichText::new("Endpoint 2 (XYZ)").color(palette.warning));
         coordinate_fields(ui, "edge-second", &mut draft.fields[1]);
 
         let word = edge.tag as u8;
@@ -1744,7 +1748,12 @@ impl Editor {
         ui.add_space(3.0);
     }
 
-    fn compact_inspector(&mut self, ui: &mut egui::Ui, viewport: egui::Rect) -> egui::Rect {
+    fn compact_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        viewport: egui::Rect,
+        palette: Palette,
+    ) -> egui::Rect {
         let rect = egui::Rect::from_min_max(
             egui::pos2(viewport.right() - COMPACT_INSPECTOR_WIDTH, viewport.top()),
             viewport.right_bottom(),
@@ -1756,15 +1765,15 @@ impl Editor {
             .show(ui.ctx(), |ui| {
                 ui.set_max_size(rect.size());
                 ui.set_min_size(rect.size());
-                workspace_frame(SURFACE).show(ui, |ui| {
+                workspace_frame(palette, Chrome::Surface).show(ui, |ui| {
                     ui.set_min_size(rect.size() - egui::Vec2::splat(24.0));
-                    self.inspector(ui, true);
+                    self.inspector(ui, true, palette);
                 });
             });
         rect
     }
 
-    fn delete_dialog(&mut self, ctx: &egui::Context) {
+    fn delete_dialog(&mut self, ctx: &egui::Context, palette: Palette) {
         let Some(id) = self.delete_request else {
             return;
         };
@@ -1785,17 +1794,17 @@ impl Editor {
             ui.set_width(360.0);
             ui.heading("Delete object?");
             ui.add_space(8.0);
-            ui.label(RichText::new(&name).strong());
+            ui.label(RichText::new(&name).strong().color(palette.text));
             ui.label(
                 RichText::new("The object is removed from the scene. Undo can restore it.")
-                    .color(MUTED),
+                    .color(palette.muted),
             );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 confirm = ui
                     .add(
                         egui::Button::new(RichText::new("Delete").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(150, 50, 55)),
+                            .fill(palette.danger_fill),
                     )
                     .clicked();
                 cancel = ui.button("Cancel").clicked();
@@ -1853,7 +1862,12 @@ impl Editor {
         }
     }
 
-    fn import_object_dialog(&mut self, ctx: &egui::Context, gl: Option<&glow::Context>) {
+    fn import_object_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        gl: Option<&glow::Context>,
+        palette: Palette,
+    ) {
         let Some(gl) = gl else { return };
         if std::mem::take(&mut self.choose_import)
             && let Some(path) = rfd::FileDialog::new()
@@ -1978,7 +1992,7 @@ impl Editor {
                     }
                     let (response, painter) =
                         ui.allocate_painter(egui::vec2(500.0, 150.0), egui::Sense::hover());
-                    painter.rect_filled(response.rect, 4.0, RECESSED);
+                    painter.rect_filled(response.rect, 4.0, palette.recessed);
                     if let Some(preview) = &draft.preview {
                         let spin = (ui.input(|input| input.time) as f32 * 0.65) % TAU;
                         let key = MeshKey::Scn(IMPORT_PREVIEW_TAG);
@@ -2040,7 +2054,7 @@ impl Editor {
                                 });
                             }
                             for diagnostic in &draft.prepared.model.diagnostics {
-                                ui.label(RichText::new(&diagnostic.message).color(WARNING));
+                                ui.label(RichText::new(&diagnostic.message).color(palette.warning));
                             }
                         });
                     ui.label("Position · Game-space XYZ");
@@ -2048,7 +2062,7 @@ impl Editor {
                     ui.label("Rotation · World axes in degrees");
                     coordinate_fields(ui, "import-object-rotation", &mut draft.rotation);
                     for error in diagnostics.iter().chain(draft.error.iter()) {
-                        ui.label(RichText::new(error).color(DANGER));
+                        ui.label(RichText::new(error).color(palette.danger));
                     }
                 });
             ui.horizontal(|ui| {
@@ -2102,7 +2116,7 @@ impl Editor {
         }
     }
 
-    fn create_object_dialog(&mut self, ctx: &egui::Context) {
+    fn create_object_dialog(&mut self, ctx: &egui::Context, palette: Palette) {
         let Some(mut draft) = self.create_object_draft.take() else {
             return;
         };
@@ -2139,10 +2153,10 @@ impl Editor {
             ui.heading("Add object");
             ui.label(
                 RichText::new("Choose a track library asset and set its initial transform.")
-                    .color(MUTED),
+                    .color(palette.muted),
             );
             if let Some(reason) = &unavailable {
-                ui.label(RichText::new(reason).color(WARNING));
+                ui.label(RichText::new(reason).color(palette.warning));
             }
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -2159,7 +2173,10 @@ impl Editor {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             if visible.is_empty() {
-                                ui.label(RichText::new("No matching library assets").color(MUTED));
+                                ui.label(
+                                    RichText::new("No matching library assets")
+                                        .color(palette.muted),
+                                );
                             }
                             for asset in &visible {
                                 let selected = draft.selected == Some(asset.tag);
@@ -2185,15 +2202,19 @@ impl Editor {
                             RichText::new(&asset.fourcc)
                                 .monospace()
                                 .small()
-                                .color(MUTED),
+                                .color(palette.muted),
                         );
                     } else {
                         ui.label(RichText::new("Preview").strong());
                     }
-                    ui.label(RichText::new("Auto-rotating view").small().color(MUTED));
+                    ui.label(
+                        RichText::new("Auto-rotating view")
+                            .small()
+                            .color(palette.muted),
+                    );
                     let (response, painter) =
                         ui.allocate_painter(egui::vec2(160.0, 180.0), egui::Sense::hover());
-                    painter.rect_filled(response.rect, 4.0, RECESSED);
+                    painter.rect_filled(response.rect, 4.0, palette.recessed);
                     if let Some(tag) = preview_selected {
                         let spin = (ui.input(|input| input.time) as f32 * 0.65) % TAU;
                         let rotation = Mat3::from_rotation_y(spin);
@@ -2214,7 +2235,7 @@ impl Editor {
                                 egui::Align2::CENTER_CENTER,
                                 "No drawable preview",
                                 egui::FontId::proportional(13.0),
-                                MUTED,
+                                palette.muted,
                             );
                         }
                     } else {
@@ -2223,31 +2244,31 @@ impl Editor {
                             egui::Align2::CENTER_CENTER,
                             "Select an asset",
                             egui::FontId::proportional(13.0),
-                            MUTED,
+                            palette.muted,
                         );
                     }
                     painter.rect_stroke(
                         response.rect,
                         4.0,
-                        (1.0, BORDER),
+                        (1.0, palette.border),
                         egui::StrokeKind::Inside,
                     );
                 });
             });
             ui.add_space(5.0);
             ui.label(RichText::new("Position").strong());
-            ui.label(RichText::new("Game-space XYZ").small().color(MUTED));
+            ui.label(RichText::new("Game-space XYZ").small().color(palette.muted));
             coordinate_fields(ui, "create-object-position", &mut draft.position);
             ui.add_space(5.0);
             ui.label(RichText::new("Rotation").strong());
             ui.label(
                 RichText::new("World axes · degrees from import")
                     .small()
-                    .color(MUTED),
+                    .color(palette.muted),
             );
             coordinate_fields(ui, "create-object-rotation", &mut draft.rotation);
             if let Some(error) = &draft.error {
-                ui.label(RichText::new(error).color(DANGER));
+                ui.label(RichText::new(error).color(palette.danger));
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -2297,11 +2318,12 @@ impl Editor {
         ui: &mut egui::Ui,
         overlay: Option<egui::Rect>,
         gl: Option<&glow::Context>,
+        palette: Palette,
     ) {
         let (response, painter) =
             ui.allocate_painter(ui.available_size(), egui::Sense::click_and_drag());
         let rect = response.rect;
-        painter.rect_filled(rect, 4.0, RECESSED);
+        painter.rect_filled(rect, 4.0, palette.recessed);
         let Some(preview) = self.preview.clone() else {
             let hint = if self.installation.is_some() {
                 "Choose a track from the Track menu"
@@ -2313,7 +2335,7 @@ impl Editor {
                 egui::Align2::CENTER_CENTER,
                 hint,
                 egui::FontId::proportional(16.0),
-                MUTED,
+                palette.muted,
             );
             return;
         };
@@ -2465,9 +2487,15 @@ impl Editor {
                 let pointer = response
                     .interact_pointer_pos()
                     .filter(|_| !covered && response.clicked_by(egui::PointerButton::Primary));
-                if let Some(id) =
-                    paint_edges(&painter, rect, matrix, edges, self.selected_edge, pointer)
-                {
+                if let Some(id) = paint_edges(
+                    &painter,
+                    rect,
+                    matrix,
+                    edges,
+                    self.selected_edge,
+                    pointer,
+                    palette,
+                ) {
                     self.select_edge(id);
                     self.reveal_selection = true;
                     self.edge_diagnostics_only = false;
@@ -2475,7 +2503,13 @@ impl Editor {
                     ui.ctx().request_repaint();
                 }
             }
-            paint_viewport_help(&painter, rect, "WASD move   Right drag look", 200.0);
+            paint_viewport_help(
+                &painter,
+                rect,
+                "WASD move   Right drag look",
+                200.0,
+                palette,
+            );
             return;
         }
 
@@ -2494,28 +2528,34 @@ impl Editor {
                     point,
                     if selected { 8.0 } else { 5.0 },
                     if selected {
-                        ACCENT
+                        palette.accent
                     } else {
-                        Color32::from_rgb(111, 180, 211)
+                        palette.accent.gamma_multiply(0.75)
                     },
                 );
                 painter.circle_stroke(
                     point,
                     if selected { 8.0 } else { 5.0 },
-                    (1.5, Color32::from_rgb(22, 32, 41)),
+                    (1.5, palette.recessed),
                 );
                 if selected {
                     let label = egui::Rect::from_min_size(
                         point + egui::vec2(12.0, -12.0),
                         egui::vec2(75.0, 24.0),
                     );
-                    painter.rect_filled(label, 4.0, Color32::from_rgb(22, 31, 38));
+                    painter.rect_filled(label, 4.0, palette.panel);
+                    painter.rect_stroke(
+                        label,
+                        4.0,
+                        (1.0, palette.border),
+                        egui::StrokeKind::Inside,
+                    );
                     painter.text(
                         label.center(),
                         egui::Align2::CENTER_CENTER,
                         &camera.name,
                         egui::FontId::monospace(12.0),
-                        ACCENT,
+                        palette.accent,
                     );
                 }
                 if let Some(pointer) = pointer {
@@ -2531,7 +2571,13 @@ impl Editor {
                 self.reveal_selection = true;
                 ui.ctx().request_repaint();
             }
-            paint_viewport_help(&painter, rect, "WASD move   Right drag look", 200.0);
+            paint_viewport_help(
+                &painter,
+                rect,
+                "WASD move   Right drag look",
+                200.0,
+                palette,
+            );
             return;
         }
 
@@ -2548,7 +2594,7 @@ impl Editor {
                 continue;
             };
             if selection.as_ref().is_some_and(|(id, _)| *id == object.id) {
-                painter.circle_stroke(point, 8.0, (2.0, ACCENT));
+                painter.circle_stroke(point, 8.0, (2.0, palette.accent));
             }
             if let Some(pointer) = pointer.filter(|_| response.hovered()) {
                 let candidate = point.distance(pointer);
@@ -2563,13 +2609,13 @@ impl Editor {
             && self.object_drag.is_none()
             && let Some(name) = document.object(id).map(|object| object.name.as_str())
         {
-            painter.circle_filled(point, 4.0, ACCENT);
+            painter.circle_filled(point, 4.0, palette.accent);
             painter.text(
                 point + egui::vec2(10.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 name,
                 egui::FontId::proportional(13.0),
-                Color32::WHITE,
+                palette.text,
             );
         }
         if let Some(gizmo) = &gizmo {
@@ -2579,6 +2625,7 @@ impl Editor {
                 self.gizmo_mode,
                 hovered,
                 active_drag.map(|drag| (drag.mode, drag.axis)),
+                palette,
             );
         }
         if self.object_drag.as_ref().is_some_and(|drag| drag.active) {
@@ -2669,18 +2716,25 @@ impl Editor {
             ui.ctx().request_repaint();
         }
         if overlay.is_some() {
-            paint_viewport_help(&painter, rect, "WASD move   Right drag look", 200.0);
+            paint_viewport_help(
+                &painter,
+                rect,
+                "WASD move   Right drag look",
+                200.0,
+                palette,
+            );
         } else {
             paint_viewport_help(
                 &painter,
                 rect,
                 "Left click select   Drag handle edit   Esc cancel   WASD move   Right drag look",
                 440.0,
+                palette,
             );
         }
     }
 
-    fn footer(&mut self, ui: &mut egui::Ui) {
+    fn footer(&mut self, ui: &mut egui::Ui, palette: Palette) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mcp_state = if self.mcp.is_some() {
                 "MCP: On"
@@ -2689,14 +2743,14 @@ impl Editor {
             };
             ui.menu_button(mcp_state, |ui| {
                 ui.set_min_width(200.0);
-                self.mcp_controls(ui);
+                self.mcp_controls(ui, palette);
             });
             if let Some(preview) = &self.preview
                 && !preview.missing_textures.is_empty()
             {
                 let count = preview.missing_textures.len();
                 ui.menu_button(
-                    RichText::new(format!("Texture warnings ({count})")).color(WARNING),
+                    RichText::new(format!("Texture warnings ({count})")).color(palette.warning),
                     |ui| {
                         ui.set_width(320.0);
                         ui.label(RichText::new("Unresolved textures").strong());
@@ -2715,9 +2769,9 @@ impl Editor {
                 if !self.status.is_empty() {
                     ui.add(
                         egui::Label::new(RichText::new(&self.status).color(if self.error {
-                            Color32::LIGHT_RED
+                            palette.danger
                         } else {
-                            MUTED
+                            palette.muted
                         }))
                         .truncate(),
                     )
@@ -2728,8 +2782,28 @@ impl Editor {
     }
 }
 
-fn workspace_frame(fill: Color32) -> egui::Frame {
-    egui::Frame::new().fill(fill).inner_margin(12)
+/// Which palette role fills a workspace frame.
+#[derive(Clone, Copy)]
+enum Chrome {
+    Panel,
+    Surface,
+    Recessed,
+}
+
+impl Chrome {
+    fn fill(self, palette: Palette) -> Color32 {
+        match self {
+            Self::Panel => palette.panel,
+            Self::Surface => palette.surface,
+            Self::Recessed => palette.recessed,
+        }
+    }
+}
+
+fn workspace_frame(palette: Palette, chrome: Chrome) -> egui::Frame {
+    egui::Frame::new()
+        .fill(chrome.fill(palette))
+        .inner_margin(12)
 }
 
 fn paint_texture_preview(
@@ -2738,26 +2812,27 @@ fn paint_texture_preview(
     preview: &TexturePreview<'_>,
     image: egui::TextureId,
     tile: f32,
+    palette: Palette,
 ) {
     let dimensions = egui::vec2(preview.state.width as f32, preview.state.height as f32);
     let scale = (bounds.width() / dimensions.x).min(bounds.height() / dimensions.y);
     let rect = egui::Rect::from_center_size(bounds.center(), dimensions * scale);
-    painter.rect_filled(bounds, 0.0, RECESSED);
-    painter.rect_filled(rect, 0.0, Color32::from_gray(149));
+    painter.rect_filled(bounds, 0.0, palette.recessed);
+    painter.rect_filled(rect, 0.0, palette.surface);
     let columns = (rect.width() / tile).ceil() as usize;
     let rows = (rect.height() / tile).ceil() as usize;
     for row in 0..rows {
         for column in (row % 2..columns).step_by(2) {
             let origin = rect.min + egui::vec2(column as f32 * tile, row as f32 * tile);
             let square = egui::Rect::from_min_size(origin, egui::Vec2::splat(tile));
-            painter.rect_filled(square.intersect(rect), 0.0, Color32::from_gray(100));
+            painter.rect_filled(square.intersect(rect), 0.0, palette.border);
         }
     }
     painter.image(
         image,
         rect,
         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-        Color32::WHITE,
+        IMAGE_TINT,
     );
 }
 
@@ -2774,6 +2849,7 @@ fn scene_row(
     name: &str,
     metadata: &str,
     selected: bool,
+    palette: Palette,
 ) -> egui::Response {
     let width = ui.available_width();
     ui.push_id(id, |ui| {
@@ -2781,7 +2857,10 @@ fn scene_row(
             .atom_grow(true)
             .atom_shrink(true)
             .atom_align(egui::Align2::LEFT_CENTER);
-        let metadata = RichText::new(metadata).monospace().small().color(MUTED);
+        let metadata = RichText::new(metadata)
+            .monospace()
+            .small()
+            .color(palette.muted);
         ui.add(
             egui::Button::selectable(selected, (name_atom, metadata))
                 .truncate()
@@ -3008,6 +3087,7 @@ fn paint_gizmo(
     mode: GizmoMode,
     hovered: Option<GizmoHandle>,
     active: Option<(GizmoMode, GizmoAxis)>,
+    palette: Palette,
 ) {
     match mode {
         GizmoMode::Move => {
@@ -3061,15 +3141,16 @@ fn paint_gizmo(
             }
         }
     }
-    painter.circle_filled(gizmo.pivot, 3.5, Color32::WHITE);
-    painter.circle_stroke(gizmo.pivot, 4.5, egui::Stroke::new(1.0_f32, Color32::BLACK));
+    painter.circle_filled(gizmo.pivot, 3.5, palette.text);
+    painter.circle_stroke(gizmo.pivot, 4.5, egui::Stroke::new(1.0_f32, palette.panel));
     let hovered_delete = hovered == Some(GizmoHandle::Delete);
     let color = if hovered_delete {
-        Color32::from_rgb(255, 150, 155)
+        lighten(palette.danger)
     } else {
-        DANGER
+        palette.danger
     };
-    painter.circle_filled(gizmo.delete, 10.0, Color32::from_rgb(62, 27, 31));
+    // The chip keeps a raised surface so the danger glyph stays readable on it in both themes.
+    painter.circle_filled(gizmo.delete, 10.0, palette.surface);
     painter.circle_stroke(
         gizmo.delete,
         10.0,
@@ -3123,6 +3204,7 @@ fn paint_edges(
     edges: &CollisionEdges,
     selected: Option<usize>,
     pointer: Option<egui::Pos2>,
+    palette: Palette,
 ) -> Option<usize> {
     let mut best = None;
     let mut highlight = None;
@@ -3139,9 +3221,9 @@ fn paint_edges(
             highlight = Some((line, effective.endpoints));
         } else {
             let color = if effective.collapsed {
-                WARNING
+                palette.warning
             } else {
-                ACCENT.gamma_multiply(0.65)
+                palette.accent.gamma_multiply(0.65)
             };
             painter.line_segment(line, (1.25, color));
         }
@@ -3163,8 +3245,12 @@ fn paint_edges(
         }
     }
     if let Some((line, endpoints)) = highlight {
-        painter.line_segment(line, (3.0, ACCENT));
-        for (index, (point, color)) in endpoints.into_iter().zip([ACCENT, WARNING]).enumerate() {
+        painter.line_segment(line, (3.0, palette.accent));
+        for (index, (point, color)) in endpoints
+            .into_iter()
+            .zip([palette.accent, palette.warning])
+            .enumerate()
+        {
             if let Some(position) = viewport::project(point, matrix, rect) {
                 painter.circle_filled(position, 4.5, color);
                 painter.text(
@@ -3180,18 +3266,24 @@ fn paint_edges(
     best.map(|(_, _, id)| id)
 }
 
-fn paint_viewport_help(painter: &egui::Painter, rect: egui::Rect, text: &str, width: f32) {
+fn paint_viewport_help(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    text: &str,
+    width: f32,
+    palette: Palette,
+) {
     let help = egui::Rect::from_min_size(
         rect.left_bottom() + egui::vec2(12.0, -39.0),
         egui::vec2(width, 26.0),
     );
-    painter.rect_filled(help, 4.0, GRAPHITE);
+    painter.rect_filled(help, 4.0, palette.panel);
     painter.text(
         help.center(),
         egui::Align2::CENTER_CENTER,
         text,
         egui::FontId::proportional(12.0),
-        MUTED,
+        palette.muted,
     );
 }
 
@@ -3204,43 +3296,50 @@ impl eframe::App for Editor {
             let _ = request.result.send(result);
         }
         self.refresh_import_meshes(frame.gl().map(Arc::as_ref));
+        let palette = Palette::of(ui.ctx().theme());
         let compact = ui.available_width() < COMPACT_WIDTH;
         egui::Panel::top("toolbar")
-            .frame(workspace_frame(GRAPHITE).inner_margin(egui::Margin::symmetric(12, 8)))
-            .show_inside(ui, |ui| self.toolbar(ui, frame));
+            .frame(
+                workspace_frame(palette, Chrome::Panel)
+                    .inner_margin(egui::Margin::symmetric(12, 8)),
+            )
+            .show_inside(ui, |ui| self.toolbar(ui, frame, palette));
         self.track_open_dialog(ui.ctx(), frame.gl().map(Arc::as_ref));
-        self.enhanced_export_dialog(ui.ctx());
+        self.enhanced_export_dialog(ui.ctx(), palette);
         egui::Panel::bottom("status")
-            .frame(workspace_frame(GRAPHITE).inner_margin(egui::Margin::symmetric(12, 5)))
-            .show_inside(ui, |ui| self.footer(ui));
+            .frame(
+                workspace_frame(palette, Chrome::Panel)
+                    .inner_margin(egui::Margin::symmetric(12, 5)),
+            )
+            .show_inside(ui, |ui| self.footer(ui, palette));
         egui::Panel::left("scene")
             .exact_size(if compact { 190.0 } else { 224.0 })
             .resizable(false)
-            .frame(workspace_frame(GRAPHITE))
-            .show_inside(ui, |ui| self.scene_panel(ui));
+            .frame(workspace_frame(palette, Chrome::Panel))
+            .show_inside(ui, |ui| self.scene_panel(ui, palette));
         if !compact {
             egui::Panel::right("inspector")
                 .exact_size(260.0)
                 .resizable(false)
-                .frame(workspace_frame(GRAPHITE))
-                .show_inside(ui, |ui| self.inspector(ui, false));
+                .frame(workspace_frame(palette, Chrome::Panel))
+                .show_inside(ui, |ui| self.inspector(ui, false, palette));
         }
         egui::CentralPanel::default()
-            .frame(workspace_frame(RECESSED))
+            .frame(workspace_frame(palette, Chrome::Recessed))
             .show_inside(ui, |ui| {
                 self.viewport_toolbar(ui, compact);
                 let overlay = if compact && self.compact_inspector_open {
-                    Some(self.compact_inspector(ui, ui.available_rect_before_wrap()))
+                    Some(self.compact_inspector(ui, ui.available_rect_before_wrap(), palette))
                 } else {
                     None
                 };
-                self.viewport(ui, overlay, frame.gl().map(Arc::as_ref));
+                self.viewport(ui, overlay, frame.gl().map(Arc::as_ref), palette);
             });
-        self.delete_dialog(ui.ctx());
-        self.create_object_dialog(ui.ctx());
-        self.import_object_dialog(ui.ctx(), frame.gl().map(Arc::as_ref));
+        self.delete_dialog(ui.ctx(), palette);
+        self.create_object_dialog(ui.ctx(), palette);
+        self.import_object_dialog(ui.ctx(), frame.gl().map(Arc::as_ref), palette);
         self.import_texture(ui.ctx());
-        self.texture_preview_dialog(ui.ctx());
+        self.texture_preview_dialog(ui.ctx(), palette);
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
