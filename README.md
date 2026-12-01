@@ -264,7 +264,7 @@ $env:NFS5_SAVE_DIR = "<temporary-saves>"
 
 Open a generated circuit and choose **Track… → Export Enhanced package…**. The dialog prefills the display name from the track ID, a `1.0.0` version and an empty author. The name accepts 1–19 printable ASCII characters without surrounding whitespace, the version up to 32 characters, and the author up to 64. The track ID is fixed by the circuit and is not derived from the display name, so renaming keeps the same package identity.
 
-The editor prepares a fresh snapshot before writing anything. Export validates the files the archive ships — geometry, textures, edges, environment, map, both start scenes and the manifest — plus the built-in identity. Missing or invalid resources or invalid metadata keep the ZIP unpublished, and the message names the error codes, their counts and `validation/report.json`. Route-relative staging findings are not part of this gate: the archive has no route metadata or racing lines, and a package that races correctly in the game may legitimately disagree with the editor's route. Export also never ships the editor's registration overlay (`FEData`, locale, saved records). The export folder receives `<track-id>-enhanced-<unique>.zip`:
+The editor prepares a fresh snapshot before writing anything. Export validates the files the archive ships — geometry, textures, edges, environment, map, both start scenes, both racing lines and the manifest — plus the built-in identity. Missing or invalid resources or invalid metadata keep the ZIP unpublished, and the message names the error codes, their counts and `validation/report.json`. A staged package whose racing lines are absent, such as one prepared before the archive shipped them, is reported as incomplete with `line_missing` instead of being exported. Route-relative staging findings are not part of this gate: the archive has no route metadata and publishes its racing lines as staged, so a package that races correctly in the game may legitimately disagree with the editor's route. Export also never ships the editor's registration overlay (`FEData`, locale, saved records). The export folder receives `<track-id>-enhanced-<unique>.zip`:
 
 ```text
 CustomTracks/<track-id>/manifest.json
@@ -277,9 +277,20 @@ CustomTracks/<track-id>/<track-id>.map
 CustomTracks/<track-id>/<track-id>_fstart.scn
 CustomTracks/<track-id>/<track-id>_bstart.scn
 CustomTracks/<track-id>/<track-id>_cameras.scn   (when present)
+CustomTracks/<track-id>/<track-id>0.lsp
+CustomTracks/<track-id>/<track-id>1.lsp
 ```
 
-The manifest uses custom track package schema 1 and package-relative file names. ZIP entries are stored without compression and carry a fixed timestamp, so exporting the same snapshot twice produces identical bytes. The archive root contains only `CustomTracks/`; the README lives inside the package directory so extracting the archive cannot overwrite a stock `readme.txt` on a case-insensitive file system. The archive does not include the loader. The README states that players need NFS5 Enhanced and a compatible `nfs5_custom_tracks.asi` build that supports schema 1, and gives the extraction steps. Extract the archive into the game root next to `Porsche.exe`; it only creates `CustomTracks/` and never edits stock `GameData`, `FEData`, locale or save files.
+The two `.lsp` files are the engine's racing lines for the forward (`0`) and backward (`1`)
+direction, copied from the staged `GameData/Track/racer/work/` files without regenerating them. At
+race start the engine builds `GameData\Track\racer\work\<stem><0|1>.lsp` and loads it before the
+first frame, so the archive ships both and the manifest declares them as
+`resources.racing_line_forward` and `resources.racing_line_backward`. Those two resource roles are
+not part of the published schema 1 resource set, so the package needs a loader build that accepts
+and serves them; a loader that rejects unknown manifest fields reports `manifest_invalid_json` for
+such a package.
+
+The manifest uses custom track package schema 1 and package-relative file names. ZIP entries are stored without compression and carry a fixed timestamp, so exporting the same snapshot twice produces identical bytes. The archive root contains only `CustomTracks/`; the README lives inside the package directory so extracting the archive cannot overwrite a stock `readme.txt` on a case-insensitive file system. The archive does not include the loader. The README states that players need NFS5 Enhanced and a compatible `nfs5_custom_tracks.asi` build that supports schema 1 and serves the two racing-line resources, and gives the extraction steps. Extract the archive into the game root next to `Porsche.exe`; it only creates `CustomTracks/` and never edits stock `GameData`, `FEData`, locale or save files.
 
 The export compares the track ID with the source installation catalogue and reports a warning when the catalogue already has that record. The warning does not block the archive: the source catalogue can contain rows that earlier staging appended for other custom circuits, and the editor cannot tell them from built-in ones. The loader remains the authority and rejects a package whose identity belongs to a built-in circuit.
 

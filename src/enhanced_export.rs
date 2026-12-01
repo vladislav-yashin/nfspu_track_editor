@@ -83,6 +83,8 @@ struct Resources {
     cameras: Option<String>,
     start_forward: String,
     start_backward: String,
+    racing_line_forward: String,
+    racing_line_backward: String,
 }
 
 /// Validates the stable ID, display name and optional package metadata.
@@ -105,6 +107,8 @@ pub fn validate(id: &str, metadata: &Metadata) -> Result<()> {
         (format!("{id}_fstart.scn"), "scn"),
         (format!("{id}_bstart.scn"), "scn"),
         (format!("{id}_cameras.scn"), "scn"),
+        (format!("{id}0.lsp"), "lsp"),
+        (format!("{id}1.lsp"), "lsp"),
     ] {
         validate_resource_reference(&name, extension)?;
     }
@@ -204,6 +208,8 @@ fn manifest(id: &str, metadata: &Metadata, staged: &Path) -> Result<Manifest> {
             cameras,
             start_forward: format!("{id}_fstart.scn"),
             start_backward: format!("{id}_bstart.scn"),
+            racing_line_forward: format!("{id}0.lsp"),
+            racing_line_backward: format!("{id}1.lsp"),
         },
     })
 }
@@ -225,7 +231,9 @@ fn readme(id: &str, metadata: &Metadata) -> String {
          - Need for Speed: Porsche Unleashed (PC v3.5).\n\
          - NFS5 Enhanced.\n\
          - A compatible {LOADER} loader (not included in this archive).\n\
-         - A loader build that supports custom track package schema {SCHEMA}.\n\
+         - A loader build that supports custom track package schema {SCHEMA} and serves\n\
+           the racing_line_forward and racing_line_backward resources this package\n\
+           declares, next to the geometry, textures, edges and start scenes.\n\
          \n\
          Installation\n\
          ------------\n\
@@ -286,6 +294,24 @@ pub fn export(
     let optional = manifest.resources.cameras.iter();
     for name in required.into_iter().chain(optional) {
         let path = staged.join(TRACK_DIR).join(name);
+        let bytes = fs::read(&path).with_context(|| {
+            format!(
+                "The staged package is missing required resource {}",
+                path.display()
+            )
+        })?;
+        zip.add(&format!("{package}/{name}"), &bytes)
+            .with_context(|| format!("Cannot add {name} to the package archive"))?;
+    }
+    // The engine builds `GameData\Track\racer\work\<stem><0|1>.lsp` at race start
+    // and loads it through `FILE_loadpack`. The staged files keep that path; the
+    // package stores them beside the other resources under the stems the manifest
+    // declares.
+    for (name, backwards) in [
+        (&manifest.resources.racing_line_forward, false),
+        (&manifest.resources.racing_line_backward, true),
+    ] {
+        let path = staged.join(crate::circuit::line_path(id, backwards));
         let bytes = fs::read(&path).with_context(|| {
             format!(
                 "The staged package is missing required resource {}",
@@ -476,7 +502,27 @@ mod tests {
         ] {
             fs::write(track.join(name), name.as_bytes()).unwrap();
         }
+        let work = track.join("racer/work");
+        fs::create_dir_all(&work).unwrap();
+        for backwards in [false, true] {
+            fs::write(
+                root.path()
+                    .join(crate::circuit::line_path("test_oval", backwards)),
+                line_bytes(backwards),
+            )
+            .unwrap();
+        }
         root
+    }
+
+    fn line_bytes(backwards: bool) -> Vec<u8> {
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        for step in 0..3 {
+            let offset = (step as f32 + u8::from(backwards) as f32) * 10.0;
+            bytes.extend(offset.to_le_bytes());
+            bytes.extend((offset + 1.0).to_le_bytes());
+        }
+        bytes
     }
 
     fn metadata(name: &str) -> Metadata {
@@ -547,6 +593,14 @@ mod tests {
             export.manifest["resources"]["start_backward"],
             "test_oval_bstart.scn"
         );
+        assert_eq!(
+            export.manifest["resources"]["racing_line_forward"],
+            "test_oval0.lsp"
+        );
+        assert_eq!(
+            export.manifest["resources"]["racing_line_backward"],
+            "test_oval1.lsp"
+        );
 
         let entries = unzip(&fs::read(&export.archive).unwrap());
         let names = entries
@@ -558,6 +612,8 @@ mod tests {
         assert!(names.contains(&"CustomTracks/test_oval/manifest.json"));
         assert!(names.contains(&"CustomTracks/test_oval/test_oval.crp"));
         assert!(names.contains(&"CustomTracks/test_oval/test_oval_cameras.scn"));
+        assert!(names.contains(&"CustomTracks/test_oval/test_oval0.lsp"));
+        assert!(names.contains(&"CustomTracks/test_oval/test_oval1.lsp"));
         assert!(
             names
                 .iter()
@@ -735,6 +791,61 @@ mod tests {
         .err()
         .unwrap();
         assert!(format!("{error:#}").contains("test_oval.edg"), "{error:#}");
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn both_racing_lines_are_copied_from_the_staged_package() {
+        let staged = staged();
+        let parent = tempfile::tempdir().unwrap();
+        let export = export(
+            staged.path(),
+            "test_oval",
+            &metadata("Test Oval"),
+            parent.path(),
+            report(),
+        )
+        .unwrap();
+        let entries = unzip(&fs::read(&export.archive).unwrap());
+        for backwards in [false, true] {
+            let name = format!(
+                "CustomTracks/test_oval/test_oval{}.lsp",
+                u8::from(backwards)
+            );
+            let bytes = entries
+                .iter()
+                .find(|(entry, _)| *entry == name)
+                .unwrap_or_else(|| panic!("{name} is missing from the archive"))
+                .1
+                .clone();
+            assert_eq!(bytes, line_bytes(backwards), "{name}");
+        }
+        assert!(
+            entries.iter().all(|(name, _)| !name.contains("racer/work")),
+            "{entries:?}"
+        );
+    }
+
+    #[test]
+    fn a_package_without_racing_lines_is_reported_incomplete() {
+        let staged = staged();
+        fs::remove_file(
+            staged
+                .path()
+                .join(crate::circuit::line_path("test_oval", false)),
+        )
+        .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let error = export(
+            staged.path(),
+            "test_oval",
+            &metadata("Test Oval"),
+            parent.path(),
+            report(),
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains("test_oval0.lsp"), "{error:#}");
         assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
     }
 

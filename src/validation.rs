@@ -315,8 +315,8 @@ enum ResourceScope {
     Track,
     /// A staged circuit package: scenes, both racing lines, gameplay resources.
     Circuit,
-    /// The resources a loader package ships: geometry, textures, edges and the
-    /// start scenes. Racing lines and registration data stay in the editor.
+    /// The resources a loader package ships: geometry, textures, edges, the
+    /// start scenes and both racing lines. Registration data stays in the editor.
     Distributable,
 }
 
@@ -327,10 +327,10 @@ pub fn validate(input: &PackageInput<'_>) -> ValidationReport {
 
 /// Validate only the files a distributable loader package contains.
 ///
-/// The archive carries `CustomTracks/<track-id>/` resources; it has no route
-/// metadata, racing lines, catalogue or locale overlay. Route-relative gameplay
-/// checks stay in the staging preflight, where the editor generated the package
-/// from that route. Registration identity is checked separately by
+/// The archive carries `CustomTracks/<track-id>/` resources, both racing lines
+/// included; it has no route metadata, catalogue or locale overlay. Route-relative
+/// gameplay checks stay in the staging preflight, where the editor generated the
+/// package from that route. Registration identity is checked separately by
 /// [`validate_stock_identity`].
 pub fn validate_distributable(input: &PackageInput<'_>) -> ValidationReport {
     let mut builder = Builder::default();
@@ -701,7 +701,7 @@ fn check_resources(builder: &mut Builder, root: &Path, id: &str, scope: Resource
     }
     if required {
         // A distributable package declares both start scenes. The camera scene
-        // is optional, and racing lines stay in the editor's staged snapshot.
+        // is optional.
         let scenes: &[&str] = match scope {
             ResourceScope::Circuit => &["_fstart.scn", "_bstart.scn", "_cameras.scn"],
             _ => &["_fstart.scn", "_bstart.scn"],
@@ -719,8 +719,8 @@ fn check_resources(builder: &mut Builder, root: &Path, id: &str, scope: Resource
                 ),
             }
         }
-    }
-    if scope == ResourceScope::Circuit {
+        // The engine builds `GameData\Track\racer\work\<stem><0|1>.lsp` at race
+        // start, so a package without both directions is incomplete.
         let lines = [(false, "forward"), (true, "backward")];
         for (backs, direction) in lines {
             let path = circuit::line_path(id, backs);
@@ -2790,7 +2790,18 @@ mod tests {
             .unwrap();
         }
         assert!(!validate(&input).publishable);
-        assert!(validate_distributable(&input).publishable);
+        // The engine loads both lines at race start, so the archive ships them.
+        let report = validate_distributable(&input);
+        assert!(!report.publishable, "{report:#?}");
+        assert_eq!(
+            report
+                .diagnostics
+                .iter()
+                .filter(|entry| entry.code == "line_missing")
+                .count(),
+            2,
+            "{report:#?}"
+        );
 
         fs::remove_file(
             fixture
@@ -2806,6 +2817,47 @@ mod tests {
                     .resource
                     .as_deref()
                     .is_some_and(|path| path.ends_with("test_track_bstart.scn"))
+        }));
+    }
+
+    #[test]
+    fn distributable_validation_requires_both_racing_lines() {
+        let fixture = fixture();
+        let input = PackageInput {
+            root: fixture.root.path(),
+            track_id: "test_track",
+            circuit: Some(&fixture.circuit),
+            slices: &fixture.slices,
+            gameplay: Some(&fixture.circuit.gameplay),
+            prepared: Some(&fixture.prepared),
+            source_installation: None,
+            source_track_id: None,
+            primary_target: None,
+            targets: &[],
+            racer_count: 4,
+            collision: Some(&flat_grid(&fixture.slices)),
+            visual: None,
+        };
+        let report = validate_distributable(&input);
+        assert!(report.publishable, "{report:#?}");
+
+        fs::remove_file(
+            fixture
+                .root
+                .path()
+                .join("GameData/Track/racer/work/test_track1.lsp"),
+        )
+        .unwrap();
+        let report = validate_distributable(&input);
+        assert!(!report.publishable, "{report:#?}");
+        assert_eq!(report.error_count, 1, "{report:#?}");
+        assert!(report.diagnostics.iter().any(|entry| {
+            entry.code == "line_missing"
+                && entry.object.as_deref() == Some("backward")
+                && entry
+                    .resource
+                    .as_deref()
+                    .is_some_and(|path| path.ends_with("test_track1.lsp"))
         }));
     }
 
