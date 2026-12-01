@@ -85,6 +85,46 @@ struct Resources {
     start_backward: String,
     racing_line_forward: String,
     racing_line_backward: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sky_textures: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sky_geometry: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sky_config: Option<String>,
+}
+
+/// The optional sky group a staged circuit carries beside its other resources.
+#[derive(Debug)]
+struct Sky {
+    textures: String,
+    geometry: String,
+    config: String,
+}
+
+/// Reads the staged sky group, which ships whole or not at all.
+fn sky(staged: &Path, id: &str) -> Result<Option<Sky>> {
+    let mut missing = Vec::new();
+    for extension in crate::circuit::SKY_EXTENSIONS {
+        if !staged
+            .join(crate::circuit::sky_path(id, extension))
+            .is_file()
+        {
+            missing.push(*extension);
+        }
+    }
+    if missing.len() == crate::circuit::SKY_EXTENSIONS.len() {
+        return Ok(None);
+    }
+    ensure!(
+        missing.is_empty(),
+        "The staged sky is incomplete: {} is missing, and the sky ships whole or not at all",
+        crate::circuit::sky_path(id, missing[0]).display()
+    );
+    Ok(Some(Sky {
+        textures: format!("{id}_sky.fsh"),
+        geometry: format!("{id}_sky.bin"),
+        config: format!("{id}_sky.txt"),
+    }))
 }
 
 /// Validates the stable ID, display name and optional package metadata.
@@ -109,6 +149,9 @@ pub fn validate(id: &str, metadata: &Metadata) -> Result<()> {
         (format!("{id}_cameras.scn"), "scn"),
         (format!("{id}0.lsp"), "lsp"),
         (format!("{id}1.lsp"), "lsp"),
+        (format!("{id}_sky.fsh"), "fsh"),
+        (format!("{id}_sky.bin"), "bin"),
+        (format!("{id}_sky.txt"), "txt"),
     ] {
         validate_resource_reference(&name, extension)?;
     }
@@ -193,6 +236,7 @@ fn manifest(id: &str, metadata: &Metadata, staged: &Path) -> Result<Manifest> {
         .join(&cameras)
         .is_file()
         .then_some(cameras);
+    let sky = sky(staged, id)?;
     Ok(Manifest {
         schema: SCHEMA,
         id: id.to_owned(),
@@ -210,6 +254,9 @@ fn manifest(id: &str, metadata: &Metadata, staged: &Path) -> Result<Manifest> {
             start_backward: format!("{id}_bstart.scn"),
             racing_line_forward: format!("{id}0.lsp"),
             racing_line_backward: format!("{id}1.lsp"),
+            sky_textures: sky.as_ref().map(|sky| sky.textures.clone()),
+            sky_geometry: sky.as_ref().map(|sky| sky.geometry.clone()),
+            sky_config: sky.as_ref().map(|sky| sky.config.clone()),
         },
     })
 }
@@ -312,6 +359,29 @@ pub fn export(
         (&manifest.resources.racing_line_backward, true),
     ] {
         let path = staged.join(crate::circuit::line_path(id, backwards));
+        let bytes = fs::read(&path).with_context(|| {
+            format!(
+                "The staged package is missing required resource {}",
+                path.display()
+            )
+        })?;
+        zip.add(&format!("{package}/{name}"), &bytes)
+            .with_context(|| format!("Cannot add {name} to the package archive"))?;
+    }
+    // The engine loads the backdrop from `GameData\Track\Sky\<stem>.{fsh,bin,txt}`.
+    // The staged files keep that layout; the package stores them under the
+    // `<id>_sky` stems the manifest declares, so the sky texture archive cannot
+    // collide with the track's own `<id>.fsh`.
+    let sky = [
+        (manifest.resources.sky_textures.as_deref(), "fsh"),
+        (manifest.resources.sky_geometry.as_deref(), "bin"),
+        (manifest.resources.sky_config.as_deref(), "txt"),
+    ];
+    for (name, extension) in sky {
+        let Some(name) = name else {
+            continue;
+        };
+        let path = staged.join(crate::circuit::sky_path(id, extension));
         let bytes = fs::read(&path).with_context(|| {
             format!(
                 "The staged package is missing required resource {}",
@@ -512,6 +582,13 @@ mod tests {
             )
             .unwrap();
         }
+        for extension in crate::circuit::SKY_EXTENSIONS {
+            let path = root
+                .path()
+                .join(crate::circuit::sky_path("test_oval", extension));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("sky {extension}").as_bytes()).unwrap();
+        }
         root
     }
 
@@ -601,6 +678,18 @@ mod tests {
             export.manifest["resources"]["racing_line_backward"],
             "test_oval1.lsp"
         );
+        assert_eq!(
+            export.manifest["resources"]["sky_textures"],
+            "test_oval_sky.fsh"
+        );
+        assert_eq!(
+            export.manifest["resources"]["sky_geometry"],
+            "test_oval_sky.bin"
+        );
+        assert_eq!(
+            export.manifest["resources"]["sky_config"],
+            "test_oval_sky.txt"
+        );
 
         let entries = unzip(&fs::read(&export.archive).unwrap());
         let names = entries
@@ -614,6 +703,9 @@ mod tests {
         assert!(names.contains(&"CustomTracks/test_oval/test_oval_cameras.scn"));
         assert!(names.contains(&"CustomTracks/test_oval/test_oval0.lsp"));
         assert!(names.contains(&"CustomTracks/test_oval/test_oval1.lsp"));
+        assert!(names.contains(&"CustomTracks/test_oval/test_oval_sky.fsh"));
+        assert!(names.contains(&"CustomTracks/test_oval/test_oval_sky.bin"));
+        assert!(names.contains(&"CustomTracks/test_oval/test_oval_sky.txt"));
         assert!(
             names
                 .iter()
@@ -869,5 +961,64 @@ mod tests {
         assert!(export.manifest.get("version").is_none());
         assert!(export.manifest.get("author").is_none());
         assert!(export.manifest["resources"].get("cameras").is_none());
+    }
+
+    #[test]
+    fn the_sky_group_ships_whole_or_not_at_all() {
+        let staged = staged();
+        let parent = tempfile::tempdir().unwrap();
+        for extension in crate::circuit::SKY_EXTENSIONS {
+            fs::remove_file(
+                staged
+                    .path()
+                    .join(crate::circuit::sky_path("test_oval", extension)),
+            )
+            .unwrap();
+        }
+        let export = export(
+            staged.path(),
+            "test_oval",
+            &metadata("Test Oval"),
+            parent.path(),
+            report(),
+        )
+        .unwrap();
+        for key in ["sky_textures", "sky_geometry", "sky_config"] {
+            assert!(
+                export.manifest["resources"].get(key).is_none(),
+                "{key} is declared for a circuit without a sky"
+            );
+        }
+        let names = unzip(&fs::read(&export.archive).unwrap())
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>();
+        assert!(
+            names.iter().all(|name| !name.contains("_sky.")),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn a_partial_sky_group_keeps_the_archive_unwritten() {
+        let staged = staged();
+        fs::remove_file(
+            staged
+                .path()
+                .join(crate::circuit::sky_path("test_oval", "bin")),
+        )
+        .unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let error = export(
+            staged.path(),
+            "test_oval",
+            &metadata("Test Oval"),
+            parent.path(),
+            report(),
+        )
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains("test_oval.bin"), "{error:#}");
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
     }
 }

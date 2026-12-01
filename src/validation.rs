@@ -736,6 +736,32 @@ fn check_resources(builder: &mut Builder, root: &Path, id: &str, scope: Resource
                 );
             }
         }
+        // The engine loads the backdrop from `GameData\Track\Sky\<stem>.{fsh,bin,txt}`
+        // as one set, so a package ships all three or none.
+        let staged = crate::circuit::SKY_EXTENSIONS
+            .iter()
+            .filter(|extension| root.join(circuit::sky_path(id, extension)).is_file())
+            .count();
+        if staged > 0 && staged < crate::circuit::SKY_EXTENSIONS.len() {
+            for extension in crate::circuit::SKY_EXTENSIONS {
+                let path = circuit::sky_path(id, extension);
+                if root.join(&path).is_file() {
+                    continue;
+                }
+                builder.push(
+                    Diagnostic::error(
+                        "sky_incomplete",
+                        format!(
+                            "The sky group is incomplete: only {staged} of {} sky files are staged, so this package cannot render a sky",
+                            crate::circuit::SKY_EXTENSIONS.len()
+                        ),
+                    )
+                    .resource(path.display().to_string())
+                    .object(*extension)
+                    .suggest("Stage the package again to copy the whole sky group, or remove all three sky files"),
+                );
+            }
+        }
     }
 }
 
@@ -2858,6 +2884,54 @@ mod tests {
                     .resource
                     .as_deref()
                     .is_some_and(|path| path.ends_with("test_track1.lsp"))
+        }));
+    }
+
+    #[test]
+    fn distributable_validation_requires_a_whole_sky_group() {
+        let fixture = fixture();
+        let input = PackageInput {
+            root: fixture.root.path(),
+            track_id: "test_track",
+            circuit: Some(&fixture.circuit),
+            slices: &fixture.slices,
+            gameplay: Some(&fixture.circuit.gameplay),
+            prepared: Some(&fixture.prepared),
+            source_installation: None,
+            source_track_id: None,
+            primary_target: None,
+            targets: &[],
+            racer_count: 4,
+            collision: Some(&flat_grid(&fixture.slices)),
+            visual: None,
+        };
+        // A circuit without a sky ships no sky files and stays publishable.
+        assert!(validate_distributable(&input).publishable);
+
+        for extension in crate::circuit::SKY_EXTENSIONS {
+            let path = crate::circuit::sky_path("test_track", extension);
+            write_file(fixture.root.path(), &path.display().to_string(), b"sky");
+        }
+        let report = validate_distributable(&input);
+        assert!(report.publishable, "{report:#?}");
+
+        fs::remove_file(
+            fixture
+                .root
+                .path()
+                .join(crate::circuit::sky_path("test_track", "bin")),
+        )
+        .unwrap();
+        let report = validate_distributable(&input);
+        assert!(!report.publishable, "{report:#?}");
+        assert_eq!(report.error_count, 1, "{report:#?}");
+        assert!(report.diagnostics.iter().any(|entry| {
+            entry.code == "sky_incomplete"
+                && entry.object.as_deref() == Some("bin")
+                && entry
+                    .resource
+                    .as_deref()
+                    .is_some_and(|path| path.ends_with("test_track.bin"))
         }));
     }
 
