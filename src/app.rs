@@ -9,7 +9,7 @@ use crate::{
     settings::Settings,
     textures::{TexturePixels, TexturePreview, read_png},
     theme::{IMAGE_TINT, Palette},
-    viewport::{self, Preview, View},
+    viewport::{self, DrawInstance, Preview, View},
 };
 use anyhow::{Context as _, Result};
 use eframe::{
@@ -1999,7 +1999,13 @@ impl Editor {
                         if let Some((matrix, model)) =
                             preview.frame(key, response.rect, Mat3::from_rotation_y(spin))
                         {
-                            preview.paint(&painter, response.rect, matrix, vec![(key, model)]);
+                            preview.paint(
+                                &painter,
+                                response.rect,
+                                matrix,
+                                vec![DrawInstance::unselected(key, model)],
+                                palette.accent,
+                            );
                             ui.ctx().request_repaint();
                         }
                     }
@@ -2227,7 +2233,8 @@ impl Editor {
                                 &painter,
                                 response.rect,
                                 view_projection,
-                                vec![(MeshKey::Scn(tag), model)],
+                                vec![DrawInstance::unselected(MeshKey::Scn(tag), model)],
+                                palette.accent,
                             );
                         } else {
                             painter.text(
@@ -2465,21 +2472,8 @@ impl Editor {
             &painter,
             rect,
             matrix,
-            document
-                .objects()
-                .map(|object| {
-                    let model = active_drag
-                        .filter(|drag| {
-                            drag.id == object.id
-                                || object.model_group.is_some()
-                                    && document.object(drag.id).is_some_and(|member| {
-                                        member.model_group == object.model_group
-                                    })
-                        })
-                        .map_or_else(|| object.model(), |drag| object.model_with(drag.preview));
-                    (object.source, model)
-                })
-                .collect(),
+            scene_instances(document, self.scene_tab, self.selected_object, active_drag),
+            palette.accent,
         );
 
         if self.scene_tab == SceneTab::Edges {
@@ -2891,6 +2885,33 @@ fn coordinate_fields(ui: &mut egui::Ui, id: &str, fields: &mut [String; 3]) {
             ui.end_row();
         }
     });
+}
+
+fn scene_instances(
+    document: &Document,
+    tab: SceneTab,
+    selected_object: Option<usize>,
+    active_drag: Option<&ObjectDrag>,
+) -> Vec<DrawInstance> {
+    let active_group = active_drag
+        .and_then(|drag| document.object(drag.id))
+        .and_then(|object| object.model_group);
+    document
+        .objects()
+        .map(|object| {
+            let model = active_drag
+                .filter(|drag| {
+                    drag.id == object.id
+                        || active_group.is_some() && active_group == object.model_group
+                })
+                .map_or_else(|| object.model(), |drag| object.model_with(drag.preview));
+            DrawInstance {
+                mesh: object.source,
+                model,
+                selected: tab == SceneTab::Objects && selected_object == Some(object.id),
+            }
+        })
+        .collect()
 }
 
 fn update_move_preview(
@@ -3372,6 +3393,125 @@ fn parse_fields(fields: &[String; 3]) -> Result<Position> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_tint_follows_the_placement_id_in_objects_mode() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        let first = document.object(0).unwrap();
+        let MeshKey::Scn(tag) = first.source else {
+            panic!("expected a scene placement");
+        };
+        let second = document
+            .create_object(tag, [4.0, 5.0, 6.0], [0.0; 3])
+            .unwrap()
+            .object
+            .unwrap()
+            .id;
+        let history = || {
+            (
+                document.revision(),
+                document.has_unsaved_changes(),
+                document.can_undo(),
+                document.can_redo(),
+            )
+        };
+        let initial_history = history();
+
+        for (tab, selected, expected) in [
+            (SceneTab::Objects, Some(0), [true, false]),
+            (SceneTab::Objects, Some(second), [false, true]),
+            (SceneTab::Cameras, Some(second), [false, false]),
+            (SceneTab::Edges, Some(second), [false, false]),
+            (SceneTab::Objects, None, [false, false]),
+        ] {
+            let instances = scene_instances(&document, tab, selected, None);
+            assert_eq!(instances.len(), 2);
+            assert_eq!(instances[0].mesh, instances[1].mesh);
+            assert_ne!(instances[0].model, instances[1].model);
+            for (instance, selected) in instances.into_iter().zip(expected) {
+                assert_eq!(instance.selected, selected);
+                assert!(!DrawInstance::unselected(instance.mesh, instance.model).selected);
+            }
+        }
+        assert_eq!(history(), initial_history);
+
+        document.edit_object(second, ObjectEdit::Delete).unwrap();
+        let instances = scene_instances(&document, SceneTab::Objects, Some(second), None);
+        assert_eq!(instances.len(), 1);
+        assert!(!instances[0].selected);
+    }
+
+    #[test]
+    fn selection_tint_follows_group_drag_without_tinting_siblings() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        let start = Transform::new([1.0, 2.0, 3.0]);
+        let objects = [1, 2]
+            .into_iter()
+            .enumerate()
+            .map(|(id, tag)| {
+                let mut object = crate::objects::Object::scene_placement(
+                    id,
+                    format!("Part {id}"),
+                    format!("Part {id}"),
+                    tag,
+                    start,
+                );
+                object.model_group = Some(0);
+                object
+            })
+            .collect();
+        document.load_objects(objects, None, Vec::new());
+
+        for edit in [
+            ObjectEdit::Move([4.0, 5.0, 6.0]),
+            ObjectEdit::Rotate([0.0, 90.0, 0.0]),
+        ] {
+            let revision = document.revision();
+            let before = scene_instances(&document, SceneTab::Objects, Some(1), None);
+            let mut end = start;
+            let mode = match edit {
+                ObjectEdit::Move(position) => {
+                    end.position = position;
+                    GizmoMode::Move
+                }
+                ObjectEdit::Rotate(rotation) => {
+                    end.rotation_degrees = rotation;
+                    GizmoMode::Rotate
+                }
+                ObjectEdit::Delete => unreachable!(),
+            };
+            let drag = ObjectDrag {
+                id: 1,
+                revision,
+                mode,
+                axis: GizmoAxis::Y,
+                start_pointer: egui::Pos2::ZERO,
+                viewport: egui::Rect::ZERO,
+                start_transform: start,
+                preview: end,
+                active: true,
+                last_angle: 0.0,
+                angle_delta: 0.0,
+            };
+            let preview = scene_instances(&document, SceneTab::Objects, Some(1), Some(&drag));
+            let cancelled = scene_instances(&document, SceneTab::Objects, Some(1), None);
+            assert_eq!(document.revision(), revision);
+
+            assert!(document.edit_object(1, edit).unwrap().changed);
+            let committed = scene_instances(&document, SceneTab::Objects, Some(1), None);
+            assert_eq!(document.revision(), revision + 1);
+            document.undo();
+
+            for id in 0..2 {
+                assert_ne!(preview[id].model, before[id].model);
+                assert_eq!(cancelled[id].model, before[id].model);
+                assert_eq!(committed[id].model, preview[id].model);
+                for instances in [&before, &preview, &cancelled, &committed] {
+                    assert_eq!(instances[id].selected, id == 1);
+                }
+            }
+        }
+    }
 
     #[test]
     fn texture_preview_cache_follows_replacement_dimensions() {

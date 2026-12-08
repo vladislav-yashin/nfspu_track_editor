@@ -39,6 +39,22 @@ struct Geometry {
     missing: BTreeSet<String>,
 }
 
+pub struct DrawInstance {
+    pub mesh: MeshKey,
+    pub model: Mat4,
+    pub selected: bool,
+}
+
+impl DrawInstance {
+    pub fn unselected(mesh: MeshKey, model: Mat4) -> Self {
+        Self {
+            mesh,
+            model,
+            selected: false,
+        }
+    }
+}
+
 pub struct Preview {
     program: glow::Program,
     vao: glow::VertexArray,
@@ -52,6 +68,8 @@ pub struct Preview {
     model: glow::UniformLocation,
     normal_transform: glow::UniformLocation,
     texture_mode: glow::UniformLocation,
+    selection_accent: glow::UniformLocation,
+    selected_instance: glow::UniformLocation,
     pub missing_textures: BTreeSet<String>,
 }
 
@@ -115,6 +133,12 @@ impl Preview {
             let normal_transform = gl
                 .get_uniform_location(program, "normal_transform")
                 .ok_or_else(|| anyhow!("Missing normal transform uniform"))?;
+            let selection_accent = gl
+                .get_uniform_location(program, "selection_accent")
+                .ok_or_else(|| anyhow!("Missing selection accent uniform"))?;
+            let selected_instance = gl
+                .get_uniform_location(program, "selected_instance")
+                .ok_or_else(|| anyhow!("Missing selected instance uniform"))?;
             let vao = gl.create_vertex_array().map_err(|error| anyhow!(error))?;
             pending.vao = Some(vao);
             let vertex_buffer = gl.create_buffer().map_err(|error| anyhow!(error))?;
@@ -198,6 +222,8 @@ impl Preview {
                 model,
                 normal_transform,
                 texture_mode,
+                selection_accent,
+                selected_instance,
                 missing_textures: geometry.missing,
             })
         }
@@ -241,9 +267,12 @@ impl Preview {
         painter: &egui::Painter,
         rect: egui::Rect,
         view_projection: Mat4,
-        objects: Vec<(MeshKey, Mat4)>,
+        instances: Vec<DrawInstance>,
+        accent: egui::Color32,
     ) {
         let preview = self.clone();
+        let [red, green, blue, _] = accent.to_array();
+        let accent = [red, green, blue].map(|channel| f32::from(channel) / 255.0);
         painter.add(egui::PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |_, painter| {
@@ -262,12 +291,18 @@ impl Preview {
                         false,
                         &view_projection.to_cols_array(),
                     );
+                    gl.uniform_3_f32_slice(Some(&preview.selection_accent), &accent);
                     gl.bind_vertex_array(Some(preview.vao));
                     gl.active_texture(glow::TEXTURE0);
-                    for &(key, model) in &objects {
-                        let Some(batches) = preview.meshes.get(&key) else {
+                    for instance in &instances {
+                        let Some(batches) = preview.meshes.get(&instance.mesh) else {
                             continue;
                         };
+                        let model = instance.model;
+                        gl.uniform_1_i32(
+                            Some(&preview.selected_instance),
+                            i32::from(instance.selected),
+                        );
                         gl.uniform_matrix_4_f32_slice(
                             Some(&preview.model),
                             false,
@@ -580,6 +615,8 @@ unsafe fn create_program(gl: &glow::Context) -> Result<glow::Program> {
             in vec2 surface_uv;
             uniform sampler2D surface_texture;
             uniform int texture_mode;
+            uniform vec3 selection_accent;
+            uniform bool selected_instance;
             out vec4 pixel;
             void main() {
                 vec4 texel = vec4(1.0);
@@ -587,7 +624,9 @@ unsafe fn create_program(gl: &glow::Context) -> Result<glow::Program> {
                     texel = texture(surface_texture, surface_uv);
                     if (texture_mode == 2 && texel.a < 0.5) discard;
                 }
-                pixel = vec4(shade * texel.rgb, 1.0);
+                vec3 rgb = shade * texel.rgb;
+                if (selected_instance) rgb = mix(rgb, selection_accent, 0.35);
+                pixel = vec4(rgb, 1.0);
             }
         "#,
         ),
