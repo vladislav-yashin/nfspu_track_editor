@@ -820,6 +820,20 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "Read the active document and the selected SCN placement or CRP article in Objects mode. Returns the last committed transform."
+    )]
+    fn get_selected_object(&self) -> CallToolResult {
+        let document = self.document.lock().expect("editor state");
+        let context = Document::context(document.as_ref());
+        CallToolResult::structured(json!({
+            "document_id": context.document_id,
+            "track_id": context.track_id,
+            "revision": context.revision,
+            "selected_object": document.as_ref().and_then(Document::selected_object),
+        }))
+    }
+
+    #[tool(
         description = "List drawable library assets that can be placed in the active track's forward scene."
     )]
     fn list_track_assets(&self) -> CallToolResult {
@@ -1688,6 +1702,178 @@ mod tests {
     }
 
     #[test]
+    fn selected_object_reports_the_current_placement_and_committed_edit() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        let crate::objects::MeshKey::Scn(tag) = document.object(0).unwrap().source else {
+            panic!("expected an SCN placement");
+        };
+        let second = document
+            .create_object(tag, [4.0, 5.0, 6.0], [10.0, 20.0, 30.0])
+            .unwrap()
+            .object
+            .unwrap()
+            .id;
+        document.selected_object_id = Some(0);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tools = call(2, "tools/list", json!({}));
+        let selection_tool = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "get_selected_object")
+            .unwrap();
+        let schema = &selection_tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert!(schema["properties"].is_null() || schema["properties"] == json!({}));
+        assert!(schema["required"].is_null() || schema["required"] == json!([]));
+
+        let tool = |id, name, arguments| {
+            let reply = call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            );
+            let result = &reply["result"];
+            assert_ne!(result["isError"], true, "{reply:#}");
+            result["structuredContent"].clone()
+        };
+        let listing = tool(3, "list_objects", json!({}));
+        assert_eq!(
+            listing["objects"][0]["source"],
+            listing["objects"][1]["source"]
+        );
+        let selection = |index: usize| {
+            json!({
+                "document_id": listing["document_id"],
+                "track_id": listing["track_id"],
+                "revision": listing["revision"],
+                "selected_object": listing["objects"][index],
+            })
+        };
+        assert_eq!(tool(4, "get_selected_object", json!({})), selection(0));
+        shared.lock().unwrap().as_mut().unwrap().selected_object_id = Some(second);
+        assert_eq!(tool(5, "get_selected_object", json!({})), selection(1));
+
+        let moved = tool(
+            6,
+            "move_object",
+            json!({
+                "document_id": listing["document_id"],
+                "expected_revision": listing["revision"],
+                "object_id": second,
+                "position": [7.0, 8.0, 9.0],
+            }),
+        );
+        let mut expected = selection(1);
+        expected["revision"] = json!(2);
+        expected["selected_object"]["position"] = json!([7.0, 8.0, 9.0]);
+        assert_eq!(expected["selected_object"], moved["object"]);
+        assert_eq!(tool(7, "get_selected_object", json!({})), expected);
+    }
+
+    #[test]
+    fn selected_object_handles_missing_hidden_and_replaced_selections() {
+        use crate::objects::{Object, Transform};
+
+        let shared = Arc::new(Mutex::new(None));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let read = |id| {
+            let reply = call(
+                id,
+                "tools/call",
+                json!({"name": "get_selected_object", "arguments": {}}),
+            );
+            assert_ne!(reply["result"]["isError"], true, "{reply:#}");
+            reply["result"]["structuredContent"].clone()
+        };
+        assert_eq!(
+            read(2),
+            json!({"document_id": null, "track_id": null, "revision": null, "selected_object": null})
+        );
+
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let context = Document::context(Some(&document));
+        let mut empty = json!({
+            "document_id": context.document_id,
+            "track_id": "coastal",
+            "revision": 0,
+            "selected_object": null,
+        });
+        *shared.lock().unwrap() = Some(document);
+        assert_eq!(read(3), empty);
+        {
+            let mut active = shared.lock().unwrap();
+            let document = active.as_mut().unwrap();
+            assert!(!document.has_unsaved_changes());
+            assert!(!document.can_undo() && !document.can_redo());
+            document.selected_object_id = Some(0);
+            document
+                .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+                .unwrap();
+            document.edit_object(0, ObjectEdit::Delete).unwrap();
+        }
+        empty["revision"] = json!(2);
+        assert_eq!(read(4), empty);
+        let selected = {
+            let mut active = shared.lock().unwrap();
+            let document = active.as_mut().unwrap();
+            document.undo();
+            document.set_objects_mode(false);
+            json!(document.object(0).unwrap())
+        };
+        empty["revision"] = json!(3);
+        assert_eq!(read(5), empty);
+        shared
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .set_objects_mode(true);
+        let mut visible = empty.clone();
+        visible["selected_object"] = selected;
+        assert_eq!(read(6), visible);
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.selected_object_id, Some(0));
+            assert_eq!(document.revision(), 3);
+            assert!(document.has_unsaved_changes());
+            assert!(document.can_undo() && document.can_redo());
+        }
+
+        let mut files = crate::document::track_fixture();
+        files.id = "alps".into();
+        let mut document = Document::new(
+            Default::default(),
+            files,
+            Vec::new(),
+            &nfs_formats::scn::Scene::default(),
+        )
+        .unwrap();
+        document.load_objects(
+            vec![Object::scene_placement(
+                0,
+                "New track placement".into(),
+                "New track placement".into(),
+                1,
+                Transform::new([0.0; 3]),
+            )],
+            None,
+            Vec::new(),
+        );
+        let new_id = Document::context(Some(&document)).document_id;
+        assert_ne!(json!(new_id), empty["document_id"]);
+        *shared.lock().unwrap() = Some(document);
+        assert_eq!(
+            read(7),
+            json!({"document_id": new_id, "track_id": "alps", "revision": 0, "selected_object": null})
+        );
+    }
+
+    #[test]
     fn object_tools_work_through_streamable_http() {
         let document = crate::textures::test_support::document(std::path::Path::new(""));
         let shared = Arc::new(Mutex::new(Some(document)));
@@ -1935,6 +2121,18 @@ mod tests {
         let ids: Vec<usize> = serde_json::from_value(imported["placement_ids"].clone()).unwrap();
         assert_eq!(ids.len(), 2);
         let listing = tool(10, "list_objects", json!({}));
+        active.lock().unwrap().as_mut().unwrap().selected_object_id = Some(ids[1]);
+        let selected = tool(30, "get_selected_object", json!({}));
+        assert_eq!(
+            &selected["selected_object"],
+            listing["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|object| object["id"] == ids[1])
+                .unwrap()
+        );
+        assert_eq!(selected["selected_object"]["model_group"], ids[0]);
         for (&tag, &id) in tags.iter().zip(&ids) {
             assert!(
                 listing["objects"]

@@ -140,6 +140,12 @@ The result gives the new revision and position. If the tool returns `conflict`, 
 
 Call `list_objects` to get the current `document_id`, `revision`, and list of visible placements and track articles. Each entry includes an `id`, `name`, `source`, `position`, and `rotation_degrees`. The source contains the SCN mesh tag or CRP article index.
 
+Call `get_selected_object` with empty arguments (`{}`) to read the placement shown in the Objects inspector. The response includes `document_id`, `track_id`, `revision`, and `selected_object`. The selected placement has the same fields as a `list_objects` entry, including `model_group` for a placement in a split import. Its game-space position and rotation offsets in degrees reflect the last committed edit, including while a gizmo drag is in progress.
+
+With a track open, `selected_object` is `null` if no placement is selected, the selected placement has been removed, or the Cameras or Edges tab is active. Returning to Objects shows any retained valid selection. A freshly opened track starts with an empty selection. With no open track, all four response fields are `null`.
+
+To edit the selected placement with the tools below, pass `document_id` as `document_id`, `revision` as `expected_revision`, and `selected_object.id` as `object_id`. For `list_object_textures`, pass `document_id` and `object_id`. Query the selection again when you need the current choice because selecting a different placement leaves the revision unchanged.
+
 | Tool | Arguments in addition to `document_id`, `expected_revision`, and `object_id` |
 | --- | --- |
 | `move_object` | `position` with three game-space coordinates |

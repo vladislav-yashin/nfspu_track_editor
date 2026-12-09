@@ -95,6 +95,8 @@ pub struct Document {
     id: Uuid,
     revision: u64,
     pub selected: Option<usize>,
+    pub selected_object_id: Option<usize>,
+    objects_mode: bool,
     pub cameras: Vec<Camera>,
     undo: Vec<Edit>,
     redo: Vec<Edit>,
@@ -240,6 +242,8 @@ impl Document {
             id: Uuid::new_v4(),
             revision: 0,
             selected: None,
+            selected_object_id: None,
+            objects_mode: true,
             cameras,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -458,6 +462,16 @@ impl Document {
 
     pub fn object(&self, id: usize) -> Option<&Object> {
         self.objects.get(id).filter(|object| !object.deleted)
+    }
+
+    pub fn set_objects_mode(&mut self, active: bool) {
+        self.objects_mode = active;
+    }
+
+    pub fn selected_object(&self) -> Option<&Object> {
+        self.selected_object_id
+            .filter(|_| self.objects_mode)
+            .and_then(|id| self.object(id))
     }
 
     pub fn load_textures(&mut self, textures: TextureCatalog) {

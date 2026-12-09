@@ -391,7 +391,6 @@ struct Editor {
     edge_draft: Option<EdgeDraft>,
     edge_diagnostics_only: bool,
     edge_filter: String,
-    selected_object: Option<usize>,
     object_draft: Option<ObjectDraft>,
     create_object_draft: Option<CreateObjectDraft>,
     object_filter: String,
@@ -464,7 +463,6 @@ impl Editor {
             edge_draft: None,
             edge_diagnostics_only: false,
             edge_filter: String::new(),
-            selected_object: None,
             object_draft: None,
             create_object_draft: None,
             object_filter: String::new(),
@@ -540,13 +538,13 @@ impl Editor {
             if let Some(previous) = self.import_draft.take().and_then(|draft| draft.preview) {
                 previous.destroy(gl);
             }
+            document.set_objects_mode(self.scene_tab == SceneTab::Objects);
             *active = Some(document);
             self.draft = None;
             self.selected_edge = None;
             self.edge_draft = None;
             self.edge_diagnostics_only = false;
             self.edge_filter.clear();
-            self.selected_object = None;
             self.texture_previews.select(None);
             self.object_draft = None;
             self.create_object_draft = None;
@@ -954,6 +952,8 @@ impl Editor {
 
     fn scene_panel(&mut self, ui: &mut egui::Ui, palette: Palette) {
         ui.heading("Scene");
+        let shared = self.document.clone();
+        let mut state = shared.lock().expect("editor state");
         let previous_tab = self.scene_tab;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.scene_tab, SceneTab::Objects, "Objects");
@@ -962,14 +962,15 @@ impl Editor {
                 .on_hover_text("Show and select collision edges in the viewport");
         });
         if previous_tab != self.scene_tab {
+            if let Some(document) = state.as_mut() {
+                document.set_objects_mode(self.scene_tab == SceneTab::Objects);
+            }
             self.draft = None;
             self.object_drag = None;
             self.delete_request = None;
             self.create_object_draft = None;
         }
         ui.separator();
-        let document = self.document.clone();
-        let mut state = document.lock().expect("editor state");
         if let Some(document) = state.as_mut() {
             match self.scene_tab {
                 SceneTab::Objects => self.object_list(ui, document, palette),
@@ -1054,17 +1055,15 @@ impl Editor {
         }
     }
 
-    fn select_object(&mut self, id: usize) {
-        if self.selected_object != Some(id) {
-            self.selected_object = Some(id);
+    fn select_object(&mut self, document: &mut Document, id: Option<usize>) {
+        if document.selected_object_id != id {
+            document.selected_object_id = id;
             self.object_draft = None;
-            if self.object_drag.as_ref().is_some_and(|drag| drag.id != id) {
-                self.object_drag = None;
-            }
+            self.object_drag = None;
         }
     }
 
-    fn object_list(&mut self, ui: &mut egui::Ui, document: &Document, palette: Palette) {
+    fn object_list(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
         let mut create = false;
         ui.horizontal(|ui| {
             let response = ui.add_enabled(
@@ -1085,13 +1084,10 @@ impl Editor {
                 .clicked();
         });
         if create {
-            let transform = self
-                .selected_object
-                .and_then(|id| document.object(id))
-                .map_or_else(
-                    || Transform::new(self.view.target(70.0)),
-                    |object| object.transform,
-                );
+            let transform = document.selected_object().map_or_else(
+                || Transform::new(self.view.target(70.0)),
+                |object| object.transform,
+            );
             self.create_object_draft = Some(CreateObjectDraft::new(transform));
         }
         let filter_changed = ui
@@ -1114,19 +1110,20 @@ impl Editor {
         if filter_changed {
             scroll = scroll.vertical_scroll_offset(0.0);
         }
+        let selected = document.selected_object();
+        let selected_id = selected.map(|object| object.id);
         if std::mem::take(&mut self.reveal_selection)
             && let Some(index) = visible
                 .iter()
-                .position(|object| Some(object.id) == self.selected_object)
+                .position(|object| Some(object.id) == selected_id)
         {
             scroll = reveal_scene_row(scroll, ui, index);
         }
         if visible.is_empty() {
             ui.label(RichText::new("No matching objects").color(palette.muted));
         }
-        let selected_group = self
-            .selected_object
-            .and_then(|id| document.object(id)?.model_group);
+        let selected_group = selected.and_then(|object| object.model_group);
+        let mut clicked = None;
         scroll.show_rows(ui, SCENE_ROW_HEIGHT, visible.len(), |ui, rows| {
             for object in &visible[rows] {
                 let response = scene_row(
@@ -1137,18 +1134,21 @@ impl Editor {
                         || format!("{} #{}", object_source(object.source), object.id),
                         |group| format!("Model group #{group} · object #{}", object.id),
                     ),
-                    self.selected_object == Some(object.id)
+                    selected_id == Some(object.id)
                         || selected_group.is_some() && selected_group == object.model_group,
                     palette,
                 );
                 if response.clicked() {
-                    self.select_object(object.id);
+                    clicked = Some(object.id);
                 }
                 if response.double_clicked() {
                     self.view.focus(object.transform.position);
                 }
             }
         });
+        if clicked.is_some() {
+            self.select_object(document, clicked);
+        }
     }
 
     fn camera_list(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
@@ -1294,7 +1294,7 @@ impl Editor {
     }
 
     fn object_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
-        let Some(object) = self.selected_object.and_then(|id| document.object(id)) else {
+        let Some(object) = document.selected_object() else {
             self.object_draft = None;
             ui.label(
                 RichText::new("Select an object in the list or click its mesh in the viewport.")
@@ -1478,10 +1478,9 @@ impl Editor {
     fn texture_preview_dialog(&mut self, ctx: &egui::Context, palette: Palette) {
         let guard = self.document.lock().expect("editor state");
         let document = guard.as_ref();
-        let selection = self.selected_object.filter(|&id| {
-            self.scene_tab == SceneTab::Objects
-                && document.is_some_and(|document| document.object(id).is_some())
-        });
+        let selection = document
+            .and_then(Document::selected_object)
+            .map(|object| object.id);
         self.texture_previews.select(selection);
         let Some(name) = self.texture_previews.open.as_deref() else {
             return;
@@ -1709,9 +1708,8 @@ impl Editor {
             .expect("editor state")
             .as_ref()
             .and_then(|document| match self.scene_tab {
-                SceneTab::Objects => self
-                    .selected_object
-                    .and_then(|id| document.object(id))
+                SceneTab::Objects => document
+                    .selected_object()
                     .map(|object| object.transform.position),
                 SceneTab::Cameras => document.selected_camera().map(|camera| camera.position),
                 SceneTab::Edges => document
@@ -1879,13 +1877,10 @@ impl Editor {
                 let guard = self.document.lock().expect("editor state");
                 let document = guard.as_ref().context("Open a track first")?;
                 let document_id = Document::context(Some(document)).document_id.unwrap();
-                let transform = self
-                    .selected_object
-                    .and_then(|id| document.object(id))
-                    .map_or_else(
-                        || Transform::new(self.view.target(70.0)),
-                        |object| object.transform,
-                    );
+                let transform = document.selected_object().map_or_else(
+                    || Transform::new(self.view.target(70.0)),
+                    |object| object.transform,
+                );
                 Ok(ImportDraft {
                     document_id,
                     revision: document.revision(),
@@ -2083,10 +2078,11 @@ impl Editor {
         });
         cancel |= modal.should_close();
         if commit {
-            let result: Result<usize> = (|| {
+            let result: Result<()> = (|| {
                 let position = parse_fields(&draft.position)?;
                 let rotation = parse_fields(&draft.rotation)?;
-                let mut guard = self.document.lock().expect("editor state");
+                let shared = self.document.clone();
+                let mut guard = shared.lock().expect("editor state");
                 let document = guard.as_mut().context("Open a track first")?;
                 let (_, ids, _) = document.import_object_groups(
                     &draft.document_id,
@@ -2099,13 +2095,11 @@ impl Editor {
                         rotation_degrees: rotation,
                     },
                 )?;
-                Ok(ids[0])
+                self.select_object(document, Some(ids[0]));
+                Ok(())
             })();
             match result {
-                Ok(id) => {
-                    self.selected_object = Some(id);
-                    self.object_draft = None;
-                    self.object_drag = None;
+                Ok(()) => {
                     self.object_filter.clear();
                     self.reveal_selection = true;
                     self.report(Ok("Object imported · Use Stage track to export".into()));
@@ -2293,19 +2287,18 @@ impl Editor {
                 let tag = draft.selected.context("Choose an asset")?;
                 let position = parse_fields(&draft.position)?;
                 let rotation = parse_fields(&draft.rotation)?;
-                let mut guard = self.document.lock().expect("editor state");
+                let shared = self.document.clone();
+                let mut guard = shared.lock().expect("editor state");
                 let document = guard.as_mut().context("Open a track first")?;
-                document
-                    .create_object(tag, position, rotation)
-                    .map(|result| result.object.map(|object| object.id))
+                let id = document
+                    .create_object(tag, position, rotation)?
+                    .object
+                    .map(|object| object.id);
+                self.select_object(document, id);
+                Ok::<_, anyhow::Error>(())
             })();
             match outcome {
-                Ok(id) => {
-                    if let Some(id) = id {
-                        self.selected_object = Some(id);
-                    }
-                    self.object_draft = None;
-                    self.object_drag = None;
+                Ok(()) => {
                     self.object_filter.clear();
                     self.reveal_selection = true;
                     self.report(Ok("Object created".to_owned()));
@@ -2374,8 +2367,7 @@ impl Editor {
 
         if let Some(drag) = &self.object_drag
             && (drag.revision != document.revision()
-                || self.scene_tab != SceneTab::Objects
-                || self.selected_object != Some(drag.id)
+                || document.selected_object().map(|object| object.id) != Some(drag.id)
                 || drag.viewport != rect
                 || covered)
         {
@@ -2437,20 +2429,19 @@ impl Editor {
             }
         }
 
-        let selection = self.selected_object.and_then(|id| {
-            document.object(id).map(|object| {
-                let transform = self
-                    .object_drag
-                    .as_ref()
-                    .filter(|drag| drag.active && drag.id == id)
-                    .map_or(object.transform, |drag| drag.preview);
-                (id, transform)
-            })
-        });
-        if self.selected_object.is_some() && selection.is_none() {
-            self.selected_object = None;
-            self.object_draft = None;
+        if let Some(id) = document.selected_object_id
+            && document.object(id).is_none()
+        {
+            self.select_object(document, None);
         }
+        let selection = document.selected_object().map(|object| {
+            let transform = self
+                .object_drag
+                .as_ref()
+                .filter(|drag| drag.active && drag.id == object.id)
+                .map_or(object.transform, |drag| drag.preview);
+            (object.id, transform)
+        });
         let gizmo = selection.as_ref().and_then(|(_, transform)| {
             gizmo_screen(
                 &self.view,
@@ -2472,7 +2463,7 @@ impl Editor {
             &painter,
             rect,
             matrix,
-            scene_instances(document, self.scene_tab, self.selected_object, active_drag),
+            scene_instances(document, active_drag),
             palette.accent,
         );
 
@@ -2697,15 +2688,9 @@ impl Editor {
                 )
             });
             let target = picked.or_else(|| pivot_nearest.map(|(id, _)| id));
-            match target {
-                Some(id) => {
-                    self.select_object(id);
-                    self.reveal_selection = true;
-                }
-                None => {
-                    self.selected_object = None;
-                    self.object_draft = None;
-                }
+            self.select_object(document, target);
+            if target.is_some() {
+                self.reveal_selection = true;
             }
             ui.ctx().request_repaint();
         }
@@ -2887,12 +2872,8 @@ fn coordinate_fields(ui: &mut egui::Ui, id: &str, fields: &mut [String; 3]) {
     });
 }
 
-fn scene_instances(
-    document: &Document,
-    tab: SceneTab,
-    selected_object: Option<usize>,
-    active_drag: Option<&ObjectDrag>,
-) -> Vec<DrawInstance> {
+fn scene_instances(document: &Document, active_drag: Option<&ObjectDrag>) -> Vec<DrawInstance> {
+    let selected_id = document.selected_object().map(|object| object.id);
     let active_group = active_drag
         .and_then(|drag| document.object(drag.id))
         .and_then(|object| object.model_group);
@@ -2908,7 +2889,7 @@ fn scene_instances(
             DrawInstance {
                 mesh: object.source,
                 model,
-                selected: tab == SceneTab::Objects && selected_object == Some(object.id),
+                selected: selected_id == Some(object.id),
             }
         })
         .collect()
@@ -3407,7 +3388,11 @@ mod tests {
             .object
             .unwrap()
             .id;
-        let history = || {
+        document
+            .edit_object(second, ObjectEdit::Move([7.0, 8.0, 9.0]))
+            .unwrap();
+        document.undo();
+        let history = |document: &Document| {
             (
                 document.revision(),
                 document.has_unsaved_changes(),
@@ -3415,16 +3400,20 @@ mod tests {
                 document.can_redo(),
             )
         };
-        let initial_history = history();
+        let initial_history = history(&document);
+        assert_eq!(initial_history, (3, true, true, true));
 
-        for (tab, selected, expected) in [
-            (SceneTab::Objects, Some(0), [true, false]),
-            (SceneTab::Objects, Some(second), [false, true]),
-            (SceneTab::Cameras, Some(second), [false, false]),
-            (SceneTab::Edges, Some(second), [false, false]),
-            (SceneTab::Objects, None, [false, false]),
+        document.selected_object_id = Some(0);
+        assert!(scene_instances(&document, None)[0].selected);
+        document.selected_object_id = Some(second);
+        for (tab, expected) in [
+            (SceneTab::Objects, [false, true]),
+            (SceneTab::Cameras, [false, false]),
+            (SceneTab::Edges, [false, false]),
+            (SceneTab::Objects, [false, true]),
         ] {
-            let instances = scene_instances(&document, tab, selected, None);
+            document.set_objects_mode(tab == SceneTab::Objects);
+            let instances = scene_instances(&document, None);
             assert_eq!(instances.len(), 2);
             assert_eq!(instances[0].mesh, instances[1].mesh);
             assert_ne!(instances[0].model, instances[1].model);
@@ -3433,10 +3422,10 @@ mod tests {
                 assert!(!DrawInstance::unselected(instance.mesh, instance.model).selected);
             }
         }
-        assert_eq!(history(), initial_history);
+        assert_eq!(history(&document), initial_history);
 
         document.edit_object(second, ObjectEdit::Delete).unwrap();
-        let instances = scene_instances(&document, SceneTab::Objects, Some(second), None);
+        let instances = scene_instances(&document, None);
         assert_eq!(instances.len(), 1);
         assert!(!instances[0].selected);
     }
@@ -3461,13 +3450,14 @@ mod tests {
             })
             .collect();
         document.load_objects(objects, None, Vec::new());
+        document.selected_object_id = Some(1);
 
         for edit in [
             ObjectEdit::Move([4.0, 5.0, 6.0]),
             ObjectEdit::Rotate([0.0, 90.0, 0.0]),
         ] {
             let revision = document.revision();
-            let before = scene_instances(&document, SceneTab::Objects, Some(1), None);
+            let before = scene_instances(&document, None);
             let mut end = start;
             let mode = match edit {
                 ObjectEdit::Move(position) => {
@@ -3493,13 +3483,15 @@ mod tests {
                 last_angle: 0.0,
                 angle_delta: 0.0,
             };
-            let preview = scene_instances(&document, SceneTab::Objects, Some(1), Some(&drag));
-            let cancelled = scene_instances(&document, SceneTab::Objects, Some(1), None);
+            let preview = scene_instances(&document, Some(&drag));
+            let cancelled = scene_instances(&document, None);
             assert_eq!(document.revision(), revision);
+            assert_eq!(document.selected_object().unwrap().transform, start);
 
             assert!(document.edit_object(1, edit).unwrap().changed);
-            let committed = scene_instances(&document, SceneTab::Objects, Some(1), None);
+            let committed = scene_instances(&document, None);
             assert_eq!(document.revision(), revision + 1);
+            assert_eq!(document.selected_object().unwrap().transform, end);
             document.undo();
 
             for id in 0..2 {
