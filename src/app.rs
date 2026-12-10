@@ -153,6 +153,7 @@ struct EnhancedExportDraft {
     name: String,
     version: String,
     author: String,
+    track_type: crate::enhanced_export::TrackType,
 }
 
 struct Draft {
@@ -631,6 +632,7 @@ impl Editor {
                     name: metadata.name,
                     version: metadata.version.unwrap_or_default(),
                     author: metadata.author.unwrap_or_default(),
+                    track_type: crate::enhanced_export::TrackType::Circuit,
                 });
             }
             if create_circuit
@@ -873,11 +875,19 @@ impl Editor {
                             .hint_text("Optional"),
                     );
                     ui.end_row();
+                    ui.label("Track type");
+                    ui.horizontal(|ui| {
+                        use crate::enhanced_export::TrackType;
+                        ui.radio_value(&mut draft.track_type, TrackType::Circuit, "Circuit");
+                        ui.radio_value(&mut draft.track_type, TrackType::Sprint, "Sprint");
+                    });
+                    ui.end_row();
                 });
             let metadata = crate::enhanced_export::Metadata {
                 name: draft.name.clone(),
                 version: Some(draft.version.trim().to_owned()).filter(|value| !value.is_empty()),
                 author: Some(draft.author.trim().to_owned()).filter(|value| !value.is_empty()),
+                track_type: Some(draft.track_type),
             };
             let valid = crate::enhanced_export::validate(&draft.id, &metadata);
             if let Err(error) = &valid {
@@ -887,8 +897,8 @@ impl Editor {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(
-                    "The ZIP contains CustomTracks/<track-id>/ and README.txt. It does not \
-                     include nfs5_custom_tracks.asi; players install a schema 1 loader separately.",
+                    "Players need nfs5_custom_tracks.asi with schema 1 and track type support. \
+                     The ZIP includes installation instructions.",
                 )
                 .color(palette.muted),
             );

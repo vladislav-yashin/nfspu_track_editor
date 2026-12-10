@@ -5,7 +5,7 @@
 //! README. The loader ASI is external and is never bundled.
 
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     io::{self, BufWriter, Write},
@@ -23,12 +23,21 @@ const MANIFEST: &str = "manifest.json";
 const README: &str = "README.txt";
 pub const LOADER: &str = "nfs5_custom_tracks.asi";
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, rmcp::schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(crate = "rmcp::schemars")]
+pub enum TrackType {
+    Circuit,
+    Sprint,
+}
+
 /// Author-supplied manifest metadata.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Metadata {
     pub name: String,
     pub version: Option<String>,
     pub author: Option<String>,
+    pub track_type: Option<TrackType>,
 }
 
 impl Metadata {
@@ -39,6 +48,7 @@ impl Metadata {
             name: crate::circuit_registration::display_name(id),
             version: Some("1.0.0".to_owned()),
             author: None,
+            track_type: None,
         }
     }
 
@@ -69,6 +79,8 @@ struct Manifest {
     version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    track_type: Option<TrackType>,
     resources: Resources,
 }
 
@@ -243,6 +255,7 @@ fn manifest(id: &str, metadata: &Metadata, staged: &Path) -> Result<Manifest> {
         name: metadata.name.clone(),
         version: metadata.version().map(str::to_owned),
         author: metadata.author().map(str::to_owned),
+        track_type: metadata.track_type,
         resources: Resources {
             geometry: format!("{id}.crp"),
             textures: format!("{id}.fsh"),
@@ -269,6 +282,11 @@ fn readme(id: &str, metadata: &Metadata) -> String {
     if let Some(author) = metadata.author() {
         details.push_str(&format!("Author: {author}\n"));
     }
+    let track_type_requirement = if metadata.track_type.is_some() {
+        "- A loader build with `track_type` support from nfs5_track_loader's\n  load-custom-track-type change or a later compatible release.\n"
+    } else {
+        ""
+    };
     format!(
         "{name}\n\
          ============================================================\n\
@@ -281,17 +299,17 @@ fn readme(id: &str, metadata: &Metadata) -> String {
          - A loader build that supports custom track package schema {SCHEMA} and serves\n\
            the racing_line_forward and racing_line_backward resources this package\n\
            declares, next to the geometry, textures, edges and start scenes.\n\
-         \n\
+         {track_type_requirement}\n\
          Installation\n\
          ------------\n\
          1. Close the game.\n\
          2. Extract this archive into the game root, next to Porsche.exe, so that\n\
             {PACKAGE_ROOT}/{id}/{MANIFEST} exists.\n\
          3. Install {LOADER} into the game root if it is not installed yet.\n\
-         4. Start the game and select the circuit beside the built-in circuits.\n\
+         4. Start the game and select the track beside the built-in tracks.\n\
          \n\
          This package does not modify stock GameData, FEData, locale or save files.\n\
-         Remove the {PACKAGE_ROOT}/{id} folder to uninstall the circuit.\n",
+         Remove the {PACKAGE_ROOT}/{id} folder to uninstall the track.\n",
         name = metadata.name,
     )
 }
@@ -543,7 +561,7 @@ fn crc32(bytes: &[u8]) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::validation::ValidationReport;
 
@@ -607,10 +625,11 @@ mod tests {
             name: name.to_owned(),
             version: Some("2.3".to_owned()),
             author: Some("Circuit Author".to_owned()),
+            track_type: None,
         }
     }
 
-    fn unzip(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    pub(crate) fn unzip(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
         let end = bytes.len() - 22;
         assert_eq!(&bytes[end..end + 4], b"PK\x05\x06");
         let count = u16::from_le_bytes(bytes[end + 10..end + 12].try_into().unwrap()) as usize;
@@ -953,6 +972,7 @@ mod tests {
                 name: "Test Oval".to_owned(),
                 version: Some(String::new()),
                 author: None,
+                track_type: None,
             },
             parent.path(),
             report(),

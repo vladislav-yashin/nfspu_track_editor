@@ -2111,6 +2111,17 @@ pub(crate) mod tests {
         document
     }
 
+    pub(crate) fn enhanced_export_fixture(source: &Path, catalogue: &[u8]) -> Document {
+        let mut document = coastal_fixture(source, catalogue);
+        let edges = 4u32.to_le_bytes();
+        let path = PathBuf::from("GameData/Track/coastal.edg");
+        write_resource(&document.installation, &path, &edges);
+        document.files.edg = Some(path);
+        document.edges =
+            Some(crate::collision_edges::CollisionEdges::parse(edges.to_vec()).unwrap());
+        document
+    }
+
     #[test]
     fn validation_gate_keeps_an_invalid_generated_package_unpublished() {
         let source = tempfile::tempdir().unwrap();
@@ -2161,21 +2172,10 @@ pub(crate) mod tests {
         stock[0x30..0x37].copy_from_slice(b"Coastal");
         let mut catalogue = stock.clone();
         catalogue.extend_from_slice(&stock);
-        let mut document = coastal_fixture(source.path(), &catalogue);
-        // The loader package ships the collision edges, so the export needs one.
-        write_resource(
-            &document.installation,
-            Path::new("GameData/Track/coastal.edg"),
-            &4u32.to_le_bytes(),
-        );
-        document.files.edg = Some(PathBuf::from("GameData/Track/coastal.edg"));
-        document.edges = Some(
-            crate::collision_edges::CollisionEdges::parse(4u32.to_le_bytes().to_vec()).unwrap(),
-        );
+        let document = enhanced_export_fixture(source.path(), &catalogue);
         let metadata = crate::enhanced_export::Metadata {
             name: "Test Oval".to_owned(),
-            version: None,
-            author: None,
+            ..Default::default()
         };
         let exported = document
             .export_enhanced_package(parent.path(), &metadata)
