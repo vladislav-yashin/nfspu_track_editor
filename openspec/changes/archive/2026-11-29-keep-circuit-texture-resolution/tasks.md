@@ -22,7 +22,7 @@
 
 - [x] 4.1 Run `cargo test --locked` and confirm the updated FSH, document, validation, and MCP tests pass.
 - [x] 4.2 Run `cargo build --release --locked` and confirm the release binary builds.
-- [ ] 4.3 Stage a circuit with a 1024×1024 texture and complete a full-lap check in OpenUnleashed using isolated game data. Record the original PC v3.5 result with the full-resolution package.
+- [x] 4.3 Stage a circuit with a 1024×1024 texture and complete a full-lap check in OpenUnleashed using isolated game data. Record the original PC v3.5 result with the full-resolution package. The user confirmed that the full-resolution package worked in manual verification.
 - [x] 4.4 Run `openspec validate keep-circuit-texture-resolution --strict` and confirm the change is valid.
 
 ## Workflow follow-up
