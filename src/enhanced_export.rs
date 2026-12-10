@@ -38,6 +38,7 @@ pub struct Metadata {
     pub version: Option<String>,
     pub author: Option<String>,
     pub track_type: Option<TrackType>,
+    pub accelerate_rendering: Option<bool>,
 }
 
 impl Metadata {
@@ -49,6 +50,7 @@ impl Metadata {
             version: Some("1.0.0".to_owned()),
             author: None,
             track_type: None,
+            accelerate_rendering: None,
         }
     }
 
@@ -81,6 +83,8 @@ struct Manifest {
     author: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     track_type: Option<TrackType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accelerate_rendering: Option<bool>,
     resources: Resources,
 }
 
@@ -256,6 +260,7 @@ fn manifest(id: &str, metadata: &Metadata, staged: &Path) -> Result<Manifest> {
         version: metadata.version().map(str::to_owned),
         author: metadata.author().map(str::to_owned),
         track_type: metadata.track_type,
+        accelerate_rendering: metadata.accelerate_rendering,
         resources: Resources {
             geometry: format!("{id}.crp"),
             textures: format!("{id}.fsh"),
@@ -287,6 +292,11 @@ fn readme(id: &str, metadata: &Metadata) -> String {
     } else {
         ""
     };
+    let acceleration_requirement = if metadata.accelerate_rendering.is_some() {
+        "- A loader build with the `accelerate_rendering` package preference from\n  nfs5_track_loader's accelerate-custom-track-rendering work or a later\n  compatible release.\n"
+    } else {
+        ""
+    };
     format!(
         "{name}\n\
          ============================================================\n\
@@ -299,7 +309,7 @@ fn readme(id: &str, metadata: &Metadata) -> String {
          - A loader build that supports custom track package schema {SCHEMA} and serves\n\
            the racing_line_forward and racing_line_backward resources this package\n\
            declares, next to the geometry, textures, edges and start scenes.\n\
-         {track_type_requirement}\n\
+         {track_type_requirement}{acceleration_requirement}\n\
          Installation\n\
          ------------\n\
          1. Close the game.\n\
@@ -626,6 +636,7 @@ pub(crate) mod tests {
             version: Some("2.3".to_owned()),
             author: Some("Circuit Author".to_owned()),
             track_type: None,
+            accelerate_rendering: None,
         }
     }
 
@@ -762,6 +773,76 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(saved, export.manifest);
+    }
+
+    #[test]
+    fn acceleration_preference_is_serialized_and_documented() {
+        let staged = staged();
+        let parent = tempfile::tempdir().unwrap();
+        for enabled in [true, false] {
+            let mut metadata = metadata("Test Oval");
+            metadata.accelerate_rendering = Some(enabled);
+            let export = export(
+                staged.path(),
+                "test_oval",
+                &metadata,
+                parent.path(),
+                report(),
+            )
+            .unwrap();
+            assert_eq!(export.manifest["accelerate_rendering"], enabled);
+            let entries = unzip(&fs::read(&export.archive).unwrap());
+            let saved: serde_json::Value = serde_json::from_slice(
+                &entries
+                    .iter()
+                    .find(|(name, _)| name == "CustomTracks/test_oval/manifest.json")
+                    .unwrap()
+                    .1,
+            )
+            .unwrap();
+            assert_eq!(saved["accelerate_rendering"], enabled);
+            let readme = std::str::from_utf8(
+                &entries
+                    .iter()
+                    .find(|(name, _)| name == "CustomTracks/test_oval/README.txt")
+                    .unwrap()
+                    .1,
+            )
+            .unwrap();
+            assert!(
+                readme.contains("`accelerate_rendering` package preference"),
+                "{readme}"
+            );
+            assert!(
+                readme.contains("accelerate-custom-track-rendering"),
+                "{readme}"
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_acceleration_preference_keeps_the_manifest_shape() {
+        let staged = staged();
+        let parent = tempfile::tempdir().unwrap();
+        let export = export(
+            staged.path(),
+            "test_oval",
+            &metadata("Test Oval"),
+            parent.path(),
+            report(),
+        )
+        .unwrap();
+        assert!(export.manifest.get("accelerate_rendering").is_none());
+        let entries = unzip(&fs::read(&export.archive).unwrap());
+        let readme = std::str::from_utf8(
+            &entries
+                .iter()
+                .find(|(name, _)| name == "CustomTracks/test_oval/README.txt")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert!(!readme.contains("accelerate_rendering"), "{readme}");
     }
 
     #[test]
@@ -973,6 +1054,7 @@ pub(crate) mod tests {
                 version: Some(String::new()),
                 author: None,
                 track_type: None,
+                accelerate_rendering: None,
             },
             parent.path(),
             report(),

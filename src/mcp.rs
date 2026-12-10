@@ -97,6 +97,9 @@ struct ExportEnhancedRequest {
     /// Optional track type. Omit to keep the loader's default sprint behavior.
     #[serde(default)]
     track_type: Option<crate::enhanced_export::TrackType>,
+    /// Optional accelerated-rendering preference. Omit to keep the loader's enabled default.
+    #[serde(default)]
+    accelerate_rendering: Option<bool>,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -559,6 +562,7 @@ impl EditorTools {
                 version: request.version,
                 author: request.author,
                 track_type: request.track_type,
+                accelerate_rendering: request.accelerate_rendering,
             };
             let exported = doc.export_enhanced_package(&request.staging_directory, &metadata)?;
             let package_path = format!("CustomTracks/{}/", exported.track_id);
@@ -1265,6 +1269,88 @@ mod tests {
             assert_eq!(
                 readme.contains("load-custom-track-type"),
                 track_type.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn enhanced_export_acceleration_through_mcp() {
+        use std::{fs, path::Path};
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::enhanced_export_fixture(source.path(), &[]);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let context = call(
+            2,
+            "tools/call",
+            json!({"name": "get_editor_context", "arguments": {}}),
+        );
+        let context = &context["result"]["structuredContent"];
+        let arguments = json!({
+            "document_id": context["document_id"],
+            "expected_revision": context["revision"],
+            "staging_directory": staging.path(),
+            "name": "Test Track",
+        });
+        let export = |id, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": "export_enhanced_package", "arguments": arguments}),
+            )
+        };
+
+        let mut invalid = arguments.clone();
+        invalid["accelerate_rendering"] = json!("not-a-boolean");
+        let rejected = export(3, invalid);
+        assert!(
+            rejected["error"].is_object() || rejected["result"]["isError"] == true,
+            "{rejected:#}"
+        );
+        assert!(
+            rejected.to_string().contains("not-a-boolean"),
+            "{rejected:#}"
+        );
+        assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
+
+        for (index, preference) in [Some(true), Some(false), None].into_iter().enumerate() {
+            let mut request = arguments.clone();
+            if let Some(preference) = preference {
+                request["accelerate_rendering"] = json!(preference);
+            }
+            let response = export(4 + index as u32, request);
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["code"], "exported", "{response:#}");
+            let archive = Path::new(result["archive"].as_str().unwrap());
+            let entries = crate::enhanced_export::tests::unzip(&fs::read(archive).unwrap());
+            let prefix = result["package_path"].as_str().unwrap();
+            let contents = |name| {
+                &entries
+                    .iter()
+                    .find(|(path, _)| path == &format!("{prefix}{name}"))
+                    .unwrap()
+                    .1
+            };
+            let manifest: serde_json::Value =
+                serde_json::from_slice(contents("manifest.json")).unwrap();
+            assert_eq!(manifest, result["manifest"]);
+            assert_eq!(
+                manifest
+                    .get("accelerate_rendering")
+                    .and_then(|value| value.as_bool()),
+                preference
+            );
+            assert_eq!(
+                manifest.get("accelerate_rendering").is_some(),
+                preference.is_some()
+            );
+            let readme = std::str::from_utf8(contents("README.txt")).unwrap();
+            assert_eq!(
+                readme.contains("accelerate_rendering"),
+                preference.is_some()
             );
         }
     }

@@ -158,6 +158,21 @@ struct EnhancedExportDraft {
     version: String,
     author: String,
     track_type: crate::enhanced_export::TrackType,
+    accelerate_rendering: bool,
+}
+
+impl EnhancedExportDraft {
+    fn new(id: String) -> Self {
+        let metadata = crate::enhanced_export::Metadata::for_id(&id);
+        Self {
+            id,
+            name: metadata.name,
+            version: metadata.version.unwrap_or_default(),
+            author: metadata.author.unwrap_or_default(),
+            track_type: crate::enhanced_export::TrackType::Circuit,
+            accelerate_rendering: true,
+        }
+    }
 }
 
 struct Draft {
@@ -607,14 +622,7 @@ impl Editor {
             if export_enhanced
                 && let Some(id) = track_id.clone()
             {
-                let metadata = crate::enhanced_export::Metadata::for_id(&id);
-                self.enhanced_export = Some(EnhancedExportDraft {
-                    id,
-                    name: metadata.name,
-                    version: metadata.version.unwrap_or_default(),
-                    author: metadata.author.unwrap_or_default(),
-                    track_type: crate::enhanced_export::TrackType::Circuit,
-                });
+                self.enhanced_export = Some(EnhancedExportDraft::new(id));
             }
             if create_circuit
                 && let Some(template) = track_id.as_deref()
@@ -863,12 +871,16 @@ impl Editor {
                         ui.radio_value(&mut draft.track_type, TrackType::Sprint, "Sprint");
                     });
                     ui.end_row();
+                    ui.label("Rendering");
+                    ui.checkbox(&mut draft.accelerate_rendering, "Accelerated rendering");
+                    ui.end_row();
                 });
             let metadata = crate::enhanced_export::Metadata {
                 name: draft.name.clone(),
                 version: Some(draft.version.trim().to_owned()).filter(|value| !value.is_empty()),
                 author: Some(draft.author.trim().to_owned()).filter(|value| !value.is_empty()),
                 track_type: Some(draft.track_type),
+                accelerate_rendering: Some(draft.accelerate_rendering),
             };
             let valid = crate::enhanced_export::validate(&draft.id, &metadata);
             if let Err(error) = &valid {
@@ -878,8 +890,8 @@ impl Editor {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(
-                    "Players need nfs5_custom_tracks.asi with schema 1 and track type support. \
-                     The ZIP includes installation instructions.",
+                    "Players need nfs5_custom_tracks.asi with schema 1, track type and \
+                     acceleration support. The ZIP includes installation instructions.",
                 )
                 .color(palette.muted),
             );
@@ -3104,6 +3116,13 @@ fn parse_fields(fields: &[String; 3]) -> Result<Position> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_enhanced_export_draft_enables_acceleration() {
+        let draft = EnhancedExportDraft::new("test_oval".to_owned());
+        assert_eq!(draft.id, "test_oval");
+        assert!(draft.accelerate_rendering);
+    }
 
     #[test]
     fn selection_tint_follows_the_placement_id_in_objects_mode() {
