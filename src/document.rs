@@ -1029,7 +1029,7 @@ impl Document {
         } else {
             (crp, Default::default())
         };
-        let fsh = self.texture_bytes()?;
+        let fsh = self.texture_bytes(distributable)?;
         self.validate_import_textures(&fsh)?;
         let mut resources = vec![
             (self.files.geometry.clone(), crp),
@@ -1255,7 +1255,7 @@ impl Document {
         crate::crp_export::append_assets(&crp, &self.imports)
     }
 
-    fn texture_bytes(&self) -> Result<Vec<u8>> {
+    fn texture_bytes(&self, enhanced: bool) -> Result<Vec<u8>> {
         let catalog = self
             .textures
             .as_ref()
@@ -1268,7 +1268,11 @@ impl Document {
         });
         let fsh = crate::fsh_export::append_entries(catalog.source(), textures)?;
         let fsh = crate::fsh_export::write(&fsh, &self.current_replacements())?;
-        crate::fsh_export::validate_archive(&fsh)?;
+        if enhanced {
+            crate::fsh_export::validate_enhanced_archive(&fsh)?;
+        } else {
+            crate::fsh_export::validate_archive(&fsh)?;
+        }
         Ok(fsh)
     }
 
@@ -1371,7 +1375,7 @@ impl Document {
                     &self.installation,
                     &self.files.fsh,
                     expected,
-                    self.texture_bytes(),
+                    self.texture_bytes(false),
                 )?;
             }
             Ok(())
@@ -2159,6 +2163,58 @@ pub(crate) mod tests {
                 .to_string_lossy()
                 .starts_with("track-coastal-")
         }));
+    }
+
+    #[test]
+    fn enhanced_export_stages_textures_above_the_native_budget() {
+        use crate::textures::test_support::{catalog_from, large_archive};
+
+        let source = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let mut document = enhanced_export_fixture(source.path(), &[]);
+        let large = large_archive();
+        document.load_textures(catalog_from(large.clone()));
+
+        let error = document.stage_track(parent.path()).unwrap_err();
+        assert!(format!("{error:#}").contains("64 MiB"), "{error:#}");
+
+        let metadata = crate::enhanced_export::Metadata {
+            name: "Test Oval".to_owned(),
+            accelerate_rendering: Some(false),
+            ..Default::default()
+        };
+        let exported = document
+            .export_enhanced_package(parent.path(), &metadata)
+            .unwrap();
+        let entries = crate::enhanced_export::tests::unzip(&fs::read(&exported.archive).unwrap());
+        let contents = |name| {
+            &entries
+                .iter()
+                .find(|(path, _)| path == &format!("CustomTracks/coastal/{name}"))
+                .unwrap()
+                .1
+        };
+        assert_eq!(contents("coastal.fsh"), &large);
+        let readme = std::str::from_utf8(contents("README.txt")).unwrap();
+        assert!(readme.contains("larger than 64 MiB"), "{readme}");
+        assert!(readme.contains("author's responsibility"), "{readme}");
+
+        let mut invalid = crate::textures::test_support::sized_archive(64, 64);
+        invalid[4..8].copy_from_slice(&0u32.to_le_bytes());
+        document.load_textures(catalog_from(invalid));
+        let zips = || {
+            fs::read_dir(parent.path())
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "zip"))
+                .count()
+        };
+        let before = zips();
+        let error = document
+            .export_enhanced_package(parent.path(), &metadata)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("declares"), "{error:#}");
+        assert_eq!(zips(), before);
     }
 
     #[test]

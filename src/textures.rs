@@ -482,6 +482,32 @@ pub mod test_support {
         data
     }
 
+    /// Seventeen 1024×1024 tiles, 68 MiB in total: above the native decoded
+    /// texture budget while staying inside the compatible loader's contract.
+    pub fn large_archive() -> Vec<u8> {
+        use nfs_formats::fsh::block_code;
+        const ENTRIES: usize = 17;
+        const SIDE: usize = 1024;
+        const TILE: usize = 16 + SIDE * SIDE * 4;
+        let first = 16 + 8 * ENTRIES;
+        let mut data = vec![0u8; first + ENTRIES * TILE];
+        let length = data.len() as u32;
+        data[..4].copy_from_slice(b"SHPI");
+        data[4..8].copy_from_slice(&length.to_le_bytes());
+        data[8..12].copy_from_slice(&(ENTRIES as u32).to_le_bytes());
+        data[12..16].copy_from_slice(b"GIMX");
+        for index in 0..ENTRIES {
+            let directory = 16 + index * 8;
+            data[directory..directory + 4].copy_from_slice(format!("t{index:03}").as_bytes());
+            let offset = first + index * TILE;
+            data[directory + 4..directory + 8].copy_from_slice(&(offset as u32).to_le_bytes());
+            data[offset] = block_code::ARGB8888;
+            data[offset + 4..offset + 6].copy_from_slice(&(SIDE as u16).to_le_bytes());
+            data[offset + 6..offset + 8].copy_from_slice(&(SIDE as u16).to_le_bytes());
+        }
+        data
+    }
+
     pub fn catalog_from(source: Vec<u8>) -> TextureCatalog {
         let images = decode_pack_mipped(Path::new("fixture.fsh"), &source).unwrap();
         TextureCatalog::new(

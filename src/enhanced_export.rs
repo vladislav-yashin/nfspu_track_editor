@@ -8,9 +8,11 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, BufWriter, Write},
+    io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
 };
+
+use crate::fsh_export::CIRCUIT_TEXTURE_BUDGET;
 
 const SCHEMA: u32 = 1;
 const MAX_ID_LEN: usize = 19;
@@ -279,7 +281,7 @@ fn manifest(id: &str, metadata: &Metadata, staged: &Path) -> Result<Manifest> {
     })
 }
 
-fn readme(id: &str, metadata: &Metadata) -> String {
+fn readme(id: &str, metadata: &Metadata, large_textures: bool) -> String {
     let mut details = format!("Track ID: {id}\n");
     if let Some(version) = metadata.version() {
         details.push_str(&format!("Version: {version}\n"));
@@ -297,6 +299,20 @@ fn readme(id: &str, metadata: &Metadata) -> String {
     } else {
         ""
     };
+    let large_texture_requirement = if large_textures {
+        "- A loader build with single-archive HD texture support from\n  nfs5_track_loader's prototype-external-track-backend work or a later\n  compatible release. The track texture archive is larger than 64 MiB.\n"
+    } else {
+        ""
+    };
+    let native_texture_note = if large_textures && metadata.accelerate_rendering == Some(false) {
+        "\nNative texture compatibility\n\
+         ----------------------------\n\
+         This package disables accelerated rendering. The loader prepares a native\n\
+         view of large or non-square textures for the original renderer; native\n\
+         texture compatibility is the author's responsibility.\n"
+    } else {
+        ""
+    };
     format!(
         "{name}\n\
          ============================================================\n\
@@ -309,7 +325,7 @@ fn readme(id: &str, metadata: &Metadata) -> String {
          - A loader build that supports custom track package schema {SCHEMA} and serves\n\
            the racing_line_forward and racing_line_backward resources this package\n\
            declares, next to the geometry, textures, edges and start scenes.\n\
-         {track_type_requirement}{acceleration_requirement}\n\
+         {track_type_requirement}{acceleration_requirement}{large_texture_requirement}\n\
          Installation\n\
          ------------\n\
          1. Close the game.\n\
@@ -317,7 +333,7 @@ fn readme(id: &str, metadata: &Metadata) -> String {
             {PACKAGE_ROOT}/{id}/{MANIFEST} exists.\n\
          3. Install {LOADER} into the game root if it is not installed yet.\n\
          4. Start the game and select the track beside the built-in tracks.\n\
-         \n\
+         {native_texture_note}\n\
          This package does not modify stock GameData, FEData, locale or save files.\n\
          Remove the {PACKAGE_ROOT}/{id} folder to uninstall the track.\n",
         name = metadata.name,
@@ -345,13 +361,23 @@ pub fn export(
     let manifest_value =
         serde_json::to_value(&manifest).context("Cannot serialize the package manifest")?;
     let package = format!("{PACKAGE_ROOT}/{id}");
+    let textures_path = staged.join(TRACK_DIR).join(&manifest.resources.textures);
+    let large_textures = fs::metadata(&textures_path)
+        .with_context(|| {
+            format!(
+                "The staged package is missing required resource {}",
+                textures_path.display()
+            )
+        })?
+        .len()
+        > CIRCUIT_TEXTURE_BUDGET;
 
     let temporary =
         tempfile::NamedTempFile::new_in(&parent).context("Cannot create the package archive")?;
     let mut zip = ZipWriter::new(BufWriter::new(temporary.as_file()));
     zip.add(
         &format!("{package}/{README}"),
-        readme(id, metadata).as_bytes(),
+        readme(id, metadata, large_textures).as_bytes(),
     )
     .context("Cannot write the package README")?;
     zip.add(&format!("{package}/{MANIFEST}"), &manifest_bytes)
@@ -369,14 +395,13 @@ pub fn export(
     let optional = manifest.resources.cameras.iter();
     for name in required.into_iter().chain(optional) {
         let path = staged.join(TRACK_DIR).join(name);
-        let bytes = fs::read(&path).with_context(|| {
-            format!(
-                "The staged package is missing required resource {}",
-                path.display()
-            )
-        })?;
-        zip.add(&format!("{package}/{name}"), &bytes)
-            .with_context(|| format!("Cannot add {name} to the package archive"))?;
+        zip.add_file(&format!("{package}/{name}"), &path)
+            .with_context(|| {
+                format!(
+                    "The staged package is missing required resource {}",
+                    path.display()
+                )
+            })?;
     }
     // The engine builds `GameData\Track\racer\work\<stem><0|1>.lsp` at race start
     // and loads it through `FILE_loadpack`. The staged files keep that path; the
@@ -387,14 +412,13 @@ pub fn export(
         (&manifest.resources.racing_line_backward, true),
     ] {
         let path = staged.join(crate::circuit::line_path(id, backwards));
-        let bytes = fs::read(&path).with_context(|| {
-            format!(
-                "The staged package is missing required resource {}",
-                path.display()
-            )
-        })?;
-        zip.add(&format!("{package}/{name}"), &bytes)
-            .with_context(|| format!("Cannot add {name} to the package archive"))?;
+        zip.add_file(&format!("{package}/{name}"), &path)
+            .with_context(|| {
+                format!(
+                    "The staged package is missing required resource {}",
+                    path.display()
+                )
+            })?;
     }
     // The engine loads the backdrop from `GameData\Track\Sky\<stem>.{fsh,bin,txt}`.
     // The staged files keep that layout; the package stores them under the
@@ -410,14 +434,13 @@ pub fn export(
             continue;
         };
         let path = staged.join(crate::circuit::sky_path(id, extension));
-        let bytes = fs::read(&path).with_context(|| {
-            format!(
-                "The staged package is missing required resource {}",
-                path.display()
-            )
-        })?;
-        zip.add(&format!("{package}/{name}"), &bytes)
-            .with_context(|| format!("Cannot add {name} to the package archive"))?;
+        zip.add_file(&format!("{package}/{name}"), &path)
+            .with_context(|| {
+                format!(
+                    "The staged package is missing required resource {}",
+                    path.display()
+                )
+            })?;
     }
     let mut writer = zip.finish().context("Cannot finish the package archive")?;
     writer.flush().context("Cannot flush the package archive")?;
@@ -462,6 +485,63 @@ impl<W: Write> ZipWriter<W> {
     }
 
     fn add(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        let size =
+            u32::try_from(data.len()).context("A package file exceeds the ZIP size limit")?;
+        self.start_entry(name, size, crc32(data))?;
+        self.writer.write_all(data)?;
+        Ok(())
+    }
+
+    /// Add a file without holding it in memory. The first pass computes the
+    /// CRC and the second copies the bytes, both through a fixed-size buffer.
+    fn add_file(&mut self, name: &str, path: &Path) -> Result<()> {
+        let mut file =
+            fs::File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
+        let length = file
+            .metadata()
+            .with_context(|| format!("Cannot read {}", path.display()))?
+            .len();
+        let size = u32::try_from(length).context("A package file exceeds the ZIP size limit")?;
+        let mut buffer = [0u8; 64 * 1024];
+        let mut state = !0_u32;
+        let mut total = 0u64;
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            state = crc32_update(state, &buffer[..read]);
+            total += read as u64;
+        }
+        ensure!(
+            total == length,
+            "The package file changed while it was being read: {}",
+            path.display()
+        );
+        let crc = !state;
+        let mut file =
+            fs::File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
+        self.start_entry(name, size, crc)?;
+        let mut state = !0_u32;
+        let mut total = 0u64;
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            state = crc32_update(state, &buffer[..read]);
+            self.writer.write_all(&buffer[..read])?;
+            total += read as u64;
+        }
+        ensure!(
+            total == length && !state == crc,
+            "The package file changed while it was being read: {}",
+            path.display()
+        );
+        Ok(())
+    }
+
+    fn start_entry(&mut self, name: &str, size: u32, crc: u32) -> Result<()> {
         ensure!(
             self.entries.len() < usize::from(u16::MAX),
             "The package has too many files for a ZIP archive"
@@ -470,11 +550,13 @@ impl<W: Write> ZipWriter<W> {
             name.len() <= usize::from(u16::MAX),
             "The package file name is too long: {name}"
         );
-        let size =
-            u32::try_from(data.len()).context("A package file exceeds the ZIP size limit")?;
-        let crc = crc32(data);
         let offset = self.offset;
         let name = name.as_bytes();
+        let next = offset
+            .checked_add(30)
+            .and_then(|value| value.checked_add(u32::try_from(name.len()).ok()?))
+            .and_then(|value| value.checked_add(size))
+            .context("The package archive exceeds the ZIP size limit")?;
 
         self.write_u32(0x0403_4b50)?;
         self.write_u16(20)?;
@@ -488,7 +570,6 @@ impl<W: Write> ZipWriter<W> {
         self.write_u16(u16::try_from(name.len())?)?;
         self.write_u16(0)?;
         self.writer.write_all(name)?;
-        self.writer.write_all(data)?;
 
         self.entries.push(CentralEntry {
             name: name.to_vec(),
@@ -496,11 +577,7 @@ impl<W: Write> ZipWriter<W> {
             size,
             offset,
         });
-        self.offset = offset
-            .checked_add(30)
-            .and_then(|value| value.checked_add(u32::try_from(name.len()).ok()?))
-            .and_then(|value| value.checked_add(size))
-            .context("The package archive exceeds the ZIP size limit")?;
+        self.offset = next;
         Ok(())
     }
 
@@ -555,19 +632,35 @@ impl<W: Write> ZipWriter<W> {
     }
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = !0_u32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut index = 0;
+    while index < 256 {
+        let mut crc = index as u32;
+        let mut bit = 0;
+        while bit < 8 {
             crc = if crc & 1 != 0 {
                 (crc >> 1) ^ 0xEDB8_8320
             } else {
                 crc >> 1
             };
+            bit += 1;
         }
+        table[index] = crc;
+        index += 1;
     }
-    !crc
+    table
+};
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &byte in bytes {
+        crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    !crc32_update(!0, bytes)
 }
 
 #[cfg(test)]

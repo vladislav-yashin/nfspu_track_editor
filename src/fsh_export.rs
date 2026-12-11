@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use nfs_formats::{
-    fsh::{Fsh, FshBlock, FshEntry, block_code},
+    fsh::{Fsh, FshBlock, FshEntry, PixelFormat, block_code},
     refpack::maybe_decompress,
 };
 use std::{collections::BTreeMap, ops::Range};
@@ -11,6 +11,12 @@ pub(crate) const MAX_BLOCK_SIZE: u64 = 0xFF_FFFF;
 pub(crate) const MAX_FSH_DIMENSION: u32 = 2048;
 pub(crate) const CIRCUIT_TEXTURE_COMFORT_DIMENSION: u32 = 256;
 pub(crate) const CIRCUIT_TEXTURE_BUDGET: u64 = 64 * 1024 * 1024;
+/// Largest track texture archive the compatible loader accepts.
+pub(crate) const ENHANCED_MAX_ARCHIVE_SIZE: u64 = 1024 * 1024 * 1024;
+/// Largest number of FSH entries the compatible loader accepts.
+pub(crate) const ENHANCED_MAX_TEXTURES: usize = 8192;
+/// Largest texture side the compatible loader converts to a native view.
+pub(crate) const ENHANCED_MAX_DIMENSION: u32 = 4096;
 
 /// Check the hard resource limits shared by saving and staging.
 pub fn validate_archive(source: &[u8]) -> Result<()> {
@@ -43,6 +49,123 @@ pub fn validate_archive(source: &[u8]) -> Result<()> {
         );
         check_image_block_size(width, height, levels)
             .with_context(|| format!("Texture {}", entry.name))?;
+    }
+    Ok(())
+}
+
+/// Check the compatible loader's archive contract without applying the native
+/// decoded-texture budget.
+///
+/// The loader reads the SHPI directory directly, serves the original archive to
+/// the accelerated renderer and builds a bounded native view for the game. Its
+/// contract is the file size, entry count, tile placement and per-tile image
+/// format. The FSH format's own image-block limit still applies because an
+/// image block that carries attachments stores its length in 24 bits.
+pub fn validate_enhanced_archive(source: &[u8]) -> Result<()> {
+    let bytes = maybe_decompress(source)?;
+    let length = bytes.len() as u64;
+    ensure!(length >= 16, "FSH archive is too small");
+    ensure!(
+        length <= ENHANCED_MAX_ARCHIVE_SIZE,
+        "Track texture archive is {} MiB; the loader limit is {} MiB",
+        length.div_ceil(1024 * 1024),
+        ENHANCED_MAX_ARCHIVE_SIZE / (1024 * 1024)
+    );
+    ensure!(
+        bytes.get(..4) == Some(b"SHPI"),
+        "Track texture archive is not an SHPI file"
+    );
+    let declared = u32::from_le_bytes(bytes[4..8].try_into()?);
+    ensure!(
+        u64::from(declared) == length,
+        "FSH declares {declared} bytes but the archive is {length} bytes"
+    );
+    let count = u32::from_le_bytes(bytes[8..12].try_into()?) as usize;
+    ensure!(
+        (1..=ENHANCED_MAX_TEXTURES).contains(&count),
+        "FSH has {count} textures; the loader supports 1-{ENHANCED_MAX_TEXTURES}"
+    );
+    let directory_end = 16 + count * 8;
+    ensure!(
+        directory_end <= bytes.len(),
+        "FSH directory exceeds the archive"
+    );
+    let archive = Fsh::parse(&bytes).context("Cannot parse FSH archive")?;
+
+    let mut offsets = Vec::with_capacity(archive.entries.len());
+    for entry in &archive.entries {
+        let offset = entry.offset as usize;
+        ensure!(
+            offset >= directory_end,
+            "Texture {} overlaps the FSH directory",
+            entry.name
+        );
+        offsets.push(offset);
+    }
+    offsets.sort_unstable();
+    for pair in offsets.windows(2) {
+        // Duplicate offsets are directory aliases, which the editor preserves;
+        // a shorter gap means two payloads share a tile.
+        ensure!(
+            pair[1] == pair[0] || pair[1] - pair[0] >= 16,
+            "FSH textures overlap"
+        );
+    }
+    ensure!(
+        bytes
+            .len()
+            .saturating_sub(*offsets.last().unwrap_or(&directory_end))
+            >= 16,
+        "FSH textures overlap"
+    );
+
+    for entry in &archive.entries {
+        let image = entry
+            .blocks
+            .first()
+            .context("FSH entry has no image block")?;
+        let (width, height) = (u32::from(image.width), u32::from(image.height));
+        ensure!(
+            width > 0 && height > 0,
+            "Texture {} is {width}×{height}",
+            entry.name
+        );
+        ensure!(
+            width.max(height) <= ENHANCED_MAX_DIMENSION,
+            "Texture {} is {width}×{height}; the loader limit is {ENHANCED_MAX_DIMENSION} pixels",
+            entry.name
+        );
+        let levels = image.mip_levels();
+        ensure!(
+            levels <= width.max(height).ilog2() + 1,
+            "Texture {} has {levels} mip levels; {width}×{height} supports at most {}",
+            entry.name,
+            width.max(height).ilog2() + 1
+        );
+        check_image_block_size(width, height, levels)
+            .with_context(|| format!("Texture {}", entry.name))?;
+        if image.is_compressed() {
+            continue;
+        }
+        let bpp =
+            PixelFormat::from_code(image.format_code()).map_or(4, PixelFormat::bytes_per_pixel);
+        let mut chain = 16u64;
+        let (mut w, mut h) = (width, height);
+        for _ in 0..levels {
+            chain += u64::from(w) * u64::from(h) * bpp as u64;
+            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        }
+        let offset = entry.offset as usize;
+        let end = offsets
+            .iter()
+            .copied()
+            .find(|&next| next > offset)
+            .unwrap_or(bytes.len());
+        ensure!(
+            u64::try_from(end - offset)? >= chain,
+            "Texture {} mip chain extends past its tile",
+            entry.name
+        );
     }
     Ok(())
 }
@@ -355,6 +478,51 @@ mod tests {
     fn preflight_accepts_full_resolution_textures() {
         let archive = archive_headers(&[(b"1024", 1024, 1024, 9)]);
         validate_archive(&archive).unwrap();
+    }
+
+    #[test]
+    fn enhanced_preflight_accepts_archives_above_the_native_budget() {
+        let archive = large_archive();
+        let error = validate_archive(&archive).unwrap_err().to_string();
+        assert!(error.contains("64 MiB"), "{error}");
+        validate_enhanced_archive(&archive).unwrap();
+    }
+
+    #[test]
+    fn enhanced_preflight_rejects_loader_contract_violations() {
+        let mut declared = sized_archive(64, 64);
+        declared[4..8].copy_from_slice(&1u32.to_le_bytes());
+        let error = validate_enhanced_archive(&declared)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("declares"), "{error}");
+
+        let error = validate_enhanced_archive(&archive_headers(&[(b"wide", 4097, 1, 0)]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("4096"), "{error}");
+
+        let error = validate_enhanced_archive(&archive_headers(&[(b"mips", 4, 4, 1)]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("mip chain"), "{error}");
+
+        let mut overlapping = archive_headers(&[(b"aaaa", 1, 1, 0), (b"bbbb", 1, 1, 0)]);
+        let first = u32::from_le_bytes(overlapping[20..24].try_into().unwrap());
+        overlapping[28..32].copy_from_slice(&(first + 8).to_le_bytes());
+        let error = validate_enhanced_archive(&overlapping)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("overlap"), "{error}");
+
+        let mut too_many = b"SHPI".to_vec();
+        too_many.extend(16u32.to_le_bytes());
+        too_many.extend(8193u32.to_le_bytes());
+        too_many.extend(b"GIMX");
+        let error = validate_enhanced_archive(&too_many)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("8192"), "{error}");
     }
 
     fn archive_headers(entries: &[(&[u8; 4], u16, u16, u16)]) -> Vec<u8> {

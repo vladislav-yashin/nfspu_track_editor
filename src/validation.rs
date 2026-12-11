@@ -12,8 +12,8 @@ use crate::{
     },
     collision_edges::{CollisionEdges, EffectiveEdge},
     fsh_export::{
-        CIRCUIT_TEXTURE_BUDGET, CIRCUIT_TEXTURE_COMFORT_DIMENSION, MAX_BLOCK_SIZE,
-        MAX_FSH_DIMENSION,
+        CIRCUIT_TEXTURE_BUDGET, CIRCUIT_TEXTURE_COMFORT_DIMENSION, ENHANCED_MAX_DIMENSION,
+        MAX_BLOCK_SIZE, MAX_FSH_DIMENSION,
     },
 };
 use anyhow::{Context, Result};
@@ -678,7 +678,10 @@ fn check_resources(builder: &mut Builder, root: &Path, id: &str, scope: Resource
     }
     let fsh_path = track_dir.join(format!("{id}.fsh"));
     match fs::read(root.join(&fsh_path)) {
-        Ok(bytes) => check_fsh(builder, &fsh_path, &bytes),
+        Ok(bytes) => match scope {
+            ResourceScope::Distributable => check_fsh_enhanced(builder, &fsh_path, &bytes),
+            _ => check_fsh(builder, &fsh_path, &bytes),
+        },
         Err(error) => builder.push(
             Diagnostic::error(
                 "missing_resource",
@@ -932,6 +935,17 @@ fn check_crp_counts(builder: &mut Builder, resource: &str, articles: usize, mate
 }
 
 fn check_fsh(builder: &mut Builder, path: &Path, bytes: &[u8]) {
+    check_fsh_with_limits(builder, path, bytes, false);
+}
+
+/// Check a texture archive the Enhanced package ships. The loader reads the
+/// original archive and builds its own bounded native view, so the native
+/// decoded-texture budget does not apply; the loader's dimension limit does.
+fn check_fsh_enhanced(builder: &mut Builder, path: &Path, bytes: &[u8]) {
+    check_fsh_with_limits(builder, path, bytes, true);
+}
+
+fn check_fsh_with_limits(builder: &mut Builder, path: &Path, bytes: &[u8], enhanced: bool) {
     let resource = path.display().to_string();
     let bytes = match maybe_decompress(bytes) {
         Ok(bytes) => bytes,
@@ -959,6 +973,11 @@ fn check_fsh(builder: &mut Builder, path: &Path, bytes: &[u8]) {
             return;
         }
     };
+    let dimension_limit = if enhanced {
+        ENHANCED_MAX_DIMENSION
+    } else {
+        MAX_FSH_DIMENSION
+    };
     let mut budget = 0u64;
     for entry in &fsh.entries {
         let Some(block) = entry.blocks.first() else {
@@ -968,19 +987,19 @@ fn check_fsh(builder: &mut Builder, path: &Path, bytes: &[u8]) {
         if width == 0 || height == 0 {
             continue;
         }
-        if width.max(height) > MAX_FSH_DIMENSION {
+        if width.max(height) > dimension_limit {
             builder.push(
                 Diagnostic::error(
                     "fsh_dimension_limit",
                     format!(
-                        "Texture {} is {width}×{height}; the limit is {MAX_FSH_DIMENSION} pixels",
+                        "Texture {} is {width}×{height}; the limit is {dimension_limit} pixels",
                         entry.name,
                     ),
                 )
                 .resource(resource.clone())
                 .object(entry.name.clone())
                 .measured(width.max(height) as f32)
-                .expected(MAX_FSH_DIMENSION as f32),
+                .expected(dimension_limit as f32),
             );
         }
         if width.max(height) > CIRCUIT_TEXTURE_COMFORT_DIMENSION {
@@ -1018,7 +1037,7 @@ fn check_fsh(builder: &mut Builder, path: &Path, bytes: &[u8]) {
             );
         }
     }
-    if budget > CIRCUIT_TEXTURE_BUDGET {
+    if !enhanced && budget > CIRCUIT_TEXTURE_BUDGET {
         builder.push(
             Diagnostic::error(
                 "texture_budget",

@@ -1356,6 +1356,56 @@ mod tests {
     }
 
     #[test]
+    fn large_texture_export_through_mcp() {
+        use std::{fs, path::Path};
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut document = crate::document::tests::enhanced_export_fixture(source.path(), &[]);
+        let large = crate::textures::test_support::large_archive();
+        document.load_textures(crate::textures::test_support::catalog_from(large.clone()));
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect_with_timeout(&endpoint, Duration::from_secs(60));
+        let context = call(
+            2,
+            "tools/call",
+            json!({"name": "get_editor_context", "arguments": {}}),
+        );
+        let context = &context["result"]["structuredContent"];
+        let response = call(
+            3,
+            "tools/call",
+            json!({
+                "name": "export_enhanced_package",
+                "arguments": {
+                    "document_id": context["document_id"],
+                    "expected_revision": context["revision"],
+                    "staging_directory": staging.path(),
+                    "name": "Test Track",
+                    "accelerate_rendering": false
+                }
+            }),
+        );
+        let result = &response["result"]["structuredContent"];
+        assert_eq!(result["code"], "exported", "{response:#}");
+        let archive = Path::new(result["archive"].as_str().unwrap());
+        let entries = crate::enhanced_export::tests::unzip(&fs::read(archive).unwrap());
+        let prefix = result["package_path"].as_str().unwrap();
+        let contents = |name| {
+            &entries
+                .iter()
+                .find(|(path, _)| path == &format!("{prefix}{name}"))
+                .unwrap()
+                .1
+        };
+        assert_eq!(contents("coastal.fsh"), &large);
+        let readme = std::str::from_utf8(contents("README.txt")).unwrap();
+        assert!(readme.contains("larger than 64 MiB"), "{readme}");
+        assert!(readme.contains("author's responsibility"), "{readme}");
+    }
+
+    #[test]
     fn collision_edge_batch_is_atomic_over_mcp() {
         use crate::collision_edges::CollisionEdges;
         let mut document = crate::textures::test_support::document(std::path::Path::new(""));
