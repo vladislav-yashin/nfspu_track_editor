@@ -288,6 +288,12 @@ impl Document {
         })
     }
 
+    /// Replaces the loaded object and track-geometry data in place.
+    ///
+    /// This does not bump the revision or record history. Callers must not
+    /// mutate a document that may still be cached elsewhere through this
+    /// method without a revision bump: the MCP geometry cache keys its
+    /// snapshots by document ID and revision.
     pub fn load_objects(
         &mut self,
         objects: Vec<Object>,
@@ -297,6 +303,15 @@ impl Document {
         self.objects = objects;
         self.object_scene = object_scene;
         self.track_geometry = track_geometry;
+    }
+
+    /// Effective geometry bytes and the authored route for a read-only
+    /// projection. Pending gameplay and object edits are included without
+    /// touching the document state.
+    pub(crate) fn geometry_read_snapshot(
+        &self,
+    ) -> Result<(Vec<u8>, Option<Arc<crate::circuit::Circuit>>)> {
+        Ok((self.gameplay_geometry_bytes()?, self.generated_circuit()?))
     }
 
     pub fn load_assets(&mut self, assets: Vec<LibraryAsset>) {
