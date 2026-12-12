@@ -3,7 +3,9 @@ use crate::{
     circuit_gameplay::{Direction, GameplayError, PrimitiveSurfaceAssignment, SurfaceAssignment},
     collision_edges::{self, EdgeEditError, EdgeReplacement, EffectiveEdge},
     collision_probe::CarBox,
-    document::{Document, EditConflict, MoveRequest, ObjectEdit, Position},
+    document::{
+        Document, EditConflict, HistoryAction, HistoryResult, MoveRequest, ObjectEdit, Position,
+    },
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     textures::MAX_PNG_BYTES,
 };
@@ -22,6 +24,7 @@ use rmcp::{
     ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig},
+    service::RequestContext,
     tool, tool_handler, tool_router,
     transport::streamable_http_server::{
         StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
@@ -38,16 +41,129 @@ use tokio::runtime::{Builder, Runtime};
 
 pub type SharedDocument = Arc<Mutex<Option<Document>>>;
 type PendingOpen = Arc<Mutex<Option<OpenCircuit>>>;
+type PendingHistory = Arc<Mutex<Option<HistoryCommand>>>;
+pub(crate) type HistoryCancellation = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub struct OpenCircuit {
     pub package: PathBuf,
     pub result: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
 }
 
+#[derive(Debug)]
+pub(crate) struct HistoryCancelled;
+
+impl std::fmt::Display for HistoryCancelled {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The history change was cancelled before the editor applied it")
+    }
+}
+
+impl std::error::Error for HistoryCancelled {}
+
+pub struct HistoryCommand {
+    action: HistoryAction,
+    document_id: String,
+    expected_revision: u64,
+    result: tokio::sync::oneshot::Sender<Result<HistoryResult>>,
+    cancelled: HistoryCancellation,
+    identity: Arc<()>,
+}
+
+impl HistoryCommand {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        (self.cancelled)() || self.result.is_closed()
+    }
+
+    pub(crate) fn execute(&self, document: &SharedDocument) -> Result<HistoryResult> {
+        let mut active = document.lock().expect("editor state");
+        ensure!(!self.is_cancelled(), HistoryCancelled);
+        let document = active.as_mut().ok_or(EditConflict)?;
+        document.history_from_mcp(self.action, &self.document_id, self.expected_revision)
+    }
+
+    pub(crate) fn respond(self, result: Result<HistoryResult>) {
+        let _ = self.result.send(result);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn history_command_for_test(
+    action: HistoryAction,
+    document_id: String,
+    expected_revision: u64,
+    cancelled: HistoryCancellation,
+) -> (
+    HistoryCommand,
+    tokio::sync::oneshot::Receiver<Result<HistoryResult>>,
+) {
+    let (result, receive) = tokio::sync::oneshot::channel();
+    (
+        HistoryCommand {
+            action,
+            document_id,
+            expected_revision,
+            result,
+            cancelled,
+            identity: Arc::new(()),
+        },
+        receive,
+    )
+}
+
+async fn dispatch_history(
+    pending: PendingHistory,
+    ui: egui::Context,
+    command: HistoryCommand,
+    receive: tokio::sync::oneshot::Receiver<Result<HistoryResult>>,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> CallToolResult {
+    let identity = command.identity.clone();
+    {
+        let mut queued = pending.lock().expect("editor state");
+        if queued.as_ref().is_some_and(HistoryCommand::is_cancelled) {
+            *queued = None;
+        }
+        if queued.is_some() {
+            return CallToolResult::structured_error(json!({
+                "code": "editor_busy",
+                "message": "Another history change is queued. Read the editor context before retrying.",
+            }));
+        }
+        *queued = Some(command);
+    }
+    ui.request_repaint();
+    let received = tokio::select! {
+        received = receive => Some(received),
+        _ = cancelled => None,
+    };
+    match received {
+        Some(Ok(Ok(result))) => CallToolResult::structured(json!(result)),
+        Some(Ok(Err(error))) => history_error(error),
+        Some(Err(error)) => CallToolResult::structured_error(json!({
+            "code": "history_unavailable",
+            "message": format!("Editor stopped handling the history change: {error}"),
+        })),
+        None => {
+            let mut queued = pending.lock().expect("editor state");
+            if queued
+                .as_ref()
+                .is_some_and(|queued| Arc::ptr_eq(&queued.identity, &identity))
+            {
+                *queued = None;
+            }
+            CallToolResult::structured_error(json!({
+                "code": "cancelled",
+                "message": "The history change was cancelled before the editor applied it. Read the editor context before retrying.",
+            }))
+        }
+    }
+}
+
 #[derive(Clone)]
 struct EditorTools {
     document: SharedDocument,
     pending_open: PendingOpen,
+    pending_history: PendingHistory,
     ui: egui::Context,
     tool_router: ToolRouter<Self>,
 }
@@ -67,6 +183,13 @@ struct GenerateCircuitRequest {
 #[schemars(crate = "rmcp::schemars")]
 struct OpenCircuitRequest {
     package: PathBuf,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct HistoryTarget {
+    document_id: String,
+    expected_revision: u64,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -311,6 +434,19 @@ fn texture_error(error: anyhow::Error, code: &str) -> CallToolResult {
     }))
 }
 
+fn history_error(error: anyhow::Error) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": if error.is::<EditConflict>() {
+            "conflict"
+        } else if error.is::<HistoryCancelled>() {
+            "cancelled"
+        } else {
+            "history_unavailable"
+        },
+        "message": error.to_string(),
+    }))
+}
+
 fn gameplay_error(error: anyhow::Error, code: &str) -> CallToolResult {
     if let Some(failed) = error.downcast_ref::<crate::validation::ValidationFailed>() {
         return CallToolResult::structured_error(json!({
@@ -459,6 +595,31 @@ impl EditorTools {
                 "message": error.to_string(),
             })),
         }
+    }
+
+    async fn request_history(
+        &self,
+        action: HistoryAction,
+        target: HistoryTarget,
+        context: RequestContext<rmcp::RoleServer>,
+    ) -> CallToolResult {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let token = context.ct.clone();
+        dispatch_history(
+            self.pending_history.clone(),
+            self.ui.clone(),
+            HistoryCommand {
+                action,
+                document_id: target.document_id,
+                expected_revision: target.expected_revision,
+                result: send,
+                cancelled: Arc::new(move || token.is_cancelled()),
+                identity: Arc::new(()),
+            },
+            receive,
+            context.ct.cancelled(),
+        )
+        .await
     }
 }
 
@@ -792,6 +953,30 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "Undo the latest edit in the same history as the toolbar. Pass the current document ID and revision. An empty Undo stack succeeds with changed=false; a stale target returns conflict."
+    )]
+    async fn undo(
+        &self,
+        context: RequestContext<rmcp::RoleServer>,
+        Parameters(target): Parameters<HistoryTarget>,
+    ) -> CallToolResult {
+        self.request_history(HistoryAction::Undo, target, context)
+            .await
+    }
+
+    #[tool(
+        description = "Redo the latest undone edit in the same history as the toolbar. Pass the current document ID and revision. An empty Redo stack succeeds with changed=false; a stale target returns conflict."
+    )]
+    async fn redo(
+        &self,
+        context: RequestContext<rmcp::RoleServer>,
+        Parameters(target): Parameters<HistoryTarget>,
+    ) -> CallToolResult {
+        self.request_history(HistoryAction::Redo, target, context)
+            .await
+    }
+
+    #[tool(
         description = "Move the selected camera using the document ID, revision, and camera ID from get_editor_context."
     )]
     fn move_camera(&self, Parameters(request): Parameters<MoveRequest>) -> CallToolResult {
@@ -1118,6 +1303,7 @@ pub struct Endpoint {
     pub port: u16,
     runtime: Option<Runtime>,
     pending_open: PendingOpen,
+    pending_history: PendingHistory,
 }
 
 impl Endpoint {
@@ -1140,12 +1326,15 @@ impl Endpoint {
             .enforce_origin_validation()
             .with_json_response(true);
         let pending_open: PendingOpen = Default::default();
+        let pending_history: PendingHistory = Default::default();
         let requests = pending_open.clone();
+        let history = pending_history.clone();
         let service = StreamableHttpService::new(
             move || {
                 Ok(EditorTools {
                     document: document.clone(),
                     pending_open: requests.clone(),
+                    pending_history: history.clone(),
                     ui: ui.clone(),
                     tool_router: EditorTools::tool_router(),
                 })
@@ -1170,11 +1359,26 @@ impl Endpoint {
             port: address.port(),
             runtime: Some(runtime),
             pending_open,
+            pending_history,
         })
     }
 
     pub fn take_open_request(&self) -> Option<OpenCircuit> {
         self.pending_open.lock().expect("editor state").take()
+    }
+
+    pub(crate) fn take_history_request(&self) -> Option<HistoryCommand> {
+        self.pending_history.lock().expect("editor state").take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_history_for_test(&self, command: HistoryCommand) {
+        *self.pending_history.lock().expect("editor state") = Some(command);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_history(&self) -> bool {
+        self.pending_history.lock().expect("editor state").is_some()
     }
 }
 
@@ -1817,13 +2021,661 @@ mod tests {
         let tools = EditorTools {
             document: Default::default(),
             pending_open: Default::default(),
+            pending_history: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
         };
         assert_eq!(
             tools.get_editor_context().structured_content.unwrap(),
-            json!({ "document_id": null, "track_id": null, "revision": null, "selected_camera": null }),
+            json!({
+                "document_id": null,
+                "track_id": null,
+                "revision": null,
+                "can_undo": false,
+                "can_redo": false,
+                "selected_camera": null
+            }),
         );
+    }
+
+    fn run_history_requests(
+        endpoint: Arc<Endpoint>,
+        document: SharedDocument,
+        count: usize,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            for _ in 0..count {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let request = loop {
+                    if let Some(request) = endpoint.take_history_request() {
+                        break request;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "Timed out waiting for a queued history request"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                };
+                if request.is_cancelled() {
+                    continue;
+                }
+                let result = request.execute(&document);
+                request.respond(result);
+            }
+        })
+    }
+
+    #[test]
+    fn history_tools_dispatch_over_http_and_reject_stale_targets() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 3);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(context["revision"], 1);
+        assert_eq!(context["can_undo"], true);
+        assert_eq!(context["can_redo"], false);
+        let target = json!({
+            "document_id": context["document_id"],
+            "expected_revision": context["revision"],
+        });
+
+        let undone = tool(3, "undo", target.clone());
+        assert_ne!(undone["isError"], true, "{undone:#}");
+        assert_eq!(
+            undone["structuredContent"],
+            json!({
+                "document_id": context["document_id"],
+                "revision": 2,
+                "changed": true,
+                "can_undo": false,
+                "can_redo": true,
+            })
+        );
+
+        let stale = tool(4, "undo", target);
+        assert_eq!(stale["structuredContent"]["code"], "conflict", "{stale:#}");
+        let after_stale = tool(5, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(after_stale["revision"], 2);
+        assert_eq!(after_stale["can_undo"], false);
+        assert_eq!(after_stale["can_redo"], true);
+
+        let redone = tool(
+            6,
+            "redo",
+            json!({
+                "document_id": after_stale["document_id"],
+                "expected_revision": after_stale["revision"],
+            }),
+        );
+        assert_ne!(redone["isError"], true, "{redone:#}");
+        assert_eq!(
+            redone["structuredContent"],
+            json!({
+                "document_id": context["document_id"],
+                "revision": 3,
+                "changed": true,
+                "can_undo": true,
+                "can_redo": false,
+            })
+        );
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn history_tools_share_interleaved_manual_and_remote_edits_over_http() {
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let original = document.object(0).unwrap().transform;
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 9);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let history = |id, name, target| {
+            let response = tool(id, name, target);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(context["revision"], 0);
+        assert_eq!(context["can_undo"], false);
+        assert_eq!(context["can_redo"], false);
+        let target = |revision| {
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": revision,
+            })
+        };
+        let boundary = json!({
+            "document_id": context["document_id"],
+            "revision": 0,
+            "changed": false,
+            "can_undo": false,
+            "can_redo": false,
+        });
+        assert_eq!(history(3, "undo", target(0)), boundary);
+        assert_eq!(history(4, "redo", target(0)), boundary);
+
+        {
+            let mut active = shared.lock().unwrap();
+            let document = active.as_mut().unwrap();
+            document
+                .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+                .unwrap();
+            assert!(document.has_unsaved_changes());
+        }
+        let manual = tool(5, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(manual["revision"], 1);
+        assert_eq!(manual["can_undo"], true);
+        assert_eq!(manual["can_redo"], false);
+        let moved = tool(
+            6,
+            "move_object",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 1,
+                "object_id": 0,
+                "position": [7.0, 8.0, 9.0],
+            }),
+        )["structuredContent"]
+            .clone();
+        assert_eq!(moved["revision"], 2, "{moved:#}");
+        assert_eq!(moved["object"]["position"], json!([7.0, 8.0, 9.0]));
+
+        let undone = history(7, "undo", target(2));
+        assert_eq!(
+            undone,
+            json!({
+                "document_id": context["document_id"],
+                "revision": 3,
+                "changed": true,
+                "can_undo": true,
+                "can_redo": true,
+            })
+        );
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(
+                document.object(0).unwrap().transform.position,
+                [4.0, 5.0, 6.0]
+            );
+            assert!(document.has_unsaved_changes());
+        }
+        let redone = history(8, "redo", target(3));
+        assert_eq!(redone["revision"], 4);
+        assert_eq!(redone["changed"], true);
+        assert_eq!(redone["can_undo"], true);
+        assert_eq!(redone["can_redo"], false);
+        assert_eq!(history(9, "undo", target(4))["revision"], 5);
+
+        {
+            let mut active = shared.lock().unwrap();
+            let document = active.as_mut().unwrap();
+            document
+                .edit_object(0, ObjectEdit::Move([9.0, 8.0, 7.0]))
+                .unwrap();
+        }
+        let branch = tool(10, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(branch["revision"], 6);
+        assert_eq!(branch["can_undo"], true);
+        assert_eq!(branch["can_redo"], false);
+        assert_eq!(
+            history(11, "redo", target(6)),
+            json!({
+                "document_id": context["document_id"],
+                "revision": 6,
+                "changed": false,
+                "can_undo": true,
+                "can_redo": false,
+            })
+        );
+        {
+            let active = shared.lock().unwrap();
+            assert_eq!(
+                active
+                    .as_ref()
+                    .unwrap()
+                    .object(0)
+                    .unwrap()
+                    .transform
+                    .position,
+                [9.0, 8.0, 7.0]
+            );
+        }
+
+        assert_eq!(history(12, "undo", target(6))["revision"], 7);
+        let emptied = history(13, "undo", target(7));
+        assert_eq!(
+            emptied,
+            json!({
+                "document_id": context["document_id"],
+                "revision": 8,
+                "changed": true,
+                "can_undo": false,
+                "can_redo": true,
+            })
+        );
+        let empty = history(14, "undo", target(8));
+        assert_eq!(
+            empty,
+            json!({
+                "document_id": context["document_id"],
+                "revision": 8,
+                "changed": false,
+                "can_undo": false,
+                "can_redo": true,
+            })
+        );
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.object(0).unwrap().transform, original);
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.revision(), 8);
+        assert!(!document.can_undo());
+        assert!(document.can_redo());
+        drop(active);
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn split_import_is_restored_by_remote_redo_over_http() {
+        use crate::{
+            document::{tests::minimal_crp, track_fixture},
+            object_import::tests::large_fixture,
+        };
+        use nfs_formats::scn::Scene;
+        use std::fs;
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let path = staging.path().join("split.glb");
+        fs::write(&path, large_fixture(6, 16_000)).unwrap();
+        let scene = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nFirst";
+        let mut document = Document::new(
+            source.path().to_owned(),
+            track_fixture(),
+            scene.as_bytes().to_vec(),
+            &Scene::parse(scene).unwrap(),
+        )
+        .unwrap();
+        document.load_objects(Vec::new(), Some(Vec::new()), minimal_crp());
+        document.load_textures(crate::textures::test_support::catalog());
+
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 1);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(context["revision"], 0);
+        assert_eq!(context["can_undo"], false);
+        let imported = tool(
+            3,
+            "import_object_path",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "glb_path": path,
+                "position": [12, 4, 9],
+                "rotation_degrees": [0, 90, 0],
+                "split": {"max_groups": 2},
+            }),
+        )["structuredContent"]
+            .clone();
+        assert_eq!(imported["revision"], 1, "{imported:#}");
+        assert_eq!(
+            imported["split_plan"]["groups"].as_array().unwrap().len(),
+            2
+        );
+        let tags: Vec<u32> = serde_json::from_value(imported["asset_tags"].clone()).unwrap();
+        let ids: Vec<usize> = serde_json::from_value(imported["placement_ids"].clone()).unwrap();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(ids.len(), 2);
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.imports().len(), 2);
+            assert_eq!(document.objects().count(), 2);
+            assert_eq!(document.objects().count(), ids.len());
+            assert!(
+                ids.iter()
+                    .all(|&id| !document.object_textures(id).unwrap().is_empty())
+            );
+            assert!(document.has_unsaved_changes());
+        }
+
+        {
+            let mut active = shared.lock().unwrap();
+            let document = active.as_mut().unwrap();
+            document.undo();
+            assert_eq!(document.revision(), 2);
+            assert!(document.imports().is_empty());
+            assert_eq!(document.objects().count(), 0);
+            assert!(!document.has_unsaved_changes());
+        }
+        let redone = tool(
+            4,
+            "redo",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 2,
+            }),
+        );
+        assert_ne!(redone["isError"], true, "{redone:#}");
+        assert_eq!(
+            redone["structuredContent"],
+            json!({
+                "document_id": context["document_id"],
+                "revision": 3,
+                "changed": true,
+                "can_undo": true,
+                "can_redo": false,
+            })
+        );
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.imports().len(), 2);
+        assert_eq!(document.objects().count(), 2);
+        assert!(
+            ids.iter()
+                .all(|&id| !document.object_textures(id).unwrap().is_empty())
+        );
+        assert_eq!(document.revision(), 3);
+        assert!(document.has_unsaved_changes());
+        drop(active);
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn queued_history_request_rejects_document_replacement_over_http() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let caller = {
+            let host = host.clone();
+            let session = session.clone();
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {
+                            "name": "undo",
+                            "arguments": {
+                                "document_id": document_id,
+                                "expected_revision": 1,
+                            },
+                        },
+                    }),
+                    Duration::from_secs(5),
+                )
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !endpoint.has_pending_history() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for a queued history request"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let mut replacement = crate::textures::test_support::document(std::path::Path::new(""));
+        replacement
+            .edit_object(0, ObjectEdit::Move([9.0, 8.0, 7.0]))
+            .unwrap();
+        let replacement_id = Document::context(Some(&replacement)).document_id.unwrap();
+        *shared.lock().unwrap() = Some(replacement);
+        let queued = endpoint.take_history_request().unwrap();
+        let result = queued.execute(&shared);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.is::<EditConflict>())
+        );
+        queued.respond(result);
+
+        let (_, reply) = caller.join().unwrap().unwrap();
+        assert_eq!(
+            reply["result"]["structuredContent"]["code"], "conflict",
+            "{reply:#}"
+        );
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(
+            Document::context(Some(document)).document_id,
+            Some(replacement_id)
+        );
+        assert_eq!(document.revision(), 1);
+        assert!(document.can_undo());
+        assert!(!document.can_redo());
+        assert_eq!(
+            document.object(0).unwrap().transform.position,
+            [9.0, 8.0, 7.0]
+        );
+        assert!(document.has_unsaved_changes());
+    }
+
+    #[test]
+    fn history_execution_rechecks_cancellation_after_acquiring_the_document_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (command, _receive) = history_command_for_test(HistoryAction::Undo, document_id, 1, {
+            let cancelled = cancelled.clone();
+            Arc::new(move || cancelled.load(Ordering::SeqCst))
+        });
+        let locked = shared.lock().expect("editor state");
+        let (started_send, started) = std::sync::mpsc::channel();
+        let executing = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                started_send.send(()).unwrap();
+                command.execute(&shared)
+            })
+        };
+        started.recv().unwrap();
+        cancelled.store(true, Ordering::SeqCst);
+        drop(locked);
+
+        let error = executing.join().unwrap().unwrap_err();
+        assert!(error.is::<HistoryCancelled>(), "{error:#}");
+        let active = shared.lock().expect("editor state");
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.revision(), 1);
+        assert!(document.can_undo());
+        assert!(!document.can_redo());
+    }
+
+    #[test]
+    fn history_execution_rechecks_a_closed_receiver_after_acquiring_the_document_lock() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let (command, receive) =
+            history_command_for_test(HistoryAction::Undo, document_id, 1, Arc::new(|| false));
+        let locked = shared.lock().expect("editor state");
+        let (started_send, started) = std::sync::mpsc::channel();
+        let executing = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                started_send.send(()).unwrap();
+                command.execute(&shared)
+            })
+        };
+        started.recv().unwrap();
+        drop(receive);
+        drop(locked);
+
+        let error = executing.join().unwrap().unwrap_err();
+        assert!(error.is::<HistoryCancelled>(), "{error:#}");
+        let active = shared.lock().expect("editor state");
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.revision(), 1);
+        assert!(document.can_undo());
+        assert!(!document.can_redo());
+    }
+
+    #[test]
+    fn cancelled_history_request_frees_the_queue_without_dropping_the_handler() {
+        let pending: PendingHistory = Default::default();
+        let (command, receive) = history_command_for_test(
+            HistoryAction::Undo,
+            "document".to_owned(),
+            0,
+            Arc::new(|| false),
+        );
+        let (cancel_send, cancel_receive) = tokio::sync::oneshot::channel::<()>();
+        let dispatched = {
+            let pending = pending.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(dispatch_history(
+                    pending,
+                    Default::default(),
+                    command,
+                    receive,
+                    async {
+                        let _ = cancel_receive.await;
+                    },
+                ))
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let queued = pending.lock().expect("editor state");
+            if let Some(queued) = queued.as_ref() {
+                assert!(!queued.result.is_closed());
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for a queued history request"
+            );
+            drop(queued);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cancel_send.send(()).unwrap();
+        let result = dispatched.join().unwrap();
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["code"],
+            "cancelled",
+            "{result:#?}"
+        );
+        assert!(pending.lock().expect("editor state").is_none());
+    }
+
+    #[test]
+    fn cancellation_notification_discards_a_queued_history_request() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let caller = {
+            let host = host.clone();
+            let session = session.clone();
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {
+                            "name": "undo",
+                            "arguments": {
+                                "document_id": document_id,
+                                "expected_revision": 1,
+                            },
+                        },
+                    }),
+                    Duration::from_secs(2),
+                )
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !endpoint.has_pending_history() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for a queued history request"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        send_http(
+            &host,
+            &session,
+            json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": { "requestId": 3, "reason": "test cancellation" },
+            }),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while endpoint.has_pending_history() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Cancelled history request was not discarded"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let _ = caller.join().unwrap();
+        let active = shared.lock().expect("editor state");
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.revision(), 1);
+        assert!(document.can_undo());
+        assert!(!document.can_redo());
     }
 
     fn connect(
@@ -1832,70 +2684,81 @@ mod tests {
         connect_with_timeout(endpoint, Duration::from_secs(5))
     }
 
-    fn connect_with_timeout(
-        endpoint: &Endpoint,
+    fn send_http(
+        host: &str,
+        session: &str,
+        request: serde_json::Value,
         timeout: Duration,
-    ) -> impl Fn(u32, &str, serde_json::Value) -> serde_json::Value + '_ {
+    ) -> std::io::Result<(String, serde_json::Value)> {
+        let mut stream = TcpStream::connect(host)?;
+        stream.set_read_timeout(Some(timeout))?;
+        let body = request.to_string();
+        let length = body.len();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n{session}Connection: close\r\n\r\n{body}"
+        )?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply)?;
+        let (headers, body) = reply
+            .split_once("\r\n\r\n")
+            .ok_or_else(|| std::io::Error::other("Malformed HTTP response"))?;
+        if !(headers.starts_with("HTTP/1.1 200 ") || headers.starts_with("HTTP/1.1 202 ")) {
+            return Err(std::io::Error::other(reply));
+        }
+        let mut bytes = Vec::new();
+        let mut chunks = body;
+        if headers
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
+        {
+            loop {
+                let (size, chunk) = chunks.split_once("\r\n").unwrap();
+                let size = usize::from_str_radix(size, 16).unwrap();
+                if size == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&chunk.as_bytes()[..size]);
+                chunks = &chunk[size + 2..];
+            }
+        } else {
+            bytes.extend_from_slice(body.as_bytes());
+        }
+        let data = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else if headers
+            .lines()
+            .any(|line| line.starts_with("content-type: text/event-stream"))
+        {
+            let events = std::str::from_utf8(&bytes).unwrap();
+            events
+                .lines()
+                .filter_map(|line| line.strip_prefix("data:"))
+                .find_map(|event| serde_json::from_str(event).ok())
+                .unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+        };
+        Ok((headers.to_owned(), data))
+    }
+
+    fn open_session(endpoint: &Endpoint, timeout: Duration) -> (String, String) {
         let host = endpoint
             .url
             .trim_start_matches("http://")
-            .trim_end_matches("/mcp");
-        let send = move |session: &str, request: serde_json::Value| {
-            let mut stream = TcpStream::connect(host).unwrap();
-            stream.set_read_timeout(Some(timeout)).unwrap();
-            let body = request.to_string();
-            let length = body.len();
-            write!(stream, "POST /mcp HTTP/1.1\r\nHost: {host}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {length}\r\n{session}Connection: close\r\n\r\n{body}").unwrap();
-            let mut reply = String::new();
-            stream.read_to_string(&mut reply).unwrap();
-            let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
-            assert!(
-                headers.starts_with("HTTP/1.1 200 ") || headers.starts_with("HTTP/1.1 202 "),
-                "{reply}"
-            );
-            let mut bytes = Vec::new();
-            let mut chunks = body;
-            if headers
-                .lines()
-                .any(|line| line.eq_ignore_ascii_case("transfer-encoding: chunked"))
-            {
-                loop {
-                    let (size, chunk) = chunks.split_once("\r\n").unwrap();
-                    let size = usize::from_str_radix(size, 16).unwrap();
-                    if size == 0 {
-                        break;
-                    }
-                    bytes.extend_from_slice(&chunk.as_bytes()[..size]);
-                    chunks = &chunk[size + 2..];
-                }
-            } else {
-                bytes.extend_from_slice(body.as_bytes());
-            }
-            let data = if bytes.is_empty() {
-                serde_json::Value::Null
-            } else if headers
-                .lines()
-                .any(|line| line.starts_with("content-type: text/event-stream"))
-            {
-                let events = std::str::from_utf8(&bytes).unwrap();
-                events
-                    .lines()
-                    .filter_map(|line| line.strip_prefix("data:"))
-                    .find_map(|event| serde_json::from_str(event).ok())
-                    .unwrap()
-            } else {
-                serde_json::from_slice(&bytes).unwrap()
-            };
-            (headers.to_owned(), data)
-        };
-        let (headers, initialized) = send(
+            .trim_end_matches("/mcp")
+            .to_owned();
+        let (headers, initialized) = send_http(
+            &host,
             "",
             json!({
                 "jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": { "protocolVersion": "2025-11-25", "capabilities": {},
                             "clientInfo": { "name": "test", "version": "1" } }
             }),
-        );
+            timeout,
+        )
+        .unwrap();
         let session_id = headers
             .lines()
             .filter_map(|line| line.split_once(':'))
@@ -1906,15 +2769,29 @@ mod tests {
         let version = initialized["result"]["protocolVersion"].as_str().unwrap();
         let session =
             format!("Mcp-Session-Id: {session_id}\r\nMcp-Protocol-Version: {version}\r\n");
-        send(
+        send_http(
+            &host,
             &session,
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-        );
+            timeout,
+        )
+        .unwrap();
+        (host, session)
+    }
+
+    fn connect_with_timeout(
+        endpoint: &Endpoint,
+        timeout: Duration,
+    ) -> impl Fn(u32, &str, serde_json::Value) -> serde_json::Value + '_ {
+        let (host, session) = open_session(endpoint, timeout);
         move |id, method, params| {
-            send(
+            send_http(
+                &host,
                 &session,
                 json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}),
+                timeout,
             )
+            .unwrap()
             .1
         }
     }
