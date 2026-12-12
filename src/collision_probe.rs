@@ -6,10 +6,8 @@ use crate::{
 use anyhow::Result;
 use glam::{Vec2, Vec3};
 use nfs_formats::crp::{Base, BundleKind, Crp, tags};
-#[cfg(test)]
-use nfs_physics::collision::Triangle;
 use nfs_physics::{
-    collision::{PatchSource, TriangleGrid},
+    collision::{PatchSource, Triangle, TriangleGrid},
     track_tree::{TrackTree, TreeItem},
     walls::{Wall, WallSet},
 };
@@ -301,7 +299,6 @@ impl Collision {
 /// repeated snap still selects the same patch without admitting ground that is
 /// genuinely above the object. Non-finite patch heights are ignored so a
 /// degenerate triangle cannot outrank valid drivable geometry.
-#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub(crate) struct GroundHit {
     pub flags: u32,
@@ -311,7 +308,6 @@ pub(crate) struct GroundHit {
     pub primitive_id: Option<usize>,
 }
 
-#[cfg(test)]
 pub(crate) fn ground_hit(grid: &TriangleGrid, pivot: Vec3) -> Option<GroundHit> {
     fn source(triangle: &Triangle) -> (usize, usize) {
         triangle.source.map_or((usize::MAX, usize::MAX), |source| {

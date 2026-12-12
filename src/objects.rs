@@ -60,7 +60,6 @@ impl ObjectScale {
         }
     }
 
-    #[cfg(test)]
     pub fn from_multiplier(scale: Vec3) -> std::result::Result<Self, ScaleError> {
         validate_scale(scale)?;
         let percent = scale * 100.0;
@@ -288,7 +287,6 @@ impl Object {
     ///
     /// The copy is written as a new SCN record, so it keeps the source basis
     /// and scale without retaining or duplicating the original record bytes.
-    #[cfg(test)]
     pub(crate) fn duplicate_placement(&self, id: usize, offset: Position) -> Self {
         let transform = Transform {
             position: [

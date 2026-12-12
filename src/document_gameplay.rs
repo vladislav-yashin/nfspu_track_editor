@@ -366,7 +366,7 @@ impl Document {
         crp_export::rotate_circuit_slices(geometry, from, to, slices.len())
     }
 
-    fn active_collision(&self) -> Result<(TrackAssets, TriangleGrid)> {
+    pub(super) fn active_collision(&self) -> Result<(TrackAssets, TriangleGrid)> {
         if self.track_geometry.is_empty() {
             return Err(GameplayError::new(
                 "no_collision_data",
