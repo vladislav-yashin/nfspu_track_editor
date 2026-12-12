@@ -157,7 +157,7 @@ pub struct Gameplay {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backward_line: Option<Vec<Position>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    barriers: Option<Barriers>,
+    pub(crate) barriers: Option<Barriers>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) left_barrier_gaps: Vec<SectionRange>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

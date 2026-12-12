@@ -700,7 +700,6 @@ fn load_collision(input: &PackageInput<'_>) -> Result<TriangleGrid> {
 #[derive(Clone, Copy)]
 struct RouteSample {
     section: usize,
-    #[cfg(test)]
     fraction: f32,
     center: Vec3,
     up: Vec3,
@@ -729,7 +728,6 @@ fn route_samples(slices: &[Slice]) -> Vec<RouteSample> {
             let current = slices[section];
             samples.push(RouteSample {
                 section,
-                #[cfg(test)]
                 fraction: t,
                 center: current.center.lerp(next.center, t),
                 up: current.up.lerp(next.up, t).normalize_or_zero(),
@@ -1534,7 +1532,6 @@ fn check_visual(builder: &mut Builder, slices: &[Slice], visual: &[VisualTriangl
 /// Uses the same baked articles as package validation, sampling across the
 /// proposed ribbon as well as along it. A route update cannot assume that
 /// unchanged imported scenery will cover a widened or moved collision road.
-#[cfg(test)]
 pub(crate) fn check_rebuilt_visual_road(slices: &[Slice], geometry: &[u8]) -> Result<()> {
     use crate::circuit_gameplay::{GameplayError, road_triangles};
     let visual = visual_triangles(geometry).map_err(|error| {

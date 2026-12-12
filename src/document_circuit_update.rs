@@ -1,11 +1,23 @@
-use super::Document;
+use super::{Document, Edit, gameplay::GameplayEdits};
 use crate::{
     circuit::Circuit,
-    circuit_gameplay::{Gameplay, GameplayError},
-    collision_edges::{HEADER_SIZE, RECORD_SIZE},
-    crp_export, validation,
+    circuit_gameplay::{Direction, Gameplay, GameplayError},
+    collision_edges::{CollisionEdges, HEADER_SIZE, RECORD_SIZE},
+    crp_export,
+    objects::{MeshKey, Object, read_crp},
+    track_geometry, validation,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use nfs_assets::track::{TrackGeometry, render_states};
+use nfs_formats::{
+    crp::{Crp, Material},
+    refpack::maybe_decompress,
+};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+};
 
 /// Whether the caller explicitly supplied replacement ranges, including empty
 /// ranges. An inherited range cannot be carried across a slice-count change.
@@ -31,16 +43,257 @@ pub struct PreparedCircuitUpdate {
     pub edges: Vec<u8>,
 }
 
+pub(crate) struct CircuitRoad {
+    pub(super) route: Arc<Circuit>,
+    geometry: Vec<u8>,
+    pub(super) generated: BTreeSet<usize>,
+    pub(crate) original_generated: BTreeSet<usize>,
+    pub(crate) display: TrackGeometry,
+    pub(crate) materials: Vec<(Material, bool)>,
+}
+
+pub(super) struct RoadState {
+    road: Option<Arc<CircuitRoad>>,
+    objects: Vec<Object>,
+    edges: CollisionEdges,
+    gameplay: Arc<GameplayEdits>,
+    selected_object: Option<usize>,
+    selected_edge: Option<usize>,
+}
+
+pub(crate) struct PreparedUpdate {
+    replacement: Option<(Arc<CircuitRoad>, Vec<Object>, CollisionEdges)>,
+    summary: CircuitUpdateSummary,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CircuitUpdateSummary {
+    track_id: String,
+    slice_count: usize,
+    direction: Direction,
+    use_imported_road: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CircuitUpdateResult {
+    document_id: String,
+    revision: u64,
+    pub(crate) changed: bool,
+    #[serde(flatten)]
+    summary: CircuitUpdateSummary,
+}
+
 impl Document {
+    pub(super) fn road_geometry_source(&self) -> &[u8] {
+        self.circuit_road
+            .as_ref()
+            .map_or(&self.track_geometry, |road| &road.geometry)
+    }
+
+    pub(crate) fn circuit_render_state(&self) -> (u64, Option<&CircuitRoad>) {
+        (self.circuit_road_generation, self.circuit_road.as_deref())
+    }
+
+    pub(crate) fn prepare_circuit_replacement(
+        &self,
+        route: Circuit,
+        gameplay: impl FnOnce(&Gameplay) -> CircuitUpdateGameplay,
+    ) -> Result<PreparedUpdate> {
+        let baseline = self.circuit_update_baseline()?;
+        let current = self.gameplay.route.as_deref().unwrap_or(&baseline);
+        let prepared =
+            self.preflight_circuit_update(route, Some(gameplay(&current.gameplay)), current)?;
+        let (route, slice_count, replacement) = if let Some(prepared) = prepared {
+            let slice_count = prepared.slice_count;
+            let edges =
+                CollisionEdges::parse(prepared.edges).context("Cannot read the regenerated EDG")?;
+            let (road, objects) = self.prepare_road_objects(prepared.route, prepared.geometry)?;
+            (
+                Arc::clone(&road.route),
+                slice_count,
+                Some((Arc::new(road), objects, edges)),
+            )
+        } else {
+            (Arc::new(current.clone()), current.slices()?.len(), None)
+        };
+        Ok(PreparedUpdate {
+            replacement,
+            summary: CircuitUpdateSummary {
+                track_id: route.id.clone(),
+                slice_count,
+                direction: route.gameplay.direction.unwrap_or_default(),
+                use_imported_road: route.use_imported_road,
+            },
+        })
+    }
+
+    pub(crate) fn commit_circuit_replacement(
+        &mut self,
+        prepared: PreparedUpdate,
+    ) -> CircuitUpdateResult {
+        let changed = prepared.replacement.is_some();
+        if let Some((road, objects, edges)) = prepared.replacement {
+            let previous_edges = self.edges.as_ref().expect("Preflight requires an EDG");
+            let mut gameplay = (*self.gameplay).clone();
+            gameplay.route = Some(Arc::clone(&road.route));
+            let selected_object = self
+                .selected_object_id
+                .filter(|&id| objects.get(id).is_some_and(|object| !object.deleted));
+            let selected_edge = self
+                .selected_edge
+                .filter(|_| !Self::edges_differ(Some(previous_edges), Some(&edges)));
+            let mut before_objects = self.objects.clone();
+            before_objects.extend(objects[before_objects.len()..].iter().cloned().map(
+                |mut object| {
+                    object.source = MeshKey::Retired;
+                    object.deleted = true;
+                    object
+                },
+            ));
+            self.commit(Edit::CircuitRoad {
+                before: Box::new(RoadState {
+                    road: self.circuit_road.clone(),
+                    objects: before_objects,
+                    edges: previous_edges.clone(),
+                    gameplay: Arc::clone(&self.gameplay),
+                    selected_object: self.selected_object_id,
+                    selected_edge: self.selected_edge,
+                }),
+                after: Box::new(RoadState {
+                    road: Some(road),
+                    objects,
+                    edges,
+                    gameplay: Arc::new(gameplay),
+                    selected_object,
+                    selected_edge,
+                }),
+            });
+        }
+        CircuitUpdateResult {
+            document_id: self.id.to_string(),
+            revision: self.revision,
+            changed,
+            summary: prepared.summary,
+        }
+    }
+
+    pub(super) fn apply_circuit_road(&mut self, state: &RoadState) {
+        self.circuit_road.clone_from(&state.road);
+        // Later undone creations/imports keep their reserved slots for Redo.
+        let existing = self.objects.len().min(state.objects.len());
+        self.objects[..existing].clone_from_slice(&state.objects[..existing]);
+        self.objects.extend_from_slice(&state.objects[existing..]);
+        self.edges = Some(state.edges.clone());
+        self.gameplay.clone_from(&state.gameplay);
+        self.selected_object_id = state.selected_object;
+        self.selected_edge = state.selected_edge;
+        self.circuit_road_generation += 1;
+    }
+
+    fn prepare_road_objects(
+        &self,
+        route: Circuit,
+        geometry: Vec<u8>,
+    ) -> Result<(CircuitRoad, Vec<Object>)> {
+        let old_bytes = maybe_decompress(self.road_geometry_source())?;
+        let old = Crp::parse(&old_bytes)?;
+        let old_generated = generated_articles(&old, &old_bytes)?;
+        let crp = Crp::parse(&geometry)?;
+        let generated = generated_articles(&crp, &geometry)?;
+        let mut display = TrackGeometry::default();
+        let mut skipped = 0;
+        for (&index, article) in &generated {
+            if article
+                .primitives
+                .iter()
+                .any(|primitive| primitive.flags & crate::circuit::ROAD_DRAW_FLAGS != 0)
+            {
+                display
+                    .world
+                    .push(track_geometry::decode_article(article, index, &mut skipped));
+            }
+        }
+        let mut rebuilt_objects = Vec::new();
+        read_crp(&crp, &geometry, &display, &mut rebuilt_objects)?;
+
+        let mut objects = self.objects.clone();
+        let object_ids: BTreeMap<_, _> = objects
+            .iter()
+            .filter_map(|object| match object.source {
+                MeshKey::Crp(article) => Some((article, object.id)),
+                _ => None,
+            })
+            .collect();
+        let mut reusable = BTreeMap::<_, VecDeque<_>>::new();
+        // Generated runs with the same name are ordered by their section range.
+        // Use that order rather than the CRP slot, which may now contain a
+        // different run or another article type.
+        for (&article_id, article) in &old_generated {
+            if let Some(&id) = object_ids.get(&article_id) {
+                reusable
+                    .entry(article.name.as_str())
+                    .or_default()
+                    .push_back(id);
+                objects[id].source = MeshKey::Retired;
+                objects[id].deleted = true;
+            }
+        }
+        for mut object in rebuilt_objects {
+            if let Some(id) = reusable
+                .get_mut(object.name.as_str())
+                .and_then(VecDeque::pop_front)
+            {
+                object.id = id;
+                objects[id] = object;
+            } else {
+                object.id = objects.len();
+                objects.push(object);
+            }
+        }
+        let methods = crp.render_methods(&geometry).unwrap_or_default();
+        let materials = crp
+            .materials(&geometry)?
+            .into_iter()
+            .map(|material| {
+                let blend = render_states(&methods, &material)
+                    .map_or(material.render_method != "Opaque", |states| states[1] == 2);
+                (material, blend)
+            })
+            .collect();
+        let generated = generated.into_keys().collect();
+        let original_generated = self.circuit_road.as_ref().map_or_else(
+            || old_generated.into_keys().collect(),
+            |road| road.original_generated.clone(),
+        );
+        Ok((
+            CircuitRoad {
+                route: Arc::new(route),
+                geometry,
+                generated,
+                original_generated,
+                display,
+                materials,
+            },
+            objects,
+        ))
+    }
+
     /// Prepares a detached update, without modifying the document or any files.
     /// Only the shape is taken from `route`. Gameplay defaults to the current
     /// authored settings; callers with explicit gameplay changes pass those
     /// separately.
-    pub fn preflight_circuit_update(
+    #[cfg(test)]
+    fn preflight_fixture(
         &self,
-        mut route: Circuit,
+        route: Circuit,
         gameplay: Option<CircuitUpdateGameplay>,
     ) -> Result<Option<PreparedCircuitUpdate>> {
+        let baseline = self.circuit_update_baseline()?;
+        let current = self.gameplay.route.as_deref().unwrap_or(&baseline);
+        self.preflight_circuit_update(route, gameplay, current)
+    }
+
+    fn circuit_update_baseline(&self) -> Result<Circuit> {
         let marker_path = self.files.marker();
         let marker_error = |detail: &str| {
             GameplayError::new(
@@ -56,7 +309,15 @@ impl Document {
             baseline.id == self.files.id,
             marker_error("track ID does not match the active document")
         );
-        let current = self.gameplay.route.as_deref().unwrap_or(&baseline);
+        Ok(baseline)
+    }
+
+    fn preflight_circuit_update(
+        &self,
+        mut route: Circuit,
+        gameplay: Option<CircuitUpdateGameplay>,
+        current: &Circuit,
+    ) -> Result<Option<PreparedCircuitUpdate>> {
         route.id.clone_from(&current.id);
         route.use_imported_road = current.use_imported_road;
         let replacements = if let Some(gameplay) = gameplay {
@@ -66,9 +327,12 @@ impl Document {
             route.gameplay.clone_from(&current.gameplay);
             IndexedReplacements::default()
         };
-        let current_slices = current
-            .slices()
-            .map_err(|error| marker_error(&format!("invalid current route ({error:#})")))?;
+        let current_slices = current.slices().map_err(|error| {
+            GameplayError::new(
+                "invalid_circuit_marker",
+                format!("Invalid current route: {error:#}"),
+            )
+        })?;
         let slices = route.slices().map_err(|error| {
             GameplayError::new(
                 "invalid_circuit_route",
@@ -81,12 +345,17 @@ impl Document {
             current_slices.len() != slices.len(),
             replacements,
         )?;
+        let previous = current.gameplay.prepare(&current_slices).map_err(|error| {
+            GameplayError::new(
+                "invalid_circuit_marker",
+                format!("Invalid current gameplay: {error:#}"),
+            )
+        })?;
         if current_slices == slices && current.gameplay == route.gameplay {
             return Ok(None);
         }
 
         let road = route.prepare_road_for_slices(slices)?;
-        let previous = current.gameplay.prepare(&current_slices)?;
         self.check_regenerated_edges(&previous.edges)?;
         let geometry_error = |error: anyhow::Error| {
             GameplayError::new(
@@ -108,11 +377,12 @@ impl Document {
                 .0
         };
         let geometry = crp_export::replace_circuit_road(
-            &self.track_geometry,
+            self.road_geometry_source(),
             &rebuilt,
             &current_slices,
             &self.objects,
             &self.gameplay.installed_surfaces,
+            route.use_imported_road,
         )
         .map_err(|error| {
             if error.is::<GameplayError>() {
@@ -125,7 +395,9 @@ impl Document {
             let visual_error = |error: anyhow::Error| {
                 GameplayError::new(
                     "circuit_visual_road",
-                    format!("Cannot verify placed visual road articles: {error:#}"),
+                    format!(
+                        "Cannot verify placed visual road articles: {error:#}. An imported-road starter circuit must have a GLB visual road imported and placed before the route can be replaced."
+                    ),
                 )
             };
             let effective = crp_export::write(&geometry, &self.objects).map_err(visual_error)?;
@@ -172,6 +444,20 @@ impl Document {
         }
         Ok(())
     }
+}
+
+fn generated_articles(
+    crp: &Crp,
+    bytes: &[u8],
+) -> Result<BTreeMap<usize, nfs_formats::crp::ArticleGeometry>> {
+    let mut generated = BTreeMap::new();
+    for (id, article) in crp.articles(bytes)?.iter().enumerate() {
+        let geometry = crp.article_geometry(bytes, article)?;
+        if crp_export::is_generated_article(&geometry) {
+            generated.insert(id, geometry);
+        }
+    }
+    Ok(generated)
 }
 
 fn preserve_indexed(
@@ -237,7 +523,7 @@ fn preserve_indexed(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         circuit::tests::{oval, raw_road_geometry},
@@ -261,8 +547,58 @@ mod tests {
             .0
     }
 
-    fn document(root: &Path, route: &Circuit) -> Document {
+    pub(crate) fn document(root: &Path, route: &Circuit) -> Document {
         document_with_geometry(root, route, generated_geometry(route))
+    }
+
+    pub(crate) fn http_fixture(root: &Path, route: &Circuit) -> (Document, usize) {
+        let mut document = document(root, route);
+        let track = root.join("GameData/Track");
+        let texture = crate::textures::test_support::archive();
+        for (suffix, bytes) in [
+            (".crp", document.track_geometry.as_slice()),
+            (".fsh", texture.as_slice()),
+            (".env", texture.as_slice()),
+            (".map", b""),
+        ] {
+            fs::write(track.join(format!("{}{suffix}", route.id)), bytes).unwrap();
+        }
+        let tag = u32::from_le_bytes(*b"PROP");
+        document.load_assets(vec![LibraryAsset {
+            tag,
+            name: "Unrelated placement".to_owned(),
+            fourcc: "PROP".to_owned(),
+        }]);
+        let placement = document
+            .create_object(tag, [15.0, 0.0, 30.0], [0.0; 3])
+            .unwrap()
+            .object
+            .unwrap()
+            .id;
+        (document, placement)
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub(crate) struct ProbeBytes {
+        pub(crate) geometry: Vec<u8>,
+        pub(crate) edges: Vec<u8>,
+        pub(crate) lines: [Vec<u8>; 2],
+        pub(crate) scene: Vec<u8>,
+    }
+
+    pub(crate) fn probe_bytes(document: &Document) -> ProbeBytes {
+        ProbeBytes {
+            geometry: document.gameplay_geometry_bytes().unwrap(),
+            edges: document.edges.as_ref().unwrap().serialize().unwrap(),
+            lines: document
+                .generated_circuit()
+                .unwrap()
+                .unwrap()
+                .prepare_gameplay()
+                .unwrap()
+                .lines,
+            scene: document.scene_bytes().unwrap(),
+        }
     }
 
     fn document_with_geometry(root: &Path, route: &Circuit, geometry: Vec<u8>) -> Document {
@@ -287,7 +623,7 @@ mod tests {
         document
     }
 
-    fn resized(route: &Circuit) -> Circuit {
+    pub(crate) fn resized(route: &Circuit) -> Circuit {
         let mut route = route.clone();
         for point in &mut route.centerline {
             point[0] *= 1.3;
@@ -299,7 +635,7 @@ mod tests {
     fn reject(document: &Document, route: Circuit, code: &str) -> anyhow::Error {
         let revision = document.revision();
         let error = document
-            .preflight_circuit_update(route, None)
+            .preflight_fixture(route, None)
             .err()
             .expect("update must be rejected");
         assert_eq!(
@@ -343,12 +679,7 @@ mod tests {
             }
             let mut widened = original.clone();
             widened.width = Some(18.0);
-            assert!(
-                document
-                    .preflight_circuit_update(widened, None)
-                    .unwrap()
-                    .is_some()
-            );
+            assert!(document.preflight_fixture(widened, None).unwrap().is_some());
             document.set_racing_line(direction, None).unwrap();
         }
     }
@@ -376,10 +707,7 @@ mod tests {
         let current = document.generated_circuit().unwrap().unwrap();
         let mut widened = (*current).clone();
         widened.width = Some(18.0);
-        let prepared = document
-            .preflight_circuit_update(widened, None)
-            .unwrap()
-            .unwrap();
+        let prepared = document.preflight_fixture(widened, None).unwrap().unwrap();
         assert_eq!(prepared.route.gameplay.surfaces, [assignment]);
         assert_eq!(
             prepared.route.gameplay.left_barrier_gaps,
@@ -401,14 +729,14 @@ mod tests {
             },
         };
         let error = document
-            .preflight_circuit_update(proposed.clone(), Some(replacements))
+            .preflight_fixture(proposed.clone(), Some(replacements))
             .err()
             .unwrap();
         assert!(error.to_string().contains("left_barrier_gaps"));
         effective.left_barrier_gaps.clear();
         effective.surfaces.push(assignment);
         let prepared = document
-            .preflight_circuit_update(
+            .preflight_fixture(
                 proposed,
                 Some(CircuitUpdateGameplay {
                     effective,
@@ -514,7 +842,7 @@ mod tests {
             [(&original, &grown), (&grown, &original)].map(|(current, proposed)| {
                 let document = document(root.path(), current);
                 let prepared = document
-                    .preflight_circuit_update(proposed.clone(), None)
+                    .preflight_fixture(proposed.clone(), None)
                     .unwrap()
                     .unwrap();
                 assert_eq!(prepared.edges, proposed.prepare_gameplay().unwrap().edges);
@@ -584,7 +912,7 @@ mod tests {
 
     /// Fixture with the generated ribbon duplicated as one placeable mesh per
     /// road article. The instances can be positioned independently of collision.
-    fn visual_fixture(road: &[u8]) -> (Vec<u8>, Vec<LibraryAsset>) {
+    fn visual_fixture(road: &[u8], visual: &[u8]) -> (Vec<u8>, Vec<LibraryAsset>) {
         let crp = Crp::parse(road).unwrap();
         let articles = crp.articles(road).unwrap();
         let mut runs: Vec<_> = articles
@@ -592,8 +920,9 @@ mod tests {
             .map(|article| copy_parts(&crp, road, &article.parts).unwrap())
             .collect();
         let mut assets = Vec::new();
-        for (index, article) in articles.iter().enumerate() {
-            let geometry = crp.article_geometry(road, article).unwrap();
+        let visual_crp = Crp::parse(visual).unwrap();
+        for (index, article) in visual_crp.articles(visual).unwrap().iter().enumerate() {
+            let geometry = visual_crp.article_geometry(visual, article).unwrap();
             let name = format!("Authored ribbon {index}");
             let fourcc = format!("I{index:03}");
             let tag = u32::from_le_bytes(fourcc.as_bytes().try_into().unwrap());
@@ -602,8 +931,8 @@ mod tests {
                 name: name.clone(),
                 fourcc,
             });
-            let mut base = crp
-                .entry_data(road, article.level(tags::BASE).unwrap())
+            let mut base = visual_crp
+                .entry_data(visual, article.level(tags::BASE).unwrap())
                 .unwrap()
                 .to_vec();
             base[..4].copy_from_slice(&0x8650u32.to_le_bytes());
@@ -633,7 +962,7 @@ mod tests {
         let mut original = oval();
         original.use_imported_road = true;
         let raw = raw_road_geometry(&original);
-        let (geometry, assets) = visual_fixture(&raw);
+        let (geometry, assets) = visual_fixture(&raw, &raw);
         let mut document = document_with_geometry(root.path(), &original, geometry.clone());
         document.assets = assets.clone();
         for asset in &assets {
@@ -663,10 +992,7 @@ mod tests {
 
         let mut narrowed = original.clone();
         narrowed.width = Some(10.0);
-        let prepared = document
-            .preflight_circuit_update(narrowed, None)
-            .unwrap()
-            .unwrap();
+        let prepared = document.preflight_fixture(narrowed, None).unwrap().unwrap();
         let before = Crp::parse(&geometry).unwrap();
         let after = Crp::parse(&prepared.geometry).unwrap();
         let a = before.articles(&geometry).unwrap();
@@ -707,10 +1033,85 @@ mod tests {
         equivalent.centerline.push(original.centerline[0]);
         assert!(
             document
-                .preflight_circuit_update(equivalent, None)
+                .preflight_fixture(equivalent, None)
                 .unwrap()
                 .is_none()
         );
         assert_eq!(document.geometry_bytes().unwrap(), geometry);
+    }
+
+    #[test]
+    fn imported_road_growth_appends_collision_without_shifting_placed_visual_articles() {
+        let root = tempfile::tempdir().unwrap();
+        let mut original = oval();
+        original.width = Some(10.0);
+        original.use_imported_road = true;
+        let grown = resized(&original);
+        let mut visual = grown.clone();
+        visual.width = Some(20.0);
+        let raw = raw_road_geometry(&original);
+        let (geometry, assets) = visual_fixture(&raw, &raw_road_geometry(&visual));
+        let mut document = document_with_geometry(root.path(), &original, geometry.clone());
+        document.load_assets(assets.clone());
+        for asset in &assets {
+            document
+                .create_object(asset.tag, [0.0; 3], [0.0; 3])
+                .unwrap();
+        }
+        let scene = document.scene_bytes().unwrap();
+        let before_crp = Crp::parse(&geometry).unwrap();
+        let before_articles = before_crp.articles(&geometry).unwrap();
+        let first_library = before_articles.len() - assets.len();
+        let placements = serde_json::to_value(
+            document
+                .objects()
+                .filter(|object| !matches!(object.source, MeshKey::Crp(id) if id < first_library))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+
+        let update = document
+            .prepare_circuit_replacement(grown.clone(), |gameplay| CircuitUpdateGameplay {
+                effective: gameplay.clone(),
+                indexed: IndexedReplacements::default(),
+            })
+            .unwrap();
+        assert!(document.commit_circuit_replacement(update).changed);
+        let after = document.road_geometry_source();
+        let after_crp = Crp::parse(after).unwrap();
+        let after_articles = after_crp.articles(after).unwrap();
+        assert!(after_articles.len() > before_articles.len());
+        for id in first_library..before_articles.len() {
+            let old = &before_articles[id].parts;
+            let new = &after_articles[id].parts;
+            assert_eq!(new.len(), old.len());
+            for (old, new) in old.iter().zip(new) {
+                assert_eq!(
+                    before_crp.entry_data(&geometry, old).unwrap(),
+                    after_crp.entry_data(after, new).unwrap(),
+                );
+            }
+        }
+        assert!(
+            after_articles[before_articles.len()..]
+                .iter()
+                .all(|article| {
+                    let article = after_crp.article_geometry(after, article).unwrap();
+                    crp_export::is_generated_article(&article)
+                        && article
+                            .primitives
+                            .iter()
+                            .all(|primitive| primitive.flags & crate::circuit::ROAD_DRAW_FLAGS == 0)
+                })
+        );
+        assert_eq!(document.scene_bytes().unwrap(), scene);
+        assert_eq!(
+            serde_json::to_value(document.objects().collect::<Vec<_>>()).unwrap(),
+            placements
+        );
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            grown.prepare_gameplay().unwrap().edges
+        );
     }
 }

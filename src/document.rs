@@ -22,10 +22,8 @@ use crate::{
     track_loader::InstalledPackage,
 };
 
-// Preflight is exercised in isolation until the circuit update call is wired up.
-#[cfg(test)]
 #[path = "document_circuit_update.rs"]
-mod circuit_update;
+pub(crate) mod circuit_update;
 #[path = "document_gameplay.rs"]
 mod gameplay;
 
@@ -56,6 +54,10 @@ enum Edit {
     Gameplay {
         before: Arc<gameplay::GameplayEdits>,
         after: Arc<gameplay::GameplayEdits>,
+    },
+    CircuitRoad {
+        before: Box<circuit_update::RoadState>,
+        after: Box<circuit_update::RoadState>,
     },
     Object {
         id: usize,
@@ -170,11 +172,13 @@ pub struct Document {
     import_generation: u64,
     object_scene: Option<Vec<u8>>,
     track_geometry: Vec<u8>,
+    circuit_road: Option<Arc<circuit_update::CircuitRoad>>,
+    circuit_road_generation: u64,
     pub edges: Option<CollisionEdges>,
     gameplay: Arc<gameplay::GameplayEdits>,
     saved_cameras: Option<Saved<Vec<Position>>>,
     saved_scene: Option<Saved<Vec<Option<Transform>>>>,
-    saved_geometry: Option<Saved<Vec<Option<Transform>>>>,
+    saved_geometry: Option<Saved<BTreeMap<usize, Option<Transform>>>>,
     saved_textures: Option<Saved<Replacements>>,
     textures: Option<TextureCatalog>,
     replacements: Replacements,
@@ -335,6 +339,8 @@ impl Document {
             import_generation: 0,
             object_scene: None,
             track_geometry: Vec::new(),
+            circuit_road: None,
+            circuit_road_generation: 0,
             edges: None,
             gameplay: Arc::default(),
             saved_cameras: None,
@@ -378,38 +384,44 @@ impl Document {
     /// on the copy and committed here only after every step succeeds.
     pub(crate) fn working_state(&self) -> WorkingState {
         WorkingState {
-            document: Self {
-                id: self.id,
-                revision: self.revision,
-                selected: self.selected,
-                selected_object_id: self.selected_object_id,
-                selected_edge: self.selected_edge,
-                objects_mode: self.objects_mode,
-                cameras: self.cameras.clone(),
-                undo: Vec::new(),
-                redo: Vec::new(),
-                installation: self.installation.clone(),
-                files: self.files.clone(),
-                original: self.original.clone(),
-                objects: self.objects.clone(),
-                assets: self.assets.clone(),
-                imports: self.imports.clone(),
-                saved_imports: Vec::new(),
-                import_generation: self.import_generation,
-                object_scene: self.object_scene.clone(),
-                track_geometry: self.track_geometry.clone(),
-                edges: self.edges.clone(),
-                gameplay: Arc::clone(&self.gameplay),
-                saved_cameras: None,
-                saved_scene: None,
-                saved_geometry: None,
-                saved_textures: None,
-                // The six prepare paths never read the texture catalogue.
-                textures: None,
-                replacements: Replacements::new(),
-                exported_textures: Replacements::new(),
-            },
+            document: self.detached_edit_snapshot(),
             edits: Vec::new(),
+        }
+    }
+
+    pub(crate) fn detached_edit_snapshot(&self) -> Self {
+        Self {
+            id: self.id,
+            revision: self.revision,
+            selected: self.selected,
+            selected_object_id: self.selected_object_id,
+            selected_edge: self.selected_edge,
+            objects_mode: self.objects_mode,
+            cameras: self.cameras.clone(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            installation: self.installation.clone(),
+            files: self.files.clone(),
+            original: self.original.clone(),
+            objects: self.objects.clone(),
+            assets: self.assets.clone(),
+            imports: self.imports.clone(),
+            saved_imports: Vec::new(),
+            import_generation: self.import_generation,
+            object_scene: self.object_scene.clone(),
+            track_geometry: self.track_geometry.clone(),
+            circuit_road: self.circuit_road.clone(),
+            circuit_road_generation: self.circuit_road_generation,
+            edges: self.edges.clone(),
+            gameplay: Arc::clone(&self.gameplay),
+            saved_cameras: None,
+            saved_scene: None,
+            saved_geometry: None,
+            saved_textures: None,
+            // Detached edit preparation never reads the texture catalogue.
+            textures: None,
+            replacements: Replacements::new(),
+            exported_textures: Replacements::new(),
         }
     }
 
@@ -539,7 +551,7 @@ impl Document {
                 .iter()
                 .filter_map(|object| match object.source {
                     MeshKey::Scn(tag) => Some(tag),
-                    MeshKey::Crp(_) => None,
+                    MeshKey::Crp(_) | MeshKey::Retired => None,
                 }),
         );
         (0..count)
@@ -613,6 +625,24 @@ impl Document {
 
     pub fn object_textures(&self, id: usize) -> Result<Vec<TextureState<'_>>> {
         let object = self.object(id).context("Object does not exist")?;
+        if let (Some(road), MeshKey::Crp(article), Some(catalog)) =
+            (&self.circuit_road, object.source, &self.textures)
+            && road.generated.contains(&article)
+        {
+            let indices: std::collections::BTreeSet<_> = road
+                .display
+                .world
+                .iter()
+                .filter(|mesh| mesh.index == article)
+                .flat_map(|mesh| mesh.meshes())
+                .filter_map(|mesh| road.materials.get(usize::from(mesh.material)))
+                .filter_map(|(material, _)| catalog.index(&material.texture_name()).ok())
+                .collect();
+            return Ok(indices
+                .into_iter()
+                .map(|index| catalog.state(index, self.replacements.get(&index).map(Arc::as_ref)))
+                .collect());
+        }
         Ok(self
             .textures
             .iter()
@@ -1044,6 +1074,10 @@ impl Document {
             } => {
                 self.gameplay = Arc::clone(if forward { after } else { before });
             }
+            Edit::CircuitRoad {
+                ref before,
+                ref after,
+            } => self.apply_circuit_road(if forward { after } else { before }),
             Edit::Camera(ref movement) => {
                 self.cameras[movement.id].position = if forward {
                     movement.after
@@ -1239,7 +1273,7 @@ impl Document {
     pub fn has_in_place_changes(&self) -> bool {
         self.cameras_changed()
             || objects_changed(self.scene_objects(), &self.saved_scene)
-            || objects_changed(self.geometry_objects(), &self.saved_geometry)
+            || self.geometry_objects_changed()
             || self.textures_changed()
             || self.imports_changed()
     }
@@ -1616,10 +1650,7 @@ impl Document {
             Ok(())
         };
         let imports_changed = self.imports_changed();
-        if self.gameplay.changed()
-            || imports_changed
-            || objects_changed(self.geometry_objects(), &self.saved_geometry)
-        {
+        if self.gameplay.changed() || imports_changed || self.geometry_objects_changed() {
             add_edit(
                 self.files.geometry.as_path(),
                 self.gameplay_geometry_bytes()?,
@@ -1823,11 +1854,25 @@ impl Document {
             .filter(|object| matches!(object.source, MeshKey::Crp(_)))
     }
 
+    fn geometry_objects_changed(&self) -> bool {
+        self.geometry_objects().any(|object| {
+            let generated = self.circuit_road.as_ref().is_some_and(|road| {
+                matches!(object.source, MeshKey::Crp(article) if road.generated.contains(&article))
+            });
+            let saved = self
+                .saved_geometry
+                .as_ref()
+                .filter(|_| !generated)
+                .and_then(|saved| saved.state.get(&object.id));
+            saved.map_or_else(|| object.changed(), |state| object_state(object) != *state)
+        })
+    }
+
     pub fn save_changes(&mut self) -> SaveReport {
         let mut report = SaveReport::default();
         let imports_changed = self.imports_changed();
         let scene_changed = objects_changed(self.scene_objects(), &self.saved_scene);
-        let geometry_changed = objects_changed(self.geometry_objects(), &self.saved_geometry);
+        let geometry_changed = self.geometry_objects_changed();
         let textures_changed = self.textures_changed();
         let mut prepared = Vec::new();
         let result = (|| -> Result<()> {
@@ -1873,6 +1918,10 @@ impl Document {
                 )?;
             }
             if geometry_changed || imports_changed {
+                ensure!(
+                    self.circuit_road.is_none(),
+                    "Stage the regenerated circuit to save its geometry and imports"
+                );
                 let expected = self
                     .saved_geometry
                     .as_ref()
@@ -1938,7 +1987,10 @@ impl Document {
                     self.saved_scene = Some(Saved { state, bytes });
                 }
                 SavedResource::Geometry => {
-                    let state = self.geometry_objects().map(object_state).collect();
+                    let state = self
+                        .geometry_objects()
+                        .map(|object| (object.id, object_state(object)))
+                        .collect();
                     self.saved_geometry = Some(Saved { state, bytes });
                 }
                 SavedResource::Textures => {

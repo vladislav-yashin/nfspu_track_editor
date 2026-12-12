@@ -4,13 +4,14 @@ use crate::{
     },
     circuit::{self, Circuit},
     circuit_gameplay::{
-        Direction, EffectiveRacingLine, GameplayError, PrimitiveSurfaceAssignment,
-        RacingLineSource, SurfaceAssignment,
+        Barriers, Direction, EffectiveRacingLine, Gameplay, GameplayError,
+        PrimitiveSurfaceAssignment, RacingLineSource, SectionRange, SurfaceAssignment,
     },
     collision_edges::{self, EdgeAddition, EdgeEditError, EdgeReplacement, EffectiveEdge},
     collision_probe::CarBox,
     document::{
         Document, EditConflict, HistoryAction, HistoryResult, MoveRequest, ObjectEdit, Position,
+        circuit_update::{CircuitUpdateGameplay, IndexedReplacements},
     },
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     textures::MAX_PNG_BYTES,
@@ -832,6 +833,48 @@ struct GenerateCircuitRequest {
     #[serde(default)]
     registration_targets: Vec<crate::circuit_registration::Target>,
 }
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct UpdateCircuitRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// Full ordered centerline in game-space metres. Supply width with it.
+    #[serde(default)]
+    centerline: Vec<Position>,
+    width: Option<f32>,
+    /// Full ordered left/right edge pairs, instead of centerline and width.
+    #[serde(default)]
+    road_edges: Vec<[Position; 2]>,
+    surfaces: Option<Vec<SurfaceAssignment>>,
+    #[serde(default, deserialize_with = "present")]
+    start_position: Option<Option<Position>>,
+    #[serde(default, deserialize_with = "present")]
+    direction: Option<Option<Direction>>,
+    #[serde(default, deserialize_with = "present")]
+    forward_line: Option<Option<Vec<Position>>>,
+    #[serde(default, deserialize_with = "present")]
+    backward_line: Option<Option<Vec<Position>>>,
+    #[serde(default, deserialize_with = "present")]
+    barriers: Option<Option<Barriers>>,
+    left_barrier_gaps: Option<Vec<SectionRange>>,
+    right_barrier_gaps: Option<Vec<SectionRange>>,
+}
+
+/// Omission preserves an authored value; explicit null restores its default.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
+type CircuitPreparationHook = (String, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+static CIRCUIT_PREPARED: Mutex<Option<CircuitPreparationHook>> = Mutex::new(None);
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -1988,6 +2031,96 @@ impl EditorTools {
         match result {
             Ok(result) => CallToolResult::structured(result),
             Err(error) => gameplay_error(error, "invalid_circuit"),
+        }
+    }
+
+    #[tool(
+        description = "Replace the active generated circuit's route in game-space metres as one undoable edit. Omitted gameplay fields retain authored settings. Does not stage or publish files."
+    )]
+    async fn update_circuit(
+        &self,
+        context: RequestContext<rmcp::RoleServer>,
+        Parameters(request): Parameters<UpdateCircuitRequest>,
+    ) -> CallToolResult {
+        let shared = self.document.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let snapshot = {
+                let active = shared.lock().expect("editor state");
+                let document = active.as_ref().ok_or(EditConflict)?;
+                document.check_revision(&request.document_id, request.expected_revision)?;
+                document.detached_edit_snapshot()
+            };
+            let route = Circuit {
+                id: String::new(),
+                centerline: request.centerline,
+                width: request.width,
+                road_edges: request.road_edges,
+                use_imported_road: false,
+                gameplay: Gameplay::default(),
+            };
+            let prepared =
+                snapshot.prepare_circuit_replacement(route, |current| CircuitUpdateGameplay {
+                    indexed: IndexedReplacements {
+                        surfaces: request.surfaces.is_some(),
+                        left_barrier_gaps: request.left_barrier_gaps.is_some(),
+                        right_barrier_gaps: request.right_barrier_gaps.is_some(),
+                    },
+                    effective: Gameplay {
+                        surfaces: request.surfaces.unwrap_or_else(|| current.surfaces.clone()),
+                        start_position: request.start_position.unwrap_or(current.start_position),
+                        direction: request.direction.unwrap_or(current.direction),
+                        forward_line: request
+                            .forward_line
+                            .unwrap_or_else(|| current.forward_line.clone()),
+                        backward_line: request
+                            .backward_line
+                            .unwrap_or_else(|| current.backward_line.clone()),
+                        barriers: request.barriers.unwrap_or(current.barriers),
+                        left_barrier_gaps: request
+                            .left_barrier_gaps
+                            .unwrap_or_else(|| current.left_barrier_gaps.clone()),
+                        right_barrier_gaps: request
+                            .right_barrier_gaps
+                            .unwrap_or_else(|| current.right_barrier_gaps.clone()),
+                    },
+                });
+            #[cfg(test)]
+            {
+                let hook = {
+                    let mut hook = CIRCUIT_PREPARED.lock().unwrap();
+                    if hook
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == &request.document_id)
+                    {
+                        hook.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((_, hook)) = hook {
+                    hook();
+                }
+            }
+            let mut active = shared.lock().expect("editor state");
+            let document = active.as_mut().ok_or(EditConflict)?;
+            document.check_revision(&request.document_id, request.expected_revision)?;
+            ensure!(
+                !context.ct.is_cancelled(),
+                GameplayError::new("cancelled", "Circuit update was cancelled")
+            );
+            Ok(document.commit_circuit_replacement(prepared?))
+        })
+        .await
+        .context("Circuit update worker stopped")
+        .and_then(|result| result);
+        match result {
+            Ok(result) => {
+                if result.changed {
+                    self.ui.request_repaint();
+                }
+                CallToolResult::structured(json!(result))
+            }
+            Err(error) => gameplay_error(error, "invalid_circuit_update"),
         }
     }
 
@@ -5039,6 +5172,352 @@ mod tests {
             .unwrap()
             .1
         })
+    }
+
+    #[test]
+    fn update_circuit_round_trips_one_history_entry_over_http() {
+        use crate::{
+            circuit::tests::oval,
+            document::circuit_update::tests::{http_fixture, probe_bytes, resized},
+            objects::MeshKey,
+        };
+        use nfs_formats::crp::Crp;
+
+        let root = tempfile::tempdir().unwrap();
+        let original = oval();
+        let mut replacement = resized(&original);
+        for point in &mut replacement.centerline {
+            point[1] += 3.0;
+        }
+        let (mut document, placement) = http_fixture(root.path(), &original);
+        let visual = document
+            .objects()
+            .find(|object| object.name.starts_with("Circuit surface "))
+            .unwrap()
+            .id;
+        let visual_source = document.object(visual).unwrap().source;
+        document.selected_object_id = Some(visual);
+        document.selected_edge = Some(2);
+        document
+            .edit_object(placement, ObjectEdit::Move([20.0, 0.0, 30.0]))
+            .unwrap();
+        document.undo();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 2);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let read = |id, name, arguments| {
+            let response = tool(id, name, arguments);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let context = read(2, "get_editor_context", json!({}));
+        let target = |revision| json!({"document_id": context["document_id"], "expected_revision": revision});
+        let request = |revision, route: &Circuit| {
+            let mut args = target(revision);
+            args["centerline"] = json!(route.centerline);
+            args["width"] = json!(route.width);
+            args
+        };
+        let bytes = || probe_bytes(shared.lock().unwrap().as_ref().unwrap());
+        let placement_state = || {
+            let active = shared.lock().unwrap();
+            json!(active.as_ref().unwrap().object(placement).unwrap())
+        };
+        let probes = |id, revision| {
+            let mut geometry = target(revision);
+            geometry["section"] = json!("slices");
+            geometry["offset"] = json!(0);
+            geometry["limit"] = json!(2);
+            let mut forward = target(revision);
+            forward["direction"] = json!("forward");
+            let mut backward = target(revision);
+            backward["direction"] = json!("backward");
+            [
+                read(id, "get_track_geometry", geometry)["entries"].clone(),
+                read(id + 1, "list_collision_edges", json!({}))["edges"].clone(),
+                read(id + 2, "get_racing_line", forward)["points"].clone(),
+                read(id + 3, "get_racing_line", backward)["points"].clone(),
+                read(
+                    id + 4,
+                    "probe_collision",
+                    json!({"position": original.centerline[0]}),
+                )["probes"]
+                    .clone(),
+                read(
+                    id + 5,
+                    "probe_collision",
+                    json!({"position": replacement.centerline[0]}),
+                )["probes"]
+                    .clone(),
+            ]
+        };
+        let before = bytes();
+        let before_probes = probes(10, 3);
+        let authored = placement_state();
+        let initial_history = (1, 1);
+        assert_eq!(context["revision"], 3);
+
+        let mut equivalent = original.clone();
+        equivalent.centerline.push(original.centerline[0]);
+        let no_op = read(20, "update_circuit", request(3, &equivalent));
+        assert_eq!(no_op["revision"], 3);
+        assert_eq!(no_op["document_id"], context["document_id"]);
+        assert_eq!(no_op["changed"], false);
+        assert_eq!(no_op["slice_count"], original.slices().unwrap().len());
+        let mut wrong_document = request(3, &replacement);
+        wrong_document["document_id"] = json!("other document");
+        let mut mixed = request(3, &replacement);
+        mixed["road_edges"] = json!([[[0, 0, 0], [1, 0, 0]]]);
+        for (id, args, code) in [
+            (21, wrong_document, "conflict"),
+            (22, request(2, &replacement), "conflict"),
+            (23, mixed, "invalid_circuit_route"),
+        ] {
+            let error = tool(id, "update_circuit", args);
+            assert_eq!(error["isError"], true, "{error:#}");
+            assert_eq!(error["structuredContent"]["code"], code, "{error:#}");
+        }
+        assert_eq!(bytes(), before);
+        assert_eq!(placement_state(), authored);
+        assert_eq!(
+            shared.lock().unwrap().as_ref().unwrap().history_lengths(),
+            initial_history
+        );
+
+        let changed = read(24, "update_circuit", request(3, &replacement));
+        assert_eq!(changed["revision"], 4);
+        assert_eq!(changed["changed"], true);
+        assert_eq!(changed["track_id"], original.id);
+        assert_eq!(changed["slice_count"], replacement.slices().unwrap().len());
+        let after = bytes();
+        let after_probes = probes(30, 4);
+        for (before, after) in before_probes.iter().zip(&after_probes) {
+            assert!(
+                before.as_array().is_some_and(|items| !items.is_empty()),
+                "{before}"
+            );
+            assert_ne!(before, after);
+        }
+        assert_ne!(before.geometry, after.geometry);
+        assert_ne!(before.edges, after.edges);
+        assert_ne!(before.lines[0], after.lines[0]);
+        assert_ne!(before.lines[1], after.lines[1]);
+        assert_eq!(before.scene, after.scene);
+        assert_eq!(placement_state(), authored);
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.history_lengths(), (2, 0));
+            assert_eq!(document.selected_edge, None);
+            assert_eq!(document.selected_object_id, Some(visual));
+            assert_ne!(document.object(visual).unwrap().source, visual_source);
+            let crp = Crp::parse(&after.geometry).unwrap();
+            let articles = crp.articles(&after.geometry).unwrap();
+            let mut visual_count = 0;
+            for object in document.objects() {
+                if let MeshKey::Crp(article) = object.source {
+                    let decoded = crp
+                        .article_geometry(&after.geometry, &articles[article])
+                        .unwrap();
+                    assert_eq!(object.name, decoded.name);
+                    assert!(object.name.starts_with("Circuit surface "));
+                    visual_count += 1;
+                }
+            }
+            assert_eq!(
+                visual_count,
+                document
+                    .circuit_render_state()
+                    .1
+                    .unwrap()
+                    .display
+                    .world
+                    .len()
+            );
+        }
+        assert_eq!(read(40, "undo", target(4))["revision"], 5);
+        assert_eq!(bytes(), before);
+        assert_eq!(probes(41, 5), before_probes);
+        assert_eq!(placement_state(), authored);
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.history_lengths(), (1, 1));
+            assert_eq!(document.selected_edge, Some(2));
+            assert!(document.circuit_render_state().1.is_none());
+        }
+        assert_eq!(read(50, "redo", target(5))["revision"], 6);
+        assert_eq!(bytes(), after);
+        assert_eq!(probes(51, 6), after_probes);
+        assert_eq!(placement_state(), authored);
+        assert_eq!(
+            shared.lock().unwrap().as_ref().unwrap().history_lengths(),
+            (2, 0)
+        );
+        pump.join().unwrap();
+
+        // A later placement still has a reserved slot when its Redo follows
+        // the route Redo.
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        let crate::objects::MeshKey::Scn(tag) = document.object(placement).unwrap().source else {
+            panic!("Expected an authored SCN placement");
+        };
+        let later = document
+            .create_object(tag, [12.0, 0.0, 0.0], [0.0; 3])
+            .unwrap()
+            .object
+            .unwrap()
+            .id;
+        document.undo();
+        document.undo();
+        document.redo();
+        document.redo();
+        assert_eq!(
+            document.object(later).unwrap().transform.position,
+            [12.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn update_circuit_rechecks_revision_after_detached_preparation_over_http() {
+        use crate::{
+            circuit::tests::oval,
+            document::circuit_update::tests::{http_fixture, probe_bytes, resized},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let original = oval();
+        let replacement = resized(&original);
+        let (document, placement) = http_fixture(root.path(), &original);
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let before = probe_bytes(&document);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let concurrent_call = connect(&endpoint);
+
+        for (index, route) in [&replacement, &original].into_iter().enumerate() {
+            let (detached, ready) = std::sync::mpsc::channel();
+            let (resume, released) = std::sync::mpsc::channel();
+            *CIRCUIT_PREPARED.lock().unwrap() = Some((
+                document_id.clone(),
+                Box::new(move || {
+                    detached.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(5)).unwrap();
+                }),
+            ));
+            let revision = index as u64 + 1;
+            let caller = call_in_background(
+                &host,
+                &session,
+                70 + index as u32,
+                "update_circuit",
+                json!({
+                    "document_id": document_id, "expected_revision": revision,
+                    "centerline": route.centerline, "width": route.width,
+                }),
+            );
+            ready
+                .recv_timeout(Duration::from_secs(5))
+                .expect("Detached circuit result");
+            let position = [25.0 + index as f32, 0.0, 30.0];
+            let moved = concurrent_call(
+                80 + index as u32,
+                "tools/call",
+                json!({
+                    "name": "move_object",
+                    "arguments": {
+                        "document_id": document_id, "expected_revision": revision,
+                        "object_id": placement, "position": position,
+                    }
+                }),
+            );
+            assert_ne!(moved["result"]["isError"], true, "{moved:#}");
+            let edited = probe_bytes(shared.lock().unwrap().as_ref().unwrap());
+            resume.send(()).unwrap();
+            let response = caller.join().unwrap();
+            assert_eq!(response["result"]["isError"], true, "{response:#}");
+            assert_eq!(
+                response["result"]["structuredContent"]["code"], "conflict",
+                "{response:#}"
+            );
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.revision(), revision + 1);
+            assert_eq!(document.history_lengths(), (index + 2, 0));
+            assert_eq!(probe_bytes(document), edited);
+            assert_eq!(edited.geometry, before.geometry);
+            assert_eq!(edited.edges, before.edges);
+            assert_eq!(edited.lines, before.lines);
+            assert_eq!(
+                document.object(placement).unwrap().transform.position,
+                position
+            );
+        }
+    }
+
+    #[test]
+    fn update_circuit_explains_missing_imported_starter_visuals_over_http() {
+        use crate::{
+            circuit::tests::oval,
+            document::circuit_update::tests::{http_fixture, probe_bytes},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let mut original = oval();
+        original.use_imported_road = true;
+        let (document, placement) = http_fixture(root.path(), &original);
+        let before = probe_bytes(&document);
+        let authored = json!(document.object(placement).unwrap());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let road_edges: Vec<_> = original
+            .slices()
+            .unwrap()
+            .iter()
+            .map(|slice| {
+                [slice.left_edge, slice.right_edge]
+                    .map(|point| (point + glam::Vec3::Y * 3.0).to_array())
+            })
+            .collect();
+        let response = call(
+            2,
+            "tools/call",
+            json!({
+                "name": "update_circuit",
+                "arguments": {
+                    "document_id": document_id, "expected_revision": 1,
+                    "road_edges": road_edges,
+                }
+            }),
+        );
+        let error = &response["result"]["structuredContent"];
+        assert_eq!(response["result"]["isError"], true, "{response:#}");
+        assert_eq!(error["code"], "circuit_visual_road", "{error:#}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("GLB visual road imported and placed")
+        );
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.revision(), 1);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(probe_bytes(document), before);
+        assert_eq!(json!(document.object(placement).unwrap()), authored);
     }
 
     #[test]

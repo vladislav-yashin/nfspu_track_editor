@@ -1,13 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
-#[cfg(test)]
-use nfs_formats::crp::ArticleGeometry;
 use nfs_formats::{
-    crp::{Base, Crp, CrpEntry, Material, Primitive, prim_type, tags},
+    crp::{ArticleGeometry, Base, Crp, CrpEntry, Material, Primitive, prim_type, tags},
     refpack::maybe_decompress,
 };
 
-#[cfg(test)]
 use crate::{circuit::Slice, circuit_gameplay::GameplayError};
 use crate::{
     object_import::{AlphaMode, Asset},
@@ -23,13 +20,13 @@ const DRAWS_PER_ARTICLE: usize = 8;
 
 /// Replace generated runs and simulation data while keeping authored article
 /// indices and material bindings stable for existing document objects.
-#[cfg(test)]
 pub(crate) fn replace_circuit_road(
     original: &[u8],
     road: &[u8],
     current_slices: &[Slice],
     objects: &[Object],
     surface_overrides: &BTreeMap<PrimitiveId, u8>,
+    imported_road: bool,
 ) -> Result<Vec<u8>> {
     let original = maybe_decompress(original)?;
     let source = Crp::parse(&original)?;
@@ -43,11 +40,7 @@ pub(crate) fn replace_circuit_road(
             .base
             .as_ref()
             .is_some_and(|base| crate::circuit::is_generated_road(&geometry.name, base.tag_u32()));
-        let generated = collision
-            || geometry.base.as_ref().is_some_and(|base| {
-                base.flags == crate::circuit::VISUAL_FLAGS
-                    && geometry.name.starts_with(GENERATED_VISUAL_NAME)
-            });
+        let generated = is_generated_article(&geometry);
         let article_error = |code, reason: &str| GameplayError {
             article_id: Some(id),
             ..GameplayError::new(code, format!("Article {id} ({}) {reason}", geometry.name))
@@ -86,6 +79,9 @@ pub(crate) fn replace_circuit_road(
                         format!(" at section {section}, primitive {primitive}")
                     }
                     (Some(section), None) => format!(" starting at section {section}"),
+                    (None, Some(primitive)) => {
+                        format!(" at primitive {primitive}, outside the route")
+                    }
                     _ => String::new(),
                 };
                 return Err(GameplayError {
@@ -101,7 +97,12 @@ pub(crate) fn replace_circuit_road(
                 .into());
             }
             if let Some(article) = replacement.next() {
-                articles.push(copy_parts(&rebuilt, road, &article.parts)?);
+                articles.push(replacement_parts(
+                    &rebuilt,
+                    road,
+                    &article.parts,
+                    imported_road,
+                )?);
             }
         } else {
             ensure!(
@@ -127,7 +128,12 @@ pub(crate) fn replace_circuit_road(
         .into());
     }
     for article in replacement {
-        articles.push(copy_parts(&rebuilt, road, &article.parts)?);
+        articles.push(replacement_parts(
+            &rebuilt,
+            road,
+            &article.parts,
+            imported_road,
+        )?);
     }
     let simulation = |entry: &CrpEntry| entry.is_level(b"SimD") || entry.is_level(b"SimT");
     let mut levels = copy_parts(
@@ -149,7 +155,33 @@ pub(crate) fn replace_circuit_road(
     write_circuit(articles, levels)
 }
 
-#[cfg(test)]
+pub(crate) fn is_generated_article(geometry: &ArticleGeometry) -> bool {
+    geometry.base.as_ref().is_some_and(|base| {
+        crate::circuit::is_generated_road(&geometry.name, base.tag_u32())
+            || (base.flags == crate::circuit::VISUAL_FLAGS
+                && geometry.name.starts_with(GENERATED_VISUAL_NAME))
+    })
+}
+
+fn replacement_parts(
+    crp: &Crp,
+    bytes: &[u8],
+    entries: &[CrpEntry],
+    imported_road: bool,
+) -> Result<Vec<NewPart>> {
+    let mut parts = copy_parts(crp, bytes, entries)?;
+    if imported_road {
+        for (entry, part) in entries.iter().zip(&mut parts) {
+            if entry.is_part(tags::PR) {
+                let flags = u16::from_le_bytes(part.data[2..4].try_into()?);
+                part.data[2..4]
+                    .copy_from_slice(&(flags & !crate::circuit::ROAD_DRAW_FLAGS).to_le_bytes());
+            }
+        }
+    }
+    Ok(parts)
+}
+
 fn matches_circuit_collision(
     article: &ArticleGeometry,
     slices: &[Slice],
@@ -163,13 +195,10 @@ fn matches_circuit_collision(
         return Err((None, None));
     };
     if article.transform.is_some() || article.primitives.is_empty() {
-        return Err((Some(start), None));
+        return Err(((start < slices.len()).then_some(start), None));
     }
     if start.saturating_add(article.primitives.len()) > slices.len() {
-        return Err((
-            Some(start.max(slices.len())),
-            Some(slices.len().saturating_sub(start)),
-        ));
+        return Err((None, Some(slices.len().saturating_sub(start))));
     }
     for (primitive_id, primitive) in article.primitives.iter().enumerate() {
         let section = start + primitive_id;
@@ -192,7 +221,6 @@ fn matches_circuit_collision(
     Ok(())
 }
 
-#[cfg(test)]
 pub(crate) fn copy_parts<'a>(
     crp: &Crp,
     bytes: &[u8],
@@ -599,7 +627,7 @@ pub fn write(original: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
         .filter(|object| object.changed())
         .filter_map(|object| match object.source {
             MeshKey::Crp(index) => Some((index, object)),
-            MeshKey::Scn(_) => None,
+            MeshKey::Scn(_) | MeshKey::Retired => None,
         })
     {
         let geometry = exported.article_geometry(&output, &staged_articles[index])?;

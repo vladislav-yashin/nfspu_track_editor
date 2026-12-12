@@ -286,8 +286,23 @@ impl RenderTrack {
         gl: &glow::Context,
         imports: &[Arc<Asset>],
         candidate: Option<&Asset>,
+        road: Option<&crate::document::circuit_update::CircuitRoad>,
     ) -> Result<Preview> {
         let mut materials = self.materials.clone();
+        if let Some(road) = road {
+            let images = self
+                .textures
+                .iter()
+                .enumerate()
+                .map(|(index, image)| (image.name.as_str(), index))
+                .collect();
+            materials.extend(
+                road.materials
+                    .iter()
+                    .skip(materials.len())
+                    .map(|(material, blend)| SurfaceMaterial::resolve(material, *blend, &images)),
+            );
+        }
         let mut textures = Vec::new();
         let mut names: HashMap<_, _> = self
             .textures
@@ -349,6 +364,10 @@ impl RenderTrack {
             Preview::from_articles(
                 gl,
                 drawable_articles(&self.geometry)
+                    .filter(|(key, _)| {
+                        !matches!((key, road), (MeshKey::Crp(id), Some(road)) if road.original_generated.contains(id))
+                    })
+                    .chain(road.into_iter().flat_map(|road| drawable_articles(&road.display)))
                     .map(|(key, article)| {
                         let tint =
                             matches!(key, MeshKey::Scn(tag) if self.imported_tags.contains(&tag));
@@ -447,6 +466,7 @@ struct Editor {
     preview: Option<Arc<Preview>>,
     render_track: Option<RenderTrack>,
     rendered_import_generation: u64,
+    rendered_circuit_generation: u64,
     glb_import: GlbImportDialog,
     view: View,
     draft: Option<Draft>,
@@ -582,7 +602,7 @@ impl Editor {
     ) -> Result<serde_json::Value> {
         let gl = gl.context("OpenGL is required for the track viewport")?;
         ensure_open_not_cancelled(cancelled)?;
-        let preview = Arc::new(prepared.render_track.preview(gl, &[], None)?);
+        let preview = Arc::new(prepared.render_track.preview(gl, &[], None, None)?);
         self.commit_prepared_preview(prepared, preview, Some(gl), target, cancelled, locked)
     }
 
@@ -634,6 +654,7 @@ impl Editor {
         let previous = self.preview.replace(preview);
         self.render_track = Some(render_track);
         self.rendered_import_generation = 0;
+        self.rendered_circuit_generation = 0;
         if let Some(gl) = gl {
             self.glb_import.clear_draft(gl);
         }
@@ -796,6 +817,7 @@ impl Editor {
             preview: None,
             render_track: None,
             rendered_import_generation: 0,
+            rendered_circuit_generation: 0,
             glb_import: GlbImportDialog::default(),
             view: View::near([0.0; 3]),
             draft: None,
@@ -2405,21 +2427,28 @@ impl Editor {
         }
     }
 
-    fn refresh_import_meshes(&mut self, gl: Option<&glow::Context>) {
+    fn refresh_track_meshes(&mut self, gl: Option<&glow::Context>) {
         let Some(gl) = gl else { return };
         self.glb_import.destroy_retired_preview(gl);
         let shared = self.document.clone();
         let guard = shared.lock().expect("editor state");
-        if let (Some(document), Some(track)) = (guard.as_ref(), self.render_track.as_ref())
-            && document.import_generation() != self.rendered_import_generation
-        {
-            match track.preview(gl, document.imports(), None) {
+        if let (Some(document), Some(track)) = (guard.as_ref(), self.render_track.as_ref()) {
+            let (circuit_generation, road) = document.circuit_render_state();
+            let route_changed = circuit_generation != self.rendered_circuit_generation;
+            if !route_changed && document.import_generation() == self.rendered_import_generation {
+                return;
+            }
+            match track.preview(gl, document.imports(), None, road) {
                 Ok(preview) => {
                     if let Some(previous) = self.preview.replace(Arc::new(preview)) {
                         previous.destroy(gl);
                     }
                     self.rendered_import_generation = document.import_generation();
+                    self.rendered_circuit_generation = circuit_generation;
                     self.texture_previews.images.clear();
+                    if route_changed {
+                        self.clear_history_drafts();
+                    }
                 }
                 Err(error) => self.report(Err(error)),
             }
@@ -2671,6 +2700,10 @@ impl Editor {
             self.fail_pending_viewport("No track is open");
             return;
         };
+        if gl.is_some() && self.rendered_circuit_generation != document.circuit_render_state().0 {
+            ui.ctx().request_repaint();
+            return;
+        }
         if let Some(gl) = gl
             && let Err(error) = preview.sync_textures(gl, document.replacements())
         {
@@ -3134,6 +3167,7 @@ fn object_source(source: MeshKey) -> &'static str {
     match source {
         MeshKey::Scn(_) => "SCN",
         MeshKey::Crp(_) => "CRP",
+        MeshKey::Retired => "",
     }
 }
 
@@ -3719,7 +3753,7 @@ impl eframe::App for Editor {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.refresh_import_meshes(frame.gl().map(Arc::as_ref));
+        self.refresh_track_meshes(frame.gl().map(Arc::as_ref));
         self.render_asset_preview(frame.gl().map(Arc::as_ref));
         let palette = Palette::of(ui.ctx().theme());
         let compact = ui.available_width() < COMPACT_WIDTH;
@@ -3806,6 +3840,7 @@ mod tests {
             preview: None,
             render_track: None,
             rendered_import_generation: 0,
+            rendered_circuit_generation: 0,
             glb_import: GlbImportDialog::default(),
             view: View::near([0.0; 3]),
             draft: None,

@@ -486,6 +486,7 @@ pub(crate) fn project_geometry<'a>(
         let mesh_id = match object.source {
             MeshKey::Crp(article_index) => world_meshes.get(&article_index).copied(),
             MeshKey::Scn(tag) => library_meshes.get(&tag).copied(),
+            MeshKey::Retired => None,
         };
         match mesh_id {
             // `model()` is the baked effective placement. Source vertices are
@@ -707,6 +708,37 @@ fn strip_corners(count: usize, index_at: impl Fn(usize) -> usize) -> Vec<usize> 
     corners
 }
 
+pub(crate) fn decode_article(
+    geometry: &nfs_formats::crp::ArticleGeometry,
+    index: usize,
+    skipped: &mut usize,
+) -> nfs_assets::track::ArticleMeshes {
+    let mut lod_numbers: Vec<_> = geometry
+        .primitives
+        .iter()
+        .map(|primitive| primitive.lod)
+        .collect();
+    lod_numbers.sort_unstable();
+    lod_numbers.dedup();
+    let lods = lod_numbers
+        .into_iter()
+        .map(|lod| (lod, nfs_assets::mesh::article_parts(geometry, lod, skipped)))
+        .collect();
+    nfs_assets::track::ArticleMeshes {
+        name: geometry.name.clone(),
+        lods,
+        transform: geometry
+            .transform
+            .as_ref()
+            .map(Mat4::from_cols_array)
+            .unwrap_or(Mat4::IDENTITY),
+        tag: geometry.base.as_ref().map_or(0, |base| base.tag_u32()),
+        animation: None,
+        index,
+        collides: true,
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -715,10 +747,7 @@ pub(crate) mod tests {
         crp_export::{NewPart, primitive_parts, sort_parts, static_circuit, write_circuit},
         objects::{Object, Transform, read_crp, read_scn},
     };
-    use nfs_assets::{
-        mesh::article_parts,
-        track::{ArticleMeshes, TrackGeometry},
-    };
+    use nfs_assets::track::{ArticleMeshes, TrackGeometry};
     use nfs_formats::crp::{ArticleGeometry, Primitive, prim_type, stream_kind, tags};
     use std::collections::HashSet;
 
@@ -840,25 +869,7 @@ pub(crate) mod tests {
         let mut decoded = Vec::with_capacity(articles.len());
         for (index, article) in articles.iter().enumerate() {
             let geometry = crp.article_geometry(data, article).unwrap();
-            let mut lod_numbers: Vec<u8> = geometry.primitives.iter().map(|p| p.lod).collect();
-            lod_numbers.sort_unstable();
-            lod_numbers.dedup();
-            let lods = lod_numbers
-                .into_iter()
-                .map(|lod| (lod, article_parts(&geometry, lod, &mut skipped)))
-                .collect();
-            decoded.push(ArticleMeshes {
-                name: geometry.name.clone(),
-                lods,
-                transform: geometry
-                    .transform
-                    .map(|transform| Mat4::from_cols_array(&transform))
-                    .unwrap_or(Mat4::IDENTITY),
-                tag: geometry.base.as_ref().map_or(0, |base| base.tag_u32()),
-                animation: None,
-                index,
-                collides: true,
-            });
+            decoded.push(decode_article(&geometry, index, &mut skipped));
         }
         (decoded, skipped)
     }
@@ -1196,6 +1207,7 @@ pub(crate) mod tests {
                     assert_eq!(mesh.tag, tag);
                     library_mesh_ids.insert(mesh.mesh_id);
                 }
+                MeshKey::Retired => unreachable!("Fixture has no retired objects"),
             }
         }
         assert_eq!(library_mesh_ids.len(), 1);
