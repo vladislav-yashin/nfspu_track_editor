@@ -157,6 +157,8 @@ pub struct EditorContext<'a> {
     pub document_id: Option<String>,
     pub track_id: Option<&'a str>,
     pub revision: Option<u64>,
+    pub can_undo: bool,
+    pub can_redo: bool,
     selected_camera: Option<Camera>,
 }
 
@@ -167,6 +169,21 @@ pub struct MoveRequest {
     pub expected_revision: u64,
     pub camera_id: usize,
     pub position: Position,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryAction {
+    Undo,
+    Redo,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistoryResult {
+    pub document_id: String,
+    pub revision: u64,
+    pub changed: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
 }
 
 #[derive(Debug)]
@@ -642,6 +659,8 @@ impl Document {
             document_id: document.map(|document| document.id.to_string()),
             track_id: document.map(Self::track_id),
             revision: document.map(|document| document.revision),
+            can_undo: document.is_some_and(Self::can_undo),
+            can_redo: document.is_some_and(Self::can_redo),
             selected_camera: document.and_then(Self::selected_camera).cloned(),
         }
     }
@@ -664,6 +683,33 @@ impl Document {
             return Err(EditConflict.into());
         }
         self.move_selected(request.position)
+    }
+
+    pub fn history_from_mcp(
+        &mut self,
+        action: HistoryAction,
+        document_id: &str,
+        expected_revision: u64,
+    ) -> Result<HistoryResult> {
+        self.check_revision(document_id, expected_revision)?;
+        let changed = match action {
+            HistoryAction::Undo if self.can_undo() => {
+                self.undo();
+                true
+            }
+            HistoryAction::Redo if self.can_redo() => {
+                self.redo();
+                true
+            }
+            HistoryAction::Undo | HistoryAction::Redo => false,
+        };
+        Ok(HistoryResult {
+            document_id: self.id.to_string(),
+            revision: self.revision,
+            changed,
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+        })
     }
 
     pub fn move_selected(&mut self, position: Position) -> Result<MoveResult> {
@@ -1789,6 +1835,31 @@ pub(crate) mod tests {
         document.undo();
         document.move_selected([5.0, 2.0, 3.0]).unwrap();
         assert!(!document.can_redo());
+    }
+
+    #[test]
+    fn context_reports_history_availability() {
+        let empty = Document::context(None);
+        assert!(empty.document_id.is_none());
+        assert!(empty.revision.is_none());
+        assert!(!empty.can_undo && !empty.can_redo);
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        document.select(0);
+        let context = Document::context(Some(&document));
+        assert_eq!(context.revision, Some(0));
+        assert!(!context.can_undo && !context.can_redo);
+
+        document.move_selected([2.0, 2.0, 3.0]).unwrap();
+        let context = Document::context(Some(&document));
+        assert_eq!(context.revision, Some(1));
+        assert!(context.can_undo && !context.can_redo);
+
+        document.undo();
+        let context = Document::context(Some(&document));
+        assert_eq!(context.revision, Some(2));
+        assert!(!context.can_undo && context.can_redo);
     }
 
     #[test]
