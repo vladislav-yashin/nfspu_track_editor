@@ -865,13 +865,14 @@ impl Document {
     /// Every member receives the same `f32` vertical offset so the group keeps
     /// one rigid translation. The offset is rounded up to the next representable
     /// value: the resulting group bottom may sit at most a rounding step above
-    /// the contact, which keeps a repeated strict at-or-below query on the same
-    /// patch. The proposed placements, drawable bounds and repeated contact are
-    /// validated before any edit. Configurations that would overflow, lose a
-    /// pivot-relative offset, diverge between members or move again on an
-    /// immediate resnap fail with [`SnapError::UnsupportedNumericalConfiguration`]
-    /// instead of pinning the target member independently. Task 2.1 supplies the
-    /// active collision grid when it registers `snap_object_to_ground`.
+    /// the contact and never below it, which keeps a repeated strict at-or-below
+    /// query on the same patch. The proposed placements, drawable bounds,
+    /// per-member realized displacement and repeated contact are validated before
+    /// any edit. Configurations that would overflow, lose a pivot-relative
+    /// offset, diverge between members or move again on an immediate resnap fail
+    /// with [`SnapError::UnsupportedNumericalConfiguration`] instead of pinning
+    /// the target member independently. Task 2.1 supplies the active collision
+    /// grid when it registers `snap_object_to_ground`.
     #[cfg(test)]
     pub fn snap_object_to_ground(&mut self, id: usize, grid: &TriangleGrid) -> Result<SnapResult> {
         let object = self.object(id).context("Object does not exist")?;
@@ -939,21 +940,25 @@ impl Document {
                     (*member_id == id).then_some(placement.transform.position[1])
                 })
                 .context("Object snap has no target member")?;
+            // Contact is one-sided: rounding up may leave a tiny gap above the
+            // patch, but no vertex may end below it, however small the
+            // interpenetration is.
+            let bottom_gap = f64::from(proposed_bottom) - f64::from(contact.height);
             ensure!(
-                (f64::from(proposed_bottom) - f64::from(contact.height)).abs() <= epsilon,
+                bottom_gap >= 0.0 && bottom_gap <= epsilon,
                 SnapError::UnsupportedNumericalConfiguration
             );
-            for (index, placement) in before.iter().enumerate() {
-                for (other_index, other) in before.iter().enumerate().skip(index + 1) {
-                    let original = f64::from(placement.transform.position[1])
-                        - f64::from(other.transform.position[1]);
-                    let repacked = f64::from(proposed[index].1.transform.position[1])
-                        - f64::from(proposed[other_index].1.transform.position[1]);
-                    ensure!(
-                        (repacked - original).abs() <= epsilon,
-                        SnapError::UnsupportedNumericalConfiguration
-                    );
-                }
+            // Check the translation each member actually realizes. Pairwise
+            // separations lose a small member beside huge coordinates, which can
+            // hide a member that did not move while its peers did.
+            let requested_offset = f64::from(offset);
+            for (placement, (_, after)) in before.iter().zip(&proposed) {
+                let realized = f64::from(after.transform.position[1])
+                    - f64::from(placement.transform.position[1]);
+                ensure!(
+                    (realized - requested_offset).abs() <= epsilon,
+                    SnapError::UnsupportedNumericalConfiguration
+                );
             }
             let original_relative = f64::from(pivot.y) - f64::from(bottom);
             let proposed_relative = f64::from(target_y) - f64::from(proposed_bottom);
@@ -4126,25 +4131,92 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_flat_far_target_with_a_low_peer_is_not_discarded_as_unchanged() {
+    fn a_flat_far_group_rejects_a_selected_member_that_cannot_move() {
         let source = tempfile::tempdir().unwrap();
         let scene = snap_scene(&[
-            ("1 0 0 0 1 0 0 0 1", [0.0, 8192.0, 0.0], "Pivot"),
-            ("1 0 0 0 1 0 0 0 1", [4.0, 0.0, 0.0], "Bottom"),
+            ("1 0 0 0 1 0 0 0 1", [0.0, 2e38, 0.0], "Pivot"),
+            ("1 0 0 0 1 0 0 0 1", [4.0, 10.0, 0.0], "Bottom"),
         ]);
         let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
         let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        // Keep a real undo entry before grouping: group edits copy the target
+        // transform to every member and would align the far-apart fixture.
+        document
+            .edit_object(0, ObjectEdit::Move([0.0, 2e38, 1.0]))
+            .unwrap();
         document.objects[0].model_group = Some(0);
         document.objects[1].model_group = Some(0);
+        document.set_objects_mode(true);
+        document.selected_object_id = Some(0);
+        let before = snap_state(&document);
+        let grid = ground_grid(&[(2.5, 1, 4, 3)]);
+
+        // The peer at 10 defines the bottom, so the requested offset is -7.5.
+        // The selected member at 2e38 cannot move; pairwise separations erase
+        // that difference, so the realized displacement must reject instead.
+        let error = document.snap_object_to_ground(0, &grid).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SnapError>(),
+            Some(&SnapError::UnsupportedNumericalConfiguration)
+        );
+        assert_eq!(snap_state(&document), before);
+    }
+
+    #[test]
+    fn a_flat_far_group_rejects_a_high_peer_that_cannot_move() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[
+            ("1 0 0 0 1 0 0 0 1", [0.0, 10.0, 0.0], "Selected"),
+            ("1 0 0 0 1 0 0 0 1", [4.0, 2e38, 0.0], "High"),
+        ]);
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        // Keep a real undo entry before grouping: group edits copy the target
+        // transform to every member and would align the far-apart fixture.
+        document
+            .edit_object(0, ObjectEdit::Move([0.0, 10.0, 1.0]))
+            .unwrap();
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+        document.set_objects_mode(true);
+        document.selected_object_id = Some(0);
         let before = snap_state(&document);
         let bottom = model_lowest_y(&document, &[0, 1], &vertices);
-        assert_eq!(bottom, 0.0);
-        assert!((bottom - 0.0002).abs() > SNAP_EPSILON);
-        let grid = ground_grid(&[(0.0002, 1, 4, 3)]);
+        assert_eq!(bottom, 10.0);
+        assert!((bottom - 2.5).abs() > SNAP_EPSILON);
+        let grid = ground_grid(&[(2.5, 1, 4, 3)]);
 
-        // A real correction exists, but one common offset moves the peer by
-        // 0.0002 while the 8192 target rounds it away. That member divergence
-        // is rejected instead of being reported as already resting.
+        // The selected member defines the bottom and lands on the patch, so
+        // pivot-to-bottom validation alone would accept. The high peer at
+        // 2e38 rounds the -7.5 offset away and stays put, so only the realized
+        // per-member displacement rejects the divergence.
+        let error = document.snap_object_to_ground(0, &grid).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SnapError>(),
+            Some(&SnapError::UnsupportedNumericalConfiguration)
+        );
+        // snap_state covers placements, selection, revision and both histories.
+        assert_eq!(snap_state(&document), before);
+    }
+
+    #[test]
+    fn snapping_rejects_geometry_that_ends_below_the_contact() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 8192.0, 0.0], "Buried")]);
+        let vertices = [
+            [0.0, -2f32.powi(-14), 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        assert_eq!(model_lowest_y(&document, &[0], &vertices), 8192.0);
+        let before = snap_state(&document);
+        let grid = ground_grid(&[(2.5 - 2f32.powi(-17), 1, 4, 3)]);
+
+        // The pivot rounds up onto 2.5, but the lowest local vertex is 2^-14
+        // below it, so the proposed bottom ends 5.34e-5 below the patch. That
+        // gap passes an absolute epsilon yet is buried geometry, so the dry
+        // run must reject before commit.
         let error = document.snap_object_to_ground(0, &grid).unwrap_err();
         assert_eq!(
             error.downcast_ref::<SnapError>(),
