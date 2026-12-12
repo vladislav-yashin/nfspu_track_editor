@@ -3,7 +3,7 @@
 ## 1. Static mesh editing
 
 - [x] 1.1 Decode position, face and corner IDs. Test stable pagination, seams, count limits and unsupported physics articles.
-- [ ] 1.2 After 1.1, implement bounded vertex moves and triangle add, replace and remove operations. Test invalid references, degeneracy, normals and empty results.
+- [x] 1.2 After 1.1, implement bounded vertex moves and triangle add, replace and remove operations. Test invalid references, degeneracy, normals and empty results.
 - [ ] 1.3 After 1.2, create private CRP assets and retarget SCN records. Verify budgets, untouched sibling placements and binding recovery on undo.
 
 ## 2. Editor integration

@@ -18,6 +18,12 @@
 //! (including generated road, collision and other gameplay geometry), animated
 //! articles, articles with more than one LOD, non-triangle streams and
 //! non-identity article transforms are rejected with structured errors.
+//!
+//! Write operations validate the complete batch against the decoded snapshot
+//! before any mesh structure is changed, then return a working copy. Vertex
+//! normals are not source data: they are recomputed from the edited triangles
+//! with CRP's clockwise winding, and a position whose incident faces cancel is
+//! not given a fabricated normal.
 
 use crate::{
     objects::{MeshKey, Object},
@@ -48,7 +54,16 @@ pub const MAX_MESH_VERTICES: usize = 262_144;
 pub const MAX_MESH_POLYGONS: usize = MAX_MESH_VERTICES;
 /// Imported assets are limited to 4,096 primitives per group.
 pub const MAX_MESH_PRIMITIVES: usize = 4_096;
+/// Largest number of operations accepted in one working-copy batch.
+pub const MAX_MESH_OPERATIONS: usize = 4_096;
+/// Largest absolute asset-local coordinate accepted by a vertex move, matching
+/// the imported-object profile.
+pub const MAX_MESH_COORDINATE: f32 = 100_000.0;
 const CORNERS_PER_POLYGON: usize = 3;
+/// Relative height floor for an edited triangle: twice its area must exceed
+/// this fraction of its longest squared edge length. The test is
+/// scale-independent, so tiny and large assets share one degeneracy rule.
+const MIN_TRIANGLE_HEIGHT_RATIO: f32 = 1e-6;
 
 /// Structured decoder, address or page failure.
 ///
@@ -78,6 +93,12 @@ pub struct MeshError {
     pub offset: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub operation: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vertex_id: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub polygon_id: Option<usize>,
 }
 
 impl MeshError {
@@ -95,6 +116,27 @@ impl MeshError {
             found: None,
             offset: None,
             total: None,
+            operation: None,
+            vertex_id: None,
+            polygon_id: None,
+        }
+    }
+
+    /// Attaches the document and working-copy operation to a write failure so
+    /// an MCP handler can return the exact failed operation without parsing
+    /// the message.
+    fn edit(
+        code: &'static str,
+        operation: &'static str,
+        object_id: usize,
+        mesh_id: usize,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            object_id: Some(object_id),
+            mesh_id: Some(mesh_id),
+            operation: Some(operation),
+            ..Self::new(code, message)
         }
     }
 
@@ -329,6 +371,22 @@ impl PlacementMesh {
                     .expect("page index within mesh total");
                 let polygon = &mesh.polygons[local / CORNERS_PER_POLYGON];
                 let corner = local % CORNERS_PER_POLYGON;
+                // `decode_scn_placement` returns exactly one mesh per placement,
+                // so a mesh-local corner index is also the placement-global ID
+                // and equals `polygon_id * 3 + corner`. A future multi-mesh
+                // decode would repeat corner IDs across meshes; give corners
+                // placement-global IDs before relaxing the single-mesh
+                // guarantee.
+                debug_assert_eq!(
+                    self.meshes.len(),
+                    1,
+                    "corner IDs are mesh-local; decode one mesh per placement"
+                );
+                debug_assert_eq!(
+                    polygon.polygon_id * CORNERS_PER_POLYGON + corner,
+                    local,
+                    "dense polygon and corner IDs are derived from source order"
+                );
                 json!({
                     "mesh_id": mesh.mesh_id,
                     "polygon_id": polygon.polygon_id,
@@ -440,6 +498,683 @@ pub struct InspectionPage {
     pub next_offset: Option<u64>,
     pub max_limit: u64,
     pub max_bytes: usize,
+}
+
+/// One absolute move of an existing position, in asset-local metres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshVertexMove {
+    pub vertex_id: usize,
+    pub position: [f32; 3],
+}
+
+/// One triangle's ordered corners and attributes.
+///
+/// UVs are per corner, so one shared position can keep distinct seam values.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshTriangleFace {
+    pub vertex_ids: [usize; CORNERS_PER_POLYGON],
+    /// A material slot already used by the inspected mesh.
+    pub material: u16,
+    pub uvs: [[f32; 2]; CORNERS_PER_POLYGON],
+}
+
+/// One working-copy edit. Every reference names the inspected snapshot, not an
+/// intermediate state, so an operation cannot target a triangle added by an
+/// earlier operation in the same batch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MeshOperation {
+    MoveVertex(MeshVertexMove),
+    AddTriangle(MeshTriangleFace),
+    ReplaceTriangle {
+        polygon_id: usize,
+        face: MeshTriangleFace,
+    },
+    RemoveTriangle {
+        polygon_id: usize,
+    },
+}
+
+impl MeshOperation {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::MoveVertex(_) => "move_vertex",
+            Self::AddTriangle(_) => "add_triangle",
+            Self::ReplaceTriangle { .. } => "replace_triangle",
+            Self::RemoveTriangle { .. } => "remove_triangle",
+        }
+    }
+}
+
+/// A validated worked copy of one placement mesh.
+///
+/// `mesh.polygons` stays dense and in draw order after an effective edit.
+/// Positions are never added or dropped, so an unreferenced position can
+/// remain after a triangle removal; its ID stays valid for later moves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditedPlacement {
+    pub object_id: usize,
+    pub asset_tag: u32,
+    pub mesh: DecodedMesh,
+    /// Area-weighted unit vertex normals keyed by position ID. A position is
+    /// absent when no non-degenerate triangle references it or when its
+    /// incident faces cancel; no placeholder normal is stored.
+    pub normals: BTreeMap<usize, Vec3>,
+    /// Whether the batch changes anything. A zero-distance move, an empty
+    /// batch or a replacement with identical attributes is a successful no-op.
+    pub changed: bool,
+    pub moved_vertices: usize,
+    pub added_polygons: usize,
+    pub replaced_polygons: usize,
+    pub removed_polygons: usize,
+}
+
+/// The source primitive recorded for triangles added by an operation.
+///
+/// A working copy is a triangle list; the private-asset writer packs triangles
+/// into primitives by material, so this value is provenance only.
+const ADDED_TRIANGLE_PRIMITIVE: usize = 0;
+
+impl PlacementMesh {
+    /// Applies one bounded batch to a single mesh and returns a validated
+    /// working copy without changing this placement.
+    ///
+    /// Every operation is checked against this snapshot first: unknown mesh,
+    /// position, polygon or material references, repeated targets, invalid
+    /// coordinates or UVs, degenerate triangles, count limits and the empty
+    /// result are all rejected before any structure is cloned or changed.
+    pub fn apply(&self, mesh_id: usize, operations: &[MeshOperation]) -> Result<EditedPlacement> {
+        let mesh = self
+            .meshes
+            .iter()
+            .find(|mesh| mesh.mesh_id == mesh_id)
+            .ok_or_else(|| MeshError {
+                reason: Some("mesh_id"),
+                ..MeshError::edit(
+                    "invalid_reference",
+                    "apply",
+                    self.object_id,
+                    mesh_id,
+                    format!(
+                        "Object {} has no editable mesh {mesh_id}; inspect the placement again",
+                        self.object_id
+                    ),
+                )
+            })?;
+        if operations.len() > MAX_MESH_OPERATIONS {
+            return Err(MeshError {
+                object_id: Some(self.object_id),
+                mesh_id: Some(mesh_id),
+                operation: Some("apply"),
+                ..MeshError::limit_exceeded(
+                    mesh.article_index,
+                    "operations",
+                    MAX_MESH_OPERATIONS,
+                    operations.len(),
+                )
+            }
+            .into());
+        }
+        let mut plan = EditPlan::new(self.object_id, mesh);
+        for operation in operations {
+            plan.validate(operation)?;
+        }
+        plan.finish(self.asset_tag)
+    }
+}
+
+struct EditPlan<'a> {
+    object_id: usize,
+    mesh: &'a DecodedMesh,
+    vertex_positions: HashMap<usize, Vec3>,
+    polygons: HashMap<usize, &'a MeshPolygon>,
+    moved: BTreeMap<usize, Vec3>,
+    moved_targets: BTreeSet<usize>,
+    replaced: BTreeMap<usize, MeshTriangleFace>,
+    removed: BTreeSet<usize>,
+    polygon_targets: BTreeSet<usize>,
+    added: Vec<MeshTriangleFace>,
+}
+
+impl<'a> EditPlan<'a> {
+    fn new(object_id: usize, mesh: &'a DecodedMesh) -> Self {
+        Self {
+            object_id,
+            mesh,
+            vertex_positions: mesh
+                .vertices
+                .iter()
+                .map(|vertex| (vertex.vertex_id, vertex.position))
+                .collect(),
+            polygons: mesh
+                .polygons
+                .iter()
+                .map(|polygon| (polygon.polygon_id, polygon))
+                .collect(),
+            moved: BTreeMap::new(),
+            moved_targets: BTreeSet::new(),
+            replaced: BTreeMap::new(),
+            removed: BTreeSet::new(),
+            polygon_targets: BTreeSet::new(),
+            added: Vec::new(),
+        }
+    }
+
+    fn validate(&mut self, operation: &MeshOperation) -> Result<()> {
+        let name = operation.name();
+        match operation {
+            MeshOperation::MoveVertex(movement) => self.validate_move(name, movement),
+            MeshOperation::AddTriangle(face) => {
+                self.vertex(name, face.vertex_ids)?;
+                self.face(name, face)?;
+                self.added.push(*face);
+                Ok(())
+            }
+            MeshOperation::ReplaceTriangle { polygon_id, face } => {
+                self.polygon(name, *polygon_id)?;
+                if !self.polygon_targets.insert(*polygon_id) {
+                    return Err(MeshError {
+                        polygon_id: Some(*polygon_id),
+                        reason: Some("polygon_id"),
+                        ..MeshError::edit(
+                            "duplicate_target",
+                            name,
+                            self.object_id,
+                            self.mesh.mesh_id,
+                            format!(
+                                "Operation {name} targets polygon {polygon_id} more than once; apply distinct targets against one snapshot"
+                            ),
+                        )
+                    }
+                    .into());
+                }
+                self.vertex(name, face.vertex_ids)?;
+                self.face(name, face)?;
+                self.replaced.insert(*polygon_id, *face);
+                Ok(())
+            }
+            MeshOperation::RemoveTriangle { polygon_id } => {
+                self.polygon(name, *polygon_id)?;
+                if !self.polygon_targets.insert(*polygon_id) {
+                    return Err(MeshError {
+                        polygon_id: Some(*polygon_id),
+                        reason: Some("polygon_id"),
+                        ..MeshError::edit(
+                            "duplicate_target",
+                            name,
+                            self.object_id,
+                            self.mesh.mesh_id,
+                            format!(
+                                "Operation {name} targets polygon {polygon_id} more than once; apply distinct targets against one snapshot"
+                            ),
+                        )
+                    }
+                    .into());
+                }
+                self.removed.insert(*polygon_id);
+                Ok(())
+            }
+        }
+    }
+
+    fn validate_move(&mut self, name: &'static str, movement: &MeshVertexMove) -> Result<()> {
+        self.existing_vertex(name, movement.vertex_id)?;
+        if !self.moved_targets.insert(movement.vertex_id) {
+            return Err(MeshError {
+                vertex_id: Some(movement.vertex_id),
+                reason: Some("vertex_id"),
+                ..MeshError::edit(
+                    "duplicate_target",
+                    name,
+                    self.object_id,
+                    self.mesh.mesh_id,
+                    format!(
+                        "Operation {name} targets vertex {} more than once; apply distinct targets against one snapshot",
+                        movement.vertex_id
+                    ),
+                )
+            }
+            .into());
+        }
+        let position = Vec3::from_array(movement.position);
+        if !position.is_finite() {
+            return Err(MeshError {
+                vertex_id: Some(movement.vertex_id),
+                reason: Some("position"),
+                ..MeshError::edit(
+                    "invalid_attribute",
+                    name,
+                    self.object_id,
+                    self.mesh.mesh_id,
+                    format!(
+                        "Operation {name} moves vertex {} to a non-finite position",
+                        movement.vertex_id
+                    ),
+                )
+            }
+            .into());
+        }
+        if position.abs().max_element() > MAX_MESH_COORDINATE {
+            return Err(MeshError {
+                vertex_id: Some(movement.vertex_id),
+                reason: Some("position"),
+                ..MeshError::edit(
+                    "invalid_attribute",
+                    name,
+                    self.object_id,
+                    self.mesh.mesh_id,
+                    format!(
+                        "Operation {name} moves vertex {} outside the ±{MAX_MESH_COORDINATE} metre coordinate bound",
+                        movement.vertex_id
+                    ),
+                )
+            }
+            .into());
+        }
+        self.moved.insert(movement.vertex_id, position);
+        Ok(())
+    }
+
+    fn face(&self, name: &'static str, face: &MeshTriangleFace) -> Result<()> {
+        if !self.mesh.materials.contains_key(&face.material) {
+            return Err(MeshError {
+                reason: Some("material"),
+                ..MeshError::edit(
+                    "invalid_reference",
+                    name,
+                    self.object_id,
+                    self.mesh.mesh_id,
+                    format!(
+                        "Operation {name} references material {}, which mesh {} does not use",
+                        face.material, self.mesh.mesh_id
+                    ),
+                )
+            }
+            .into());
+        }
+        if !face.uvs.iter().flatten().all(|value| value.is_finite()) {
+            return Err(MeshError {
+                reason: Some("uv"),
+                ..MeshError::edit(
+                    "invalid_attribute",
+                    name,
+                    self.object_id,
+                    self.mesh.mesh_id,
+                    format!("Operation {name} has a non-finite UV"),
+                )
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    fn vertex(&self, name: &'static str, ids: [usize; CORNERS_PER_POLYGON]) -> Result<()> {
+        for id in ids {
+            self.existing_vertex(name, id)?;
+        }
+        Ok(())
+    }
+
+    fn existing_vertex(&self, name: &'static str, vertex_id: usize) -> Result<()> {
+        if self.vertex_positions.contains_key(&vertex_id) {
+            return Ok(());
+        }
+        Err(MeshError {
+            vertex_id: Some(vertex_id),
+            reason: Some("vertex_id"),
+            ..MeshError::edit(
+                "invalid_reference",
+                name,
+                self.object_id,
+                self.mesh.mesh_id,
+                format!(
+                    "Operation {name} references vertex {vertex_id}, which is outside the {} positions of mesh {}",
+                    self.vertex_positions.len(),
+                    self.mesh.mesh_id
+                ),
+            )
+        }
+        .into())
+    }
+
+    fn polygon(&self, name: &'static str, polygon_id: usize) -> Result<()> {
+        if self.polygons.contains_key(&polygon_id) {
+            return Ok(());
+        }
+        Err(MeshError {
+            polygon_id: Some(polygon_id),
+            reason: Some("polygon_id"),
+            ..MeshError::edit(
+                "invalid_reference",
+                name,
+                self.object_id,
+                self.mesh.mesh_id,
+                format!(
+                    "Operation {name} targets polygon {polygon_id}, which is outside the {} polygons of mesh {}",
+                    self.polygons.len(),
+                    self.mesh.mesh_id
+                ),
+            )
+        }
+        .into())
+    }
+
+    fn finish(self, asset_tag: u32) -> Result<EditedPlacement> {
+        let removed = self.removed.len();
+        let added = self.added.len();
+        let final_count = self.mesh.polygons.len() - removed + added;
+        if final_count == 0 {
+            let operation = if removed > 0 {
+                "remove_triangle"
+            } else {
+                "apply"
+            };
+            return Err(MeshError {
+                reason: Some("last_triangle"),
+                ..MeshError::edit(
+                    "empty_mesh",
+                    operation,
+                    self.object_id,
+                    self.mesh.mesh_id,
+                    format!(
+                        "The batch would remove the last triangle of mesh {}; a visual mesh needs at least one triangle",
+                        self.mesh.mesh_id
+                    ),
+                )
+            }
+            .into());
+        }
+        if final_count > MAX_MESH_POLYGONS {
+            let operation = if added > 0 { "add_triangle" } else { "apply" };
+            return Err(MeshError {
+                object_id: Some(self.object_id),
+                mesh_id: Some(self.mesh.mesh_id),
+                operation: Some(operation),
+                ..MeshError::limit_exceeded(
+                    self.mesh.article_index,
+                    "polygons",
+                    MAX_MESH_POLYGONS,
+                    final_count,
+                )
+            }
+            .into());
+        }
+
+        // Only effective zero-distance moves and identical replacements are
+        // skipped; they must not revalidate or alter pre-existing geometry.
+        let mut effective_moves = BTreeMap::new();
+        for (&vertex_id, &position) in &self.moved {
+            if self
+                .vertex_positions
+                .get(&vertex_id)
+                .is_some_and(|source| *source != position)
+            {
+                effective_moves.insert(vertex_id, position);
+            }
+        }
+
+        let mut final_polygons = Vec::with_capacity(final_count);
+        let mut touched = BTreeMap::<usize, &'static str>::new();
+        let mut replaced_polygons = 0usize;
+        for polygon in &self.mesh.polygons {
+            if self.removed.contains(&polygon.polygon_id) {
+                for vertex_id in polygon.vertex_ids {
+                    touched.entry(vertex_id).or_insert("remove_triangle");
+                }
+                continue;
+            }
+            let mut edited = polygon.clone();
+            let moved_vertices = edited
+                .vertex_ids
+                .iter()
+                .any(|vertex_id| effective_moves.contains_key(vertex_id));
+            let mut touched_polygon = moved_vertices;
+            let mut operation = if moved_vertices {
+                "move_vertex"
+            } else {
+                "apply"
+            };
+            if let Some(face) = self.replaced.get(&polygon.polygon_id) {
+                let effective = polygon.vertex_ids != face.vertex_ids
+                    || polygon.material != face.material
+                    || polygon.uvs != Some(face.uvs);
+                if effective {
+                    replaced_polygons += 1;
+                    touched_polygon = true;
+                    operation = "replace_triangle";
+                    for vertex_id in polygon.vertex_ids {
+                        touched.entry(vertex_id).or_insert("replace_triangle");
+                    }
+                }
+                edited.vertex_ids = face.vertex_ids;
+                edited.material = face.material;
+                edited.uvs = Some(face.uvs);
+                if edited
+                    .vertex_ids
+                    .iter()
+                    .any(|vertex_id| effective_moves.contains_key(vertex_id))
+                {
+                    touched_polygon = true;
+                }
+            }
+            if touched_polygon {
+                validate_triangle(
+                    operation,
+                    self.object_id,
+                    self.mesh.mesh_id,
+                    Some(polygon.polygon_id),
+                    &edited.vertex_ids,
+                    &effective_moves,
+                    &self.vertex_positions,
+                )?;
+                for vertex_id in edited.vertex_ids {
+                    touched.entry(vertex_id).or_insert(operation);
+                }
+            }
+            final_polygons.push(edited);
+        }
+        for face in &self.added {
+            let polygon = MeshPolygon {
+                polygon_id: final_polygons.len(),
+                vertex_ids: face.vertex_ids,
+                uvs: Some(face.uvs),
+                material: face.material,
+                primitive_index: ADDED_TRIANGLE_PRIMITIVE,
+            };
+            validate_triangle(
+                "add_triangle",
+                self.object_id,
+                self.mesh.mesh_id,
+                None,
+                &polygon.vertex_ids,
+                &effective_moves,
+                &self.vertex_positions,
+            )?;
+            for vertex_id in polygon.vertex_ids {
+                touched.entry(vertex_id).or_insert("add_triangle");
+            }
+            final_polygons.push(polygon);
+        }
+
+        let normals = recompute_normals(&final_polygons, &effective_moves, &self.vertex_positions);
+        let referenced: BTreeSet<_> = final_polygons
+            .iter()
+            .flat_map(|polygon| polygon.vertex_ids)
+            .collect();
+        for (&vertex_id, &operation) in &touched {
+            if referenced.contains(&vertex_id) && !normals.contains_key(&vertex_id) {
+                return Err(MeshError {
+                    vertex_id: Some(vertex_id),
+                    reason: Some("normal"),
+                    ..MeshError::edit(
+                        "inconsistent_normals",
+                        operation,
+                        self.object_id,
+                        self.mesh.mesh_id,
+                        format!(
+                            "Editing would leave vertex {vertex_id} without a consistent normal; the incident triangles cancel"
+                        ),
+                    )
+                }
+                .into());
+            }
+        }
+
+        let moved_vertices = effective_moves.len();
+        let changed = moved_vertices > 0
+            || replaced_polygons > 0
+            || !self.added.is_empty()
+            || !self.removed.is_empty();
+        let mut mesh = self.mesh.clone();
+        if changed {
+            for vertex in &mut mesh.vertices {
+                if let Some(position) = effective_moves.get(&vertex.vertex_id) {
+                    vertex.position = *position;
+                }
+            }
+            for (index, polygon) in final_polygons.iter_mut().enumerate() {
+                polygon.polygon_id = index;
+            }
+            mesh.polygons = final_polygons;
+        }
+        Ok(EditedPlacement {
+            object_id: self.object_id,
+            asset_tag,
+            mesh,
+            normals,
+            changed,
+            moved_vertices,
+            added_polygons: added,
+            replaced_polygons,
+            removed_polygons: removed,
+        })
+    }
+}
+
+fn validate_triangle(
+    operation: &'static str,
+    object_id: usize,
+    mesh_id: usize,
+    polygon_id: Option<usize>,
+    vertex_ids: &[usize; CORNERS_PER_POLYGON],
+    moved: &BTreeMap<usize, Vec3>,
+    vertex_positions: &HashMap<usize, Vec3>,
+) -> Result<()> {
+    if vertex_ids[0] == vertex_ids[1]
+        || vertex_ids[1] == vertex_ids[2]
+        || vertex_ids[2] == vertex_ids[0]
+    {
+        return Err(degenerate_error(
+            operation,
+            object_id,
+            mesh_id,
+            polygon_id,
+            vertex_ids,
+            "duplicate_vertex",
+            "a triangle cannot repeat a vertex",
+        ));
+    }
+    let positions = vertex_ids.map(|vertex_id| {
+        moved
+            .get(&vertex_id)
+            .copied()
+            .unwrap_or_else(|| vertex_positions[&vertex_id])
+    });
+    if positions[0] == positions[1] || positions[1] == positions[2] || positions[2] == positions[0]
+    {
+        return Err(degenerate_error(
+            operation,
+            object_id,
+            mesh_id,
+            polygon_id,
+            vertex_ids,
+            "coincident_vertices",
+            "two corners occupy the same position",
+        ));
+    }
+    let edges = [
+        positions[1] - positions[0],
+        positions[2] - positions[1],
+        positions[0] - positions[2],
+    ];
+    let longest_squared = edges
+        .iter()
+        .map(|edge| edge.length_squared())
+        .fold(0.0f32, f32::max);
+    let area_squared = (positions[1] - positions[0])
+        .cross(positions[2] - positions[0])
+        .length_squared();
+    let floor = longest_squared * MIN_TRIANGLE_HEIGHT_RATIO;
+    if !area_squared.is_finite() || area_squared <= floor * floor {
+        return Err(degenerate_error(
+            operation,
+            object_id,
+            mesh_id,
+            polygon_id,
+            vertex_ids,
+            "zero_area",
+            "the corners are collinear or too close to collinear",
+        ));
+    }
+    Ok(())
+}
+
+fn degenerate_error(
+    operation: &'static str,
+    object_id: usize,
+    mesh_id: usize,
+    polygon_id: Option<usize>,
+    vertex_ids: &[usize; CORNERS_PER_POLYGON],
+    reason: &'static str,
+    detail: &'static str,
+) -> anyhow::Error {
+    MeshError {
+        polygon_id,
+        reason: Some(reason),
+        ..MeshError::edit(
+            "degenerate_triangle",
+            operation,
+            object_id,
+            mesh_id,
+            format!(
+                "Operation {operation} would create a degenerate triangle from vertices {vertex_ids:?}: {detail}"
+            ),
+        )
+    }
+    .into()
+}
+
+/// Recomputes area-weighted unit normals with CRP's clockwise winding:
+/// `(c - a) × (b - a)` points out of the visible face, matching the
+/// winding reversal applied by the import pipeline. Faces with invalid or zero
+/// area contribute nothing, and a position with no remaining contribution or a
+/// cancelling sum is reported as absent rather than as a zero normal.
+fn recompute_normals(
+    polygons: &[MeshPolygon],
+    moved: &BTreeMap<usize, Vec3>,
+    vertex_positions: &HashMap<usize, Vec3>,
+) -> BTreeMap<usize, Vec3> {
+    let mut sums = BTreeMap::<usize, Vec3>::new();
+    for polygon in polygons {
+        let [a, b, c] = polygon.vertex_ids.map(|vertex_id| {
+            moved
+                .get(&vertex_id)
+                .copied()
+                .unwrap_or_else(|| vertex_positions[&vertex_id])
+        });
+        let normal = (c - a).cross(b - a);
+        if !normal.is_finite() || normal.length_squared() == 0.0 {
+            continue;
+        }
+        for vertex_id in polygon.vertex_ids {
+            *sums.entry(vertex_id).or_insert(Vec3::ZERO) += normal;
+        }
+    }
+    sums.into_iter()
+        .filter_map(|(vertex_id, sum)| {
+            let length = sum.length();
+            (length.is_finite() && length > 0.0).then(|| (vertex_id, sum / length))
+        })
+        .collect()
 }
 
 /// Decodes the mesh articles of one placed visual.
@@ -562,6 +1297,10 @@ fn decode_scn_placement(
             &materials,
             animated,
         )?;
+        // Single-mesh guarantee: `PlacementMesh::locate` and the corner ID
+        // formula in `entry` assume one mesh per placement. Keep a multi-mesh
+        // decode from silently reintroducing mesh-local IDs; change that
+        // accounting first.
         return Ok(PlacementMesh {
             object_id: object.id,
             asset_tag: tag,
@@ -1488,5 +2227,621 @@ mod tests {
         assert_eq!(error.code, "page_too_large");
         assert_eq!(error.limit, Some("page_bytes"));
         assert_eq!(error.max, Some(MAX_MESH_PAGE_BYTES as u64));
+    }
+
+    fn mesh_error(error: anyhow::Error) -> MeshError {
+        error.downcast::<MeshError>().unwrap()
+    }
+
+    fn simple_placement(
+        positions: &[[f32; 3]],
+        polygons: &[[usize; CORNERS_PER_POLYGON]],
+    ) -> PlacementMesh {
+        PlacementMesh {
+            object_id: 1,
+            asset_tag: 0,
+            meshes: vec![DecodedMesh {
+                mesh_id: 0,
+                article_index: 0,
+                name: "Operation fixture".into(),
+                tag: 0,
+                vertices: positions
+                    .iter()
+                    .enumerate()
+                    .map(|(index, position)| MeshVertex {
+                        vertex_id: index,
+                        position: Vec3::from_array(*position),
+                        vertex_part: Some(1),
+                        source_index: index,
+                    })
+                    .collect(),
+                polygons: polygons
+                    .iter()
+                    .enumerate()
+                    .map(|(index, vertex_ids)| MeshPolygon {
+                        polygon_id: index,
+                        vertex_ids: *vertex_ids,
+                        uvs: Some([[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]]),
+                        material: 0,
+                        primitive_index: 0,
+                    })
+                    .collect(),
+                materials: BTreeMap::from([(0, None)]),
+            }],
+        }
+    }
+
+    fn valid_face(vertex_ids: [usize; CORNERS_PER_POLYGON]) -> MeshTriangleFace {
+        MeshTriangleFace {
+            vertex_ids,
+            material: 0,
+            uvs: [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
+        }
+    }
+
+    fn existing_face(placement: &PlacementMesh, polygon_index: usize) -> MeshTriangleFace {
+        let polygon = &placement.meshes[0].polygons[polygon_index];
+        MeshTriangleFace {
+            vertex_ids: polygon.vertex_ids,
+            material: polygon.material,
+            uvs: polygon.uvs.unwrap(),
+        }
+    }
+
+    fn apply_error(placement: &PlacementMesh, operations: &[MeshOperation]) -> MeshError {
+        mesh_error(placement.apply(0, operations).unwrap_err())
+    }
+
+    #[test]
+    fn unsupported_article_layouts_are_rejected() {
+        let materials = [Material::parse(&material_data(b"test"), 0).unwrap()];
+        let tag = u32::from_le_bytes(*b"FABR");
+
+        let mut geometry = fabricated_geometry(fabricated_primitive(3, 3));
+        let mut second = fabricated_primitive(3, 3);
+        second.lod = 1;
+        geometry.primitives.push(second);
+        let error = mesh_error(
+            decode_mesh(0, 0, tag, &geometry, &[Some(1), Some(2)], &materials, false).unwrap_err(),
+        );
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("multiple_lods"));
+        assert_eq!(error.article_index, Some(0));
+
+        let mut geometry = fabricated_geometry(fabricated_primitive(3, 3));
+        geometry.transform = Some(Mat4::from_translation(Vec3::X).to_cols_array());
+        let error = mesh_error(
+            decode_mesh(0, 0, tag, &geometry, &[Some(1)], &materials, false).unwrap_err(),
+        );
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("article_transform"));
+
+        let mut geometry = fabricated_geometry(fabricated_primitive(3, 3));
+        geometry.transforms = vec![(0, Mat4::from_translation(Vec3::X).to_cols_array())];
+        let error = mesh_error(
+            decode_mesh(0, 0, tag, &geometry, &[Some(1)], &materials, false).unwrap_err(),
+        );
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("article_transform"));
+    }
+
+    #[test]
+    fn primitive_attribute_guards_are_rejected() {
+        let materials = [Material::parse(&material_data(b"test"), 0).unwrap()];
+        let tag = u32::from_le_bytes(*b"FABR");
+        let decode = |primitive: Primitive, vertex_parts: &[Option<u32>]| {
+            let geometry = fabricated_geometry(primitive);
+            mesh_error(
+                decode_mesh(0, 0, tag, &geometry, vertex_parts, &materials, false).unwrap_err(),
+            )
+        };
+
+        let error = decode(fabricated_primitive(3, 3), &[None]);
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("missing_vertex_stream"));
+        assert_eq!(error.primitive_index, Some(0));
+
+        let mut primitive = fabricated_primitive(3, 6);
+        primitive.uvs = vec![[0.0, 0.0]; 3];
+        let error = decode(primitive, &[Some(1)]);
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("incomplete_uvs"));
+        assert_eq!(error.primitive_index, Some(0));
+
+        let mut primitive = fabricated_primitive(3, 6);
+        primitive.uvs = vec![[0.0, 0.0]; 6];
+        primitive.uv_indices = vec![0, 1, 2];
+        let error = decode(primitive, &[Some(1)]);
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("incomplete_uvs"));
+        assert_eq!(error.primitive_index, Some(0));
+
+        let mut primitive = fabricated_primitive(3, 6);
+        primitive.uvs = vec![[0.0, 0.0]; 6];
+        primitive.uv_indices = vec![0, 1, 2, 3, 4, 6];
+        let error = decode(primitive, &[Some(1)]);
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("uv_index"));
+        assert_eq!(error.primitive_index, Some(0));
+
+        let mut primitive = fabricated_primitive(3, 3);
+        primitive.material = 1;
+        let error = decode(primitive, &[Some(1)]);
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("material_index"));
+        assert_eq!(error.primitive_index, Some(0));
+    }
+
+    #[test]
+    fn zero_distance_moves_and_identical_replacements_are_noops() {
+        let placement = seam_placement().1;
+        let snapshot = placement.clone();
+        let position = placement.meshes[0].vertices[0].position.to_array();
+        let edited = placement
+            .apply(
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 0,
+                    position,
+                })],
+            )
+            .unwrap();
+        assert!(!edited.changed);
+        assert_eq!(edited.moved_vertices, 0);
+        assert_eq!(edited.added_polygons, 0);
+        assert_eq!(edited.replaced_polygons, 0);
+        assert_eq!(edited.removed_polygons, 0);
+        assert_eq!(edited.mesh, placement.meshes[0]);
+
+        let empty = placement.apply(0, &[]).unwrap();
+        assert!(!empty.changed);
+        assert_eq!(empty.mesh, placement.meshes[0]);
+
+        let face = existing_face(&placement, 0);
+        let replaced = placement
+            .apply(
+                0,
+                &[MeshOperation::ReplaceTriangle {
+                    polygon_id: 0,
+                    face,
+                }],
+            )
+            .unwrap();
+        assert!(!replaced.changed);
+        assert_eq!(replaced.replaced_polygons, 0);
+        assert_eq!(placement, snapshot);
+    }
+
+    #[test]
+    fn vertex_moves_update_positions_and_recompute_normals() {
+        let placement = seam_placement().1;
+        let snapshot = placement.clone();
+        let edited = placement
+            .apply(
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 0,
+                    position: [0.0, 1.0, 0.0],
+                })],
+            )
+            .unwrap();
+        assert!(edited.changed);
+        assert_eq!(edited.moved_vertices, 1);
+        assert_eq!(edited.mesh.vertices[0].position, Vec3::new(0.0, 1.0, 0.0));
+        assert_eq!(edited.mesh.polygons, placement.meshes[0].polygons);
+        for normal in edited.normals.values() {
+            assert!(normal.is_finite());
+            assert!((normal.length() - 1.0).abs() < 1e-5);
+        }
+        let expected = Vec3::new(1.0, 2.0, 1.0).normalize();
+        assert!((edited.normals[&0] - expected).length() < 1e-5);
+        assert_eq!(placement, snapshot);
+    }
+
+    #[test]
+    fn add_triangle_extends_dense_ids_and_normals() {
+        let placement = seam_placement().1;
+        let face = valid_face([0, 3, 2]);
+        let edited = placement
+            .apply(0, &[MeshOperation::AddTriangle(face)])
+            .unwrap();
+        assert!(edited.changed);
+        assert_eq!(edited.added_polygons, 1);
+        assert_eq!(edited.moved_vertices, 0);
+        assert_eq!(edited.replaced_polygons, 0);
+        assert_eq!(edited.removed_polygons, 0);
+        assert_eq!(
+            edited
+                .mesh
+                .polygons
+                .iter()
+                .map(|polygon| polygon.polygon_id)
+                .collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        let added = &edited.mesh.polygons[2];
+        assert_eq!(added.vertex_ids, face.vertex_ids);
+        assert_eq!(added.uvs, Some(face.uvs));
+        assert_eq!(added.material, face.material);
+        assert_eq!(added.primitive_index, ADDED_TRIANGLE_PRIMITIVE);
+        for vertex_id in 0..4 {
+            let normal = edited.normals.get(&vertex_id).unwrap();
+            assert!((normal.length() - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn replace_triangle_changes_topology_and_attributes() {
+        let mut placement = seam_placement().1;
+        placement.meshes[0]
+            .materials
+            .insert(1, Some("other".into()));
+        let face = MeshTriangleFace {
+            vertex_ids: [1, 3, 0],
+            material: 1,
+            uvs: [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]],
+        };
+        let edited = placement
+            .apply(
+                0,
+                &[MeshOperation::ReplaceTriangle {
+                    polygon_id: 0,
+                    face,
+                }],
+            )
+            .unwrap();
+        assert!(edited.changed);
+        assert_eq!(edited.replaced_polygons, 1);
+        assert_eq!(edited.mesh.polygons[0].vertex_ids, face.vertex_ids);
+        assert_eq!(edited.mesh.polygons[0].uvs, Some(face.uvs));
+        assert_eq!(edited.mesh.polygons[0].material, 1);
+        assert_eq!(edited.mesh.polygons[0].polygon_id, 0);
+        assert_eq!(edited.mesh.polygons[1], placement.meshes[0].polygons[1]);
+        for normal in edited.normals.values() {
+            assert!(normal.is_finite());
+            assert!((normal.length() - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn remove_triangle_renumbers_ids_and_drops_orphan_normals() {
+        let placement = seam_placement().1;
+        let edited = placement
+            .apply(0, &[MeshOperation::RemoveTriangle { polygon_id: 0 }])
+            .unwrap();
+        assert!(edited.changed);
+        assert_eq!(edited.removed_polygons, 1);
+        assert_eq!(edited.mesh.polygons.len(), 1);
+        assert_eq!(edited.mesh.polygons[0].polygon_id, 0);
+        assert_eq!(edited.mesh.polygons[0].vertex_ids, [1, 3, 2]);
+        assert_eq!(edited.mesh.vertices.len(), 4);
+        assert!(!edited.normals.contains_key(&0));
+        for vertex_id in [1, 2, 3] {
+            assert!(edited.normals.contains_key(&vertex_id));
+        }
+    }
+
+    #[test]
+    fn removing_the_last_triangle_is_rejected() {
+        let mut placement = seam_placement().1;
+        placement.meshes[0].polygons.truncate(1);
+        let snapshot = placement.clone();
+        let error = apply_error(
+            &placement,
+            &[MeshOperation::RemoveTriangle { polygon_id: 0 }],
+        );
+        assert_eq!(error.code, "empty_mesh");
+        assert_eq!(error.reason, Some("last_triangle"));
+        assert_eq!(error.operation, Some("remove_triangle"));
+        assert_eq!(placement, snapshot);
+    }
+
+    #[test]
+    fn invalid_references_and_attributes_are_rejected() {
+        let placement = seam_placement().1;
+        let snapshot = placement.clone();
+        let errors = [
+            placement.apply(7, &[]).unwrap_err(),
+            placement
+                .apply(
+                    0,
+                    &[MeshOperation::MoveVertex(MeshVertexMove {
+                        vertex_id: 99,
+                        position: [0.0, 0.0, 0.0],
+                    })],
+                )
+                .unwrap_err(),
+            placement
+                .apply(0, &[MeshOperation::RemoveTriangle { polygon_id: 99 }])
+                .unwrap_err(),
+            placement
+                .apply(
+                    0,
+                    &[MeshOperation::ReplaceTriangle {
+                        polygon_id: 99,
+                        face: valid_face([0, 1, 2]),
+                    }],
+                )
+                .unwrap_err(),
+            placement
+                .apply(0, &[MeshOperation::AddTriangle(valid_face([0, 1, 99]))])
+                .unwrap_err(),
+            placement
+                .apply(
+                    0,
+                    &[MeshOperation::AddTriangle(MeshTriangleFace {
+                        material: 7,
+                        ..valid_face([0, 1, 2])
+                    })],
+                )
+                .unwrap_err(),
+            placement
+                .apply(
+                    0,
+                    &[MeshOperation::AddTriangle(MeshTriangleFace {
+                        uvs: [[f32::NAN, 0.0], [0.0, 0.0], [0.0, 0.0]],
+                        ..valid_face([0, 1, 2])
+                    })],
+                )
+                .unwrap_err(),
+        ];
+        let expected = [
+            ("invalid_reference", "mesh_id", None, None),
+            ("invalid_reference", "vertex_id", Some(99), None),
+            ("invalid_reference", "polygon_id", None, Some(99)),
+            ("invalid_reference", "polygon_id", None, Some(99)),
+            ("invalid_reference", "vertex_id", Some(99), None),
+            ("invalid_reference", "material", None, None),
+            ("invalid_attribute", "uv", None, None),
+        ];
+        for (error, (code, reason, vertex_id, polygon_id)) in errors.into_iter().zip(expected) {
+            let error = mesh_error(error);
+            assert_eq!(error.code, code);
+            assert_eq!(error.reason, Some(reason));
+            assert_eq!(error.vertex_id, vertex_id);
+            assert_eq!(error.polygon_id, polygon_id);
+            assert_eq!(error.object_id, Some(7));
+            assert!(error.operation.is_some());
+        }
+        assert_eq!(placement, snapshot);
+    }
+
+    #[test]
+    fn duplicate_targets_are_rejected() {
+        let placement = seam_placement().1;
+        let movement = MeshVertexMove {
+            vertex_id: 0,
+            position: [0.0, 1.0, 0.0],
+        };
+        let error = apply_error(
+            &placement,
+            &[
+                MeshOperation::MoveVertex(movement),
+                MeshOperation::MoveVertex(movement),
+            ],
+        );
+        assert_eq!(error.code, "duplicate_target");
+        assert_eq!(error.reason, Some("vertex_id"));
+        assert_eq!(error.vertex_id, Some(0));
+        assert_eq!(error.operation, Some("move_vertex"));
+
+        let face = existing_face(&placement, 0);
+        let error = apply_error(
+            &placement,
+            &[
+                MeshOperation::RemoveTriangle { polygon_id: 0 },
+                MeshOperation::ReplaceTriangle {
+                    polygon_id: 0,
+                    face,
+                },
+            ],
+        );
+        assert_eq!(error.code, "duplicate_target");
+        assert_eq!(error.reason, Some("polygon_id"));
+        assert_eq!(error.polygon_id, Some(0));
+    }
+
+    #[test]
+    fn out_of_bound_and_non_finite_moves_are_rejected() {
+        let placement = seam_placement().1;
+        for position in [
+            [MAX_MESH_COORDINATE + 1.0, 0.0, 0.0],
+            [f32::NAN, 0.0, 0.0],
+            [f32::INFINITY, 0.0, 0.0],
+        ] {
+            let error = apply_error(
+                &placement,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 0,
+                    position,
+                })],
+            );
+            assert_eq!(error.code, "invalid_attribute");
+            assert_eq!(error.reason, Some("position"));
+            assert_eq!(error.vertex_id, Some(0));
+        }
+        let edited = placement
+            .apply(
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 0,
+                    position: [MAX_MESH_COORDINATE, 0.0, 0.0],
+                })],
+            )
+            .unwrap();
+        assert!(edited.changed);
+    }
+
+    #[test]
+    fn degenerate_triangles_are_rejected() {
+        let collinear = simple_placement(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            &[[0, 2, 3]],
+        );
+        let error = apply_error(
+            &collinear,
+            &[MeshOperation::AddTriangle(valid_face([0, 1, 2]))],
+        );
+        assert_eq!(error.code, "degenerate_triangle");
+        assert_eq!(error.reason, Some("zero_area"));
+        assert_eq!(error.operation, Some("add_triangle"));
+        assert_eq!(error.object_id, Some(1));
+
+        let error = apply_error(
+            &collinear,
+            &[MeshOperation::AddTriangle(valid_face([0, 0, 3]))],
+        );
+        assert_eq!(error.code, "degenerate_triangle");
+        assert_eq!(error.reason, Some("duplicate_vertex"));
+
+        let coincident = simple_placement(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+            ],
+            &[[0, 3, 1]],
+        );
+        let error = apply_error(
+            &coincident,
+            &[MeshOperation::AddTriangle(valid_face([0, 1, 2]))],
+        );
+        assert_eq!(error.code, "degenerate_triangle");
+        assert_eq!(error.reason, Some("coincident_vertices"));
+
+        let seam = seam_placement().1;
+        let error = apply_error(
+            &seam,
+            &[MeshOperation::MoveVertex(MeshVertexMove {
+                vertex_id: 2,
+                position: [1.0, 0.0, 0.0],
+            })],
+        );
+        assert_eq!(error.code, "degenerate_triangle");
+        assert_eq!(error.reason, Some("zero_area"));
+        assert_eq!(error.operation, Some("move_vertex"));
+        assert_eq!(error.polygon_id, Some(0));
+
+        let error = apply_error(
+            &collinear,
+            &[MeshOperation::ReplaceTriangle {
+                polygon_id: 0,
+                face: valid_face([0, 1, 2]),
+            }],
+        );
+        assert_eq!(error.code, "degenerate_triangle");
+        assert_eq!(error.operation, Some("replace_triangle"));
+    }
+
+    #[test]
+    fn operations_use_the_snapshot_ids_only() {
+        let placement = seam_placement().1;
+        let added = valid_face([0, 2, 3]);
+        let error = apply_error(
+            &placement,
+            &[
+                MeshOperation::AddTriangle(added),
+                MeshOperation::RemoveTriangle { polygon_id: 2 },
+            ],
+        );
+        assert_eq!(error.code, "invalid_reference");
+        assert_eq!(error.reason, Some("polygon_id"));
+        assert_eq!(error.polygon_id, Some(2));
+
+        let face = existing_face(&placement, 1);
+        let edited = placement
+            .apply(
+                0,
+                &[
+                    MeshOperation::MoveVertex(MeshVertexMove {
+                        vertex_id: 0,
+                        position: [0.0, 1.0, 0.0],
+                    }),
+                    MeshOperation::ReplaceTriangle {
+                        polygon_id: 1,
+                        face,
+                    },
+                ],
+            )
+            .unwrap();
+        assert!(edited.changed);
+        assert_eq!(edited.moved_vertices, 1);
+        assert_eq!(edited.replaced_polygons, 0);
+        assert_eq!(edited.mesh.polygons[1], placement.meshes[0].polygons[1]);
+    }
+
+    #[test]
+    fn operation_and_polygon_limits_are_enforced() {
+        let placement = seam_placement().1;
+        let operations =
+            vec![MeshOperation::RemoveTriangle { polygon_id: 0 }; MAX_MESH_OPERATIONS + 1];
+        let error = apply_error(&placement, &operations);
+        assert_eq!(error.code, "limit_exceeded");
+        assert_eq!(error.limit, Some("operations"));
+        assert_eq!(error.max, Some(MAX_MESH_OPERATIONS as u64));
+        assert_eq!(error.found, Some((MAX_MESH_OPERATIONS + 1) as u64));
+
+        let mut full = simple_placement(
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            &[[0, 1, 2]],
+        );
+        full.meshes[0].polygons = (0..MAX_MESH_POLYGONS)
+            .map(|polygon_id| MeshPolygon {
+                polygon_id,
+                vertex_ids: [0, 1, 2],
+                uvs: Some([[0.0, 0.0]; CORNERS_PER_POLYGON]),
+                material: 0,
+                primitive_index: 0,
+            })
+            .collect();
+        let error = apply_error(&full, &[MeshOperation::AddTriangle(valid_face([0, 1, 2]))]);
+        assert_eq!(error.code, "limit_exceeded");
+        assert_eq!(error.limit, Some("polygons"));
+        assert_eq!(error.max, Some(MAX_MESH_POLYGONS as u64));
+        assert_eq!(error.found, Some((MAX_MESH_POLYGONS + 1) as u64));
+    }
+
+    #[test]
+    fn cancelling_normals_are_reported_instead_of_stored() {
+        let placement = simple_placement(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, -1.0, 0.0],
+            ],
+            &[[0, 1, 2], [0, 1, 3]],
+        );
+        let no_op = placement
+            .apply(
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 0,
+                    position: [0.0, 0.0, 0.0],
+                })],
+            )
+            .unwrap();
+        assert!(!no_op.changed);
+        assert!(!no_op.normals.contains_key(&0));
+        assert!(!no_op.normals.contains_key(&1));
+        assert!(no_op.normals.contains_key(&2));
+        assert!(no_op.normals.contains_key(&3));
+
+        let error = apply_error(
+            &placement,
+            &[MeshOperation::MoveVertex(MeshVertexMove {
+                vertex_id: 0,
+                position: [0.5, 0.0, 0.0],
+            })],
+        );
+        assert_eq!(error.code, "inconsistent_normals");
+        assert_eq!(error.reason, Some("normal"));
+        assert_eq!(error.vertex_id, Some(0));
     }
 }
