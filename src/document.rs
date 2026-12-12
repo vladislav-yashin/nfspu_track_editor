@@ -171,6 +171,21 @@ pub struct MoveRequest {
     pub position: Position,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HistoryAction {
+    Undo,
+    Redo,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HistoryResult {
+    pub document_id: String,
+    pub revision: u64,
+    pub changed: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
+
 #[derive(Debug)]
 pub struct EditConflict;
 
@@ -668,6 +683,33 @@ impl Document {
             return Err(EditConflict.into());
         }
         self.move_selected(request.position)
+    }
+
+    pub fn history_from_mcp(
+        &mut self,
+        action: HistoryAction,
+        document_id: &str,
+        expected_revision: u64,
+    ) -> Result<HistoryResult> {
+        self.check_revision(document_id, expected_revision)?;
+        let changed = match action {
+            HistoryAction::Undo if self.can_undo() => {
+                self.undo();
+                true
+            }
+            HistoryAction::Redo if self.can_redo() => {
+                self.redo();
+                true
+            }
+            HistoryAction::Undo | HistoryAction::Redo => false,
+        };
+        Ok(HistoryResult {
+            document_id: self.id.to_string(),
+            revision: self.revision,
+            changed,
+            can_undo: self.can_undo(),
+            can_redo: self.can_redo(),
+        })
     }
 
     pub fn move_selected(&mut self, position: Position) -> Result<MoveResult> {

@@ -1,7 +1,7 @@
 use crate::{
     circuit::{self, Circuit},
     collision_edges::{CollisionEdges, EffectiveEdge, MATERIALS, material_name},
-    document::{Document, ObjectEdit, Position},
+    document::{Document, HistoryAction, ObjectEdit, Position},
     import::{Installation, SurfaceMaterial, SurfaceTexture, drawable_articles},
     mcp::{Endpoint, SharedDocument},
     object_import::{self, Asset},
@@ -54,12 +54,6 @@ enum SceneTab {
 enum GizmoMode {
     Move,
     Rotate,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HistoryAction {
-    Undo,
-    Redo,
 }
 
 impl HistoryAction {
@@ -3151,6 +3145,15 @@ impl eframe::App for Editor {
         {
             let result = self.open_circuit(&request.package, frame.gl().map(Arc::as_ref));
             let _ = request.result.send(result);
+        }
+        if let Some(request) = self.mcp.as_ref().and_then(Endpoint::take_history_request)
+            && !request.is_cancelled()
+        {
+            let result = request.execute(&self.document);
+            if result.as_ref().is_ok_and(|result| result.changed) {
+                self.clear_history_drafts();
+            }
+            request.respond(result);
         }
         self.refresh_import_meshes(frame.gl().map(Arc::as_ref));
         let palette = Palette::of(ui.ctx().theme());

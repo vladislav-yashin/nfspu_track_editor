@@ -133,6 +133,19 @@ Document-changing tools require the current `document_id` and `expected_revision
 
 Every successful edit creates exactly one entry in the same Undo and Redo history as the toolbar, increments the revision once and clears Redo. Read-only inspection and probe tools leave the revision and history unchanged. MCP edits change the in-memory document only; use **Save changes** or an export or staging tool to write files. `get_editor_context` reports `can_undo` and `can_redo`; both are false when no track is open.
 
+Call `undo` or `redo` with the current document ID and revision to traverse that shared history. The endpoint queues one history request at a time and returns `editor_busy` if another is already waiting.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 3
+}
+```
+
+A successful transition returns the same `document_id`, the new `revision`, `changed: true`, and the resulting `can_undo` and `can_redo` flags. A request that matches the current revision but targets an empty stack succeeds with `changed: false` and leaves the revision, pending editor input and both stacks unchanged. A stale document ID or revision returns `conflict` without changing the document or history.
+
+Do not retry a conflicting request with the same expected revision; read `get_editor_context` again and use its current revision and flags. If a call is canceled before the editor handles it, no history change occurs. If a timeout leaves the outcome unknown, read the context before retrying because the transition may already have run.
+
 Call `get_editor_context` after selecting a camera. Copy its `document_id`, `revision`, and `selected_camera.id` to the following `move_camera` arguments. Replace the sample position with game-space coordinates for the intended camera.
 
 ```json

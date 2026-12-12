@@ -3,7 +3,9 @@ use crate::{
     circuit_gameplay::{Direction, GameplayError, PrimitiveSurfaceAssignment, SurfaceAssignment},
     collision_edges::{self, EdgeEditError, EdgeReplacement, EffectiveEdge},
     collision_probe::CarBox,
-    document::{Document, EditConflict, MoveRequest, ObjectEdit, Position},
+    document::{
+        Document, EditConflict, HistoryAction, HistoryResult, MoveRequest, ObjectEdit, Position,
+    },
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     textures::MAX_PNG_BYTES,
 };
@@ -38,16 +40,41 @@ use tokio::runtime::{Builder, Runtime};
 
 pub type SharedDocument = Arc<Mutex<Option<Document>>>;
 type PendingOpen = Arc<Mutex<Option<OpenCircuit>>>;
+type PendingHistory = Arc<Mutex<Option<HistoryCommand>>>;
 
 pub struct OpenCircuit {
     pub package: PathBuf,
     pub result: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
 }
 
+pub struct HistoryCommand {
+    action: HistoryAction,
+    document_id: String,
+    expected_revision: u64,
+    result: tokio::sync::oneshot::Sender<Result<HistoryResult>>,
+}
+
+impl HistoryCommand {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.result.is_closed()
+    }
+
+    pub(crate) fn execute(&self, document: &SharedDocument) -> Result<HistoryResult> {
+        let mut active = document.lock().expect("editor state");
+        let document = active.as_mut().ok_or(EditConflict)?;
+        document.history_from_mcp(self.action, &self.document_id, self.expected_revision)
+    }
+
+    pub(crate) fn respond(self, result: Result<HistoryResult>) {
+        let _ = self.result.send(result);
+    }
+}
+
 #[derive(Clone)]
 struct EditorTools {
     document: SharedDocument,
     pending_open: PendingOpen,
+    pending_history: PendingHistory,
     ui: egui::Context,
     tool_router: ToolRouter<Self>,
 }
@@ -67,6 +94,13 @@ struct GenerateCircuitRequest {
 #[schemars(crate = "rmcp::schemars")]
 struct OpenCircuitRequest {
     package: PathBuf,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct HistoryTarget {
+    document_id: String,
+    expected_revision: u64,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -311,6 +345,13 @@ fn texture_error(error: anyhow::Error, code: &str) -> CallToolResult {
     }))
 }
 
+fn history_error(error: anyhow::Error) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": if error.is::<EditConflict>() { "conflict" } else { "history_unavailable" },
+        "message": error.to_string(),
+    }))
+}
+
 fn gameplay_error(error: anyhow::Error, code: &str) -> CallToolResult {
     if let Some(failed) = error.downcast_ref::<crate::validation::ValidationFailed>() {
         return CallToolResult::structured_error(json!({
@@ -457,6 +498,41 @@ impl EditorTools {
             Err(error) => CallToolResult::structured_error(json!({
                 "code": if error.is::<EditConflict>() { "conflict" } else { "invalid_object_edit" },
                 "message": error.to_string(),
+            })),
+        }
+    }
+
+    async fn request_history(
+        &self,
+        action: HistoryAction,
+        target: HistoryTarget,
+    ) -> CallToolResult {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        {
+            let mut pending = self.pending_history.lock().expect("editor state");
+            if pending.as_ref().is_some_and(HistoryCommand::is_cancelled) {
+                *pending = None;
+            }
+            if pending.is_some() {
+                return CallToolResult::structured_error(json!({
+                    "code": "editor_busy",
+                    "message": "Another history change is queued. Read the editor context before retrying.",
+                }));
+            }
+            *pending = Some(HistoryCommand {
+                action,
+                document_id: target.document_id,
+                expected_revision: target.expected_revision,
+                result: send,
+            });
+        }
+        self.ui.request_repaint();
+        match receive.await {
+            Ok(Ok(result)) => CallToolResult::structured(json!(result)),
+            Ok(Err(error)) => history_error(error),
+            Err(error) => CallToolResult::structured_error(json!({
+                "code": "history_unavailable",
+                "message": format!("Editor stopped handling the history change: {error}"),
             })),
         }
     }
@@ -792,6 +868,20 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "Undo the latest edit in the same history as the toolbar. Pass the current document ID and revision. An empty Undo stack succeeds with changed=false; a stale target returns conflict."
+    )]
+    async fn undo(&self, Parameters(target): Parameters<HistoryTarget>) -> CallToolResult {
+        self.request_history(HistoryAction::Undo, target).await
+    }
+
+    #[tool(
+        description = "Redo the latest undone edit in the same history as the toolbar. Pass the current document ID and revision. An empty Redo stack succeeds with changed=false; a stale target returns conflict."
+    )]
+    async fn redo(&self, Parameters(target): Parameters<HistoryTarget>) -> CallToolResult {
+        self.request_history(HistoryAction::Redo, target).await
+    }
+
+    #[tool(
         description = "Move the selected camera using the document ID, revision, and camera ID from get_editor_context."
     )]
     fn move_camera(&self, Parameters(request): Parameters<MoveRequest>) -> CallToolResult {
@@ -1118,6 +1208,7 @@ pub struct Endpoint {
     pub port: u16,
     runtime: Option<Runtime>,
     pending_open: PendingOpen,
+    pending_history: PendingHistory,
 }
 
 impl Endpoint {
@@ -1140,12 +1231,15 @@ impl Endpoint {
             .enforce_origin_validation()
             .with_json_response(true);
         let pending_open: PendingOpen = Default::default();
+        let pending_history: PendingHistory = Default::default();
         let requests = pending_open.clone();
+        let history = pending_history.clone();
         let service = StreamableHttpService::new(
             move || {
                 Ok(EditorTools {
                     document: document.clone(),
                     pending_open: requests.clone(),
+                    pending_history: history.clone(),
                     ui: ui.clone(),
                     tool_router: EditorTools::tool_router(),
                 })
@@ -1170,11 +1264,16 @@ impl Endpoint {
             port: address.port(),
             runtime: Some(runtime),
             pending_open,
+            pending_history,
         })
     }
 
     pub fn take_open_request(&self) -> Option<OpenCircuit> {
         self.pending_open.lock().expect("editor state").take()
+    }
+
+    pub(crate) fn take_history_request(&self) -> Option<HistoryCommand> {
+        self.pending_history.lock().expect("editor state").take()
     }
 }
 
@@ -1817,6 +1916,7 @@ mod tests {
         let tools = EditorTools {
             document: Default::default(),
             pending_open: Default::default(),
+            pending_history: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
         };
@@ -1831,6 +1931,103 @@ mod tests {
                 "selected_camera": null
             }),
         );
+    }
+
+    fn run_history_requests(
+        endpoint: Arc<Endpoint>,
+        document: SharedDocument,
+        count: usize,
+    ) -> std::thread::JoinHandle<()> {
+        std::thread::spawn(move || {
+            for _ in 0..count {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let request = loop {
+                    if let Some(request) = endpoint.take_history_request() {
+                        break request;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "Timed out waiting for a queued history request"
+                    );
+                    std::thread::sleep(Duration::from_millis(2));
+                };
+                if request.is_cancelled() {
+                    continue;
+                }
+                let result = request.execute(&document);
+                request.respond(result);
+            }
+        })
+    }
+
+    #[test]
+    fn history_tools_dispatch_over_http_and_reject_stale_targets() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 3);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(context["revision"], 1);
+        assert_eq!(context["can_undo"], true);
+        assert_eq!(context["can_redo"], false);
+        let target = json!({
+            "document_id": context["document_id"],
+            "expected_revision": context["revision"],
+        });
+
+        let undone = tool(3, "undo", target.clone());
+        assert_ne!(undone["isError"], true, "{undone:#}");
+        assert_eq!(
+            undone["structuredContent"],
+            json!({
+                "document_id": context["document_id"],
+                "revision": 2,
+                "changed": true,
+                "can_undo": false,
+                "can_redo": true,
+            })
+        );
+
+        let stale = tool(4, "undo", target);
+        assert_eq!(stale["structuredContent"]["code"], "conflict", "{stale:#}");
+        let after_stale = tool(5, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(after_stale["revision"], 2);
+        assert_eq!(after_stale["can_undo"], false);
+        assert_eq!(after_stale["can_redo"], true);
+
+        let redone = tool(
+            6,
+            "redo",
+            json!({
+                "document_id": after_stale["document_id"],
+                "expected_revision": after_stale["revision"],
+            }),
+        );
+        assert_ne!(redone["isError"], true, "{redone:#}");
+        assert_eq!(
+            redone["structuredContent"],
+            json!({
+                "document_id": context["document_id"],
+                "revision": 3,
+                "changed": true,
+                "can_undo": true,
+                "can_redo": false,
+            })
+        );
+        pump.join().unwrap();
     }
 
     fn connect(
