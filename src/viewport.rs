@@ -661,6 +661,7 @@ enum GlStateOp {
         target: u32,
         framebuffer: Option<u32>,
     },
+    BindRenderbuffer(Option<u32>),
     Viewport([i32; 4]),
     Scissor([i32; 4]),
     Enable(u32),
@@ -718,6 +719,8 @@ impl GlStateBackend for glow::Context {
     fn apply(&self, operation: GlStateOp) {
         let native_framebuffer =
             |value: u32| std::num::NonZeroU32::new(value).map(glow::NativeFramebuffer);
+        let native_renderbuffer =
+            |value: u32| std::num::NonZeroU32::new(value).map(glow::NativeRenderbuffer);
         let native_program = |value: u32| std::num::NonZeroU32::new(value).map(glow::NativeProgram);
         let native_vertex_array =
             |value: u32| std::num::NonZeroU32::new(value).map(glow::NativeVertexArray);
@@ -735,6 +738,11 @@ impl GlStateBackend for glow::Context {
                         framebuffer.and_then(native_framebuffer),
                     );
                 }
+                GlStateOp::BindRenderbuffer(renderbuffer) => glow::HasContext::bind_renderbuffer(
+                    self,
+                    glow::RENDERBUFFER,
+                    renderbuffer.and_then(native_renderbuffer),
+                ),
                 GlStateOp::Viewport([x, y, width, height]) => {
                     glow::HasContext::viewport(self, x, y, width, height);
                 }
@@ -781,6 +789,7 @@ impl GlStateBackend for glow::Context {
 struct GlState {
     draw_framebuffer: i32,
     read_framebuffer: i32,
+    renderbuffer: i32,
     viewport: [i32; 4],
     scissor_test: bool,
     scissor_box: [i32; 4],
@@ -809,6 +818,7 @@ impl GlState {
         Self {
             draw_framebuffer: gl.get_i32(glow::DRAW_FRAMEBUFFER_BINDING),
             read_framebuffer: gl.get_i32(glow::READ_FRAMEBUFFER_BINDING),
+            renderbuffer: gl.get_i32(glow::RENDERBUFFER_BINDING),
             viewport,
             scissor_test: gl.is_enabled(glow::SCISSOR_TEST),
             scissor_box,
@@ -836,6 +846,9 @@ impl GlState {
             target: glow::READ_FRAMEBUFFER,
             framebuffer: u32::try_from(self.read_framebuffer).ok(),
         });
+        gl.apply(GlStateOp::BindRenderbuffer(
+            u32::try_from(self.renderbuffer).ok(),
+        ));
         gl.apply(GlStateOp::Viewport(self.viewport));
         gl.apply(GlStateOp::Scissor(self.scissor_box));
         gl.apply(if self.scissor_test {
@@ -1568,6 +1581,7 @@ mod tests {
         struct FakeState {
             draw_framebuffer: i32,
             read_framebuffer: i32,
+            renderbuffer_binding: i32,
             viewport: [i32; 4],
             scissor_test: bool,
             scissor_box: [i32; 4],
@@ -1596,6 +1610,7 @@ mod tests {
                 match parameter {
                     glow::DRAW_FRAMEBUFFER_BINDING => state.draw_framebuffer,
                     glow::READ_FRAMEBUFFER_BINDING => state.read_framebuffer,
+                    glow::RENDERBUFFER_BINDING => state.renderbuffer_binding,
                     glow::DEPTH_WRITEMASK => i32::from(state.depth_mask),
                     glow::DEPTH_FUNC => i32::try_from(state.depth_func).unwrap(),
                     glow::CURRENT_PROGRAM => state.current_program,
@@ -1659,6 +1674,10 @@ mod tests {
                             state.read_framebuffer = value;
                         }
                     }
+                    GlStateOp::BindRenderbuffer(renderbuffer) => {
+                        state.renderbuffer_binding =
+                            renderbuffer.map_or(0, |value| i32::try_from(value).unwrap());
+                    }
                     GlStateOp::Viewport(viewport) => state.viewport = viewport,
                     GlStateOp::Scissor(box_) => state.scissor_box = box_,
                     GlStateOp::Enable(capability) => match capability {
@@ -1705,6 +1724,7 @@ mod tests {
         let original = FakeState {
             draw_framebuffer: 7,
             read_framebuffer: 8,
+            renderbuffer_binding: 15,
             viewport: [1, 2, 300, 400],
             scissor_test: true,
             scissor_box: [5, 6, 7, 8],
@@ -1730,6 +1750,7 @@ mod tests {
             let mut state = fake.state.borrow_mut();
             state.draw_framebuffer = 0;
             state.read_framebuffer = 0;
+            state.renderbuffer_binding = 0;
             state.viewport = [0, 0, 64, 64];
             state.scissor_test = false;
             state.scissor_box = [0, 0, 64, 64];
@@ -1750,6 +1771,7 @@ mod tests {
         assert_eq!(*fake.state.borrow(), original);
         let operations = fake.operations.borrow();
         assert!(operations.iter().any(|op| op.contains("BindFramebuffer")));
+        assert!(operations.iter().any(|op| op.contains("BindRenderbuffer")));
         assert!(operations.iter().any(|op| op.contains("Viewport")));
         assert!(operations.iter().any(|op| op.contains("Scissor")));
         assert!(operations.iter().any(|op| op.contains("UseProgram")));

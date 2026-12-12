@@ -378,7 +378,7 @@ A target or frame that becomes stale before the reply returns `conflict` without
 | `mesh_undrawable` | The library tag resolves but the loaded mesh has no triangles to frame. |
 | `invalid_max_dimension` | `max_dimension` is outside 1 to 2048. |
 | `preview_failed` | The isolated frame or effective pixels could not be encoded. |
-| `preview_unavailable` | The editor renderer is unavailable or stopped framing the model. |
+| `preview_unavailable` | The editor renderer is unavailable, stopped framing the model, or a preview was interrupted because `The track is changing` or `The editor is closing`. |
 | `editor_busy` | Another asset preview is already queued. |
 | `timeout` | The editor did not frame the model within five seconds. |
 | `cancelled` | The client cancelled before the model was framed. |

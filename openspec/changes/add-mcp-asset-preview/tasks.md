@@ -4,7 +4,7 @@
 
 - [x] 1.1 After `add-mcp-viewport-screenshot`, add target validation and snapshot lookup for library models and effective texture pixels. Test mismatched kinds and stale IDs.
 - [x] 1.2 After 1.1, implement isolated model framing and alpha-preserving texture sizing. Reuse bounded delivery and document both request variants. Check framing, alpha and GL state restoration against fixtures.
-- [ ] 1.3 After 1.2, test one HTTP image block per response, replacement and Undo, unknown tags, invalid combinations, repeated document IDs versus fresh revisions, timeouts and unchanged UI state.
+- [x] 1.3 After 1.2, test one HTTP image block per response, replacement and Undo, unknown tags, invalid combinations, repeated document IDs versus fresh revisions, timeouts and unchanged UI state.
 - [ ] 1.4 After 1.3, manually compare a textured imported tag and an existing library tag with the creation dialog and confirm the main viewport stays unchanged.
 
 ## 2. Regression
