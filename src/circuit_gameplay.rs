@@ -625,3 +625,143 @@ fn triangle_interval(
     }
     (from <= to).then_some((from, to))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::circuit::{Circuit, line_path, tests::oval};
+    use nfs_formats::ais::RacingLine;
+    use serde_json::json;
+    use std::fs;
+
+    const START_SLICE: usize = 37;
+
+    // The staged LSP files use CRP slice indices: file point `i` belongs to route
+    // slice `(START_SLICE + i) % count` because the package starts at the resolved start.
+    fn staged_order(points: &[Position]) -> Vec<[f32; 2]> {
+        points[START_SLICE..]
+            .iter()
+            .chain(&points[..START_SLICE])
+            .map(|point| [point[0], point[2]])
+            .collect()
+    }
+
+    fn route_order(points: &[Position]) -> Vec<[f32; 2]> {
+        points.iter().map(|point| [point[0], point[2]]).collect()
+    }
+
+    fn restore_route_order(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+        let mut restored = vec![[0.0; 2]; points.len()];
+        for (index, point) in points.iter().enumerate() {
+            restored[(START_SLICE + index) % points.len()] = *point;
+        }
+        restored
+    }
+
+    fn stage(circuit: &Circuit, prepared: &PreparedGameplay) -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        for (index, backwards) in [false, true].into_iter().enumerate() {
+            let path = directory.path().join(line_path(&circuit.id, backwards));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &prepared.lines[index]).unwrap();
+        }
+        directory
+    }
+
+    fn staged(circuit: &Circuit, directory: &std::path::Path) -> [RacingLine; 2] {
+        [false, true].map(|backwards| {
+            let bytes = fs::read(directory.join(line_path(&circuit.id, backwards))).unwrap();
+            let line = RacingLine::parse(&bytes).unwrap();
+            assert_eq!(line.header, 1);
+            assert_eq!(line.points.len(), circuit.slices().unwrap().len());
+            line
+        })
+    }
+
+    fn circuit_with_start() -> (Circuit, Vec3) {
+        let circuit = oval();
+        let start = circuit.slices().unwrap()[START_SLICE].center;
+        let mut json = serde_json::to_value(&circuit).unwrap();
+        json["start_position"] = json!(start.to_array());
+        (serde_json::from_value(json).unwrap(), start)
+    }
+
+    #[test]
+    fn derived_lines_match_both_staged_files_at_nonzero_start() {
+        let (circuit, start) = circuit_with_start();
+        let mut json = serde_json::to_value(&circuit).unwrap();
+        json["direction"] = json!("backward");
+        let circuit: Circuit = serde_json::from_value(json).unwrap();
+        let slices = circuit.slices().unwrap();
+        let prepared = circuit.prepare_gameplay().unwrap();
+        assert_eq!(prepared.start_slice, START_SLICE);
+        assert_ne!(prepared.start_slice, 0);
+        let directory = stage(&circuit, &prepared);
+        let lines = staged(&circuit, directory.path());
+        let centers: Vec<_> = slices.iter().map(|slice| slice.center.to_array()).collect();
+        let expected = staged_order(&centers);
+        assert_eq!(expected[0], [start.x, start.z]);
+        for line in &lines {
+            assert_eq!(line.points, expected);
+            // Undo the start rotation for a route-order read, as the setter expects.
+            assert_eq!(restore_route_order(&line.points), route_order(&centers));
+        }
+        assert_eq!(lines[0], lines[1]);
+    }
+
+    #[test]
+    fn explicit_lines_match_both_staged_files_at_nonzero_start() {
+        let circuit = oval();
+        let slices = circuit.slices().unwrap();
+        let start = slices[START_SLICE].center;
+        let forward: Vec<_> = slices
+            .iter()
+            .map(|slice| (slice.center + slice.right * 0.5).to_array())
+            .collect();
+        let backward: Vec<_> = slices
+            .iter()
+            .map(|slice| (slice.center - slice.right * 0.5).to_array())
+            .collect();
+        let mut json = serde_json::to_value(&circuit).unwrap();
+        json["start_position"] = json!(start.to_array());
+        json["direction"] = json!("backward");
+        json["forward_line"] = json!(forward);
+        json["backward_line"] = json!(backward);
+        let circuit: Circuit = serde_json::from_value(json).unwrap();
+        let prepared = circuit.prepare_gameplay().unwrap();
+        assert_eq!(prepared.start_slice, START_SLICE);
+        assert_ne!(prepared.start_slice, 0);
+        let directory = stage(&circuit, &prepared);
+        let lines = staged(&circuit, directory.path());
+        let forward = circuit.gameplay.forward_line.as_ref().unwrap();
+        let backward = circuit.gameplay.backward_line.as_ref().unwrap();
+        for (line, authored) in lines.iter().zip([forward, backward]) {
+            assert_eq!(line.points, staged_order(authored));
+            assert_eq!(restore_route_order(&line.points), route_order(authored));
+        }
+        // A backward race must not reverse the backward file.
+        assert_ne!(lines[0].points, lines[1].points);
+    }
+
+    #[test]
+    fn forward_only_line_derives_the_staged_backward_file() {
+        let circuit = oval();
+        let slices = circuit.slices().unwrap();
+        let start = slices[START_SLICE].center;
+        let forward: Vec<_> = slices
+            .iter()
+            .map(|slice| (slice.center + slice.right * 0.25).to_array())
+            .collect();
+        let mut json = serde_json::to_value(&circuit).unwrap();
+        json["start_position"] = json!(start.to_array());
+        json["forward_line"] = json!(forward);
+        let circuit: Circuit = serde_json::from_value(json).unwrap();
+        let prepared = circuit.prepare_gameplay().unwrap();
+        assert_eq!(prepared.start_slice, START_SLICE);
+        let directory = stage(&circuit, &prepared);
+        let lines = staged(&circuit, directory.path());
+        let forward = circuit.gameplay.forward_line.as_ref().unwrap();
+        assert_eq!(lines[0].points, staged_order(forward));
+        assert_eq!(lines[1].points, staged_order(forward));
+    }
+}

@@ -2,7 +2,7 @@
 
 ## 1. Resolve line data
 
-- [ ] 1.1 Test explicit and derived generated lines against both staged LSP files with a nonzero start.
+- [x] 1.1 Test explicit and derived generated lines against both staged LSP files with a nonzero start.
 - [ ] 1.2 Test installed role and stock resolution, missing files, bad headers, malformed pairs, count mismatch and non-finite points.
 
 ## 2. MCP read
