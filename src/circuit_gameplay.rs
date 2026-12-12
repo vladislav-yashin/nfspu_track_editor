@@ -3,6 +3,8 @@ use glam::{Vec2, Vec3};
 use nfs_formats::{ais::RacingLine, edg::EdgeFile, scn::Scene};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::io::Read;
 
 use crate::crp_export::PrimitiveId;
 
@@ -562,42 +564,121 @@ fn prepare_line(
     Ok(bytes)
 }
 
+/// One point per generated route slice; matches the circuit route maximum.
+const MAX_LINE_POINTS: usize = 8_192;
+const LINE_HEADER_LEN: usize = 4;
+const LINE_POINT_LEN: usize = 8;
+const MAX_LINE_BYTES: usize = LINE_HEADER_LEN + MAX_LINE_POINTS * LINE_POINT_LEN;
+#[cfg(test)]
+/// One full point of slack so an over-limit file is classified by its point
+/// count instead of appearing to end with a truncated pair.
+const LINE_READ_LIMIT: usize = MAX_LINE_BYTES + LINE_POINT_LEN;
+
+fn line_point_count(
+    bytes: &[u8],
+    direction: Direction,
+    expected_count: Option<usize>,
+) -> anyhow::Result<usize> {
+    let malformed = |detail: String| {
+        anyhow::Error::from(GameplayError::new(
+            "line_malformed",
+            format!("Cannot parse the {direction:?} racing line: {detail}"),
+        ))
+    };
+    let Some(body_len) = bytes.len().checked_sub(LINE_HEADER_LEN) else {
+        return Err(malformed(format!(
+            ".lsp header: file truncated at offset 0x0 (needed {LINE_HEADER_LEN} bytes)"
+        )));
+    };
+    let header = u32::from_le_bytes(
+        bytes[..LINE_HEADER_LEN]
+            .try_into()
+            .expect("the header length was checked"),
+    );
+    let remainder = body_len % LINE_POINT_LEN;
+    if remainder != 0 {
+        return Err(malformed(format!(
+            ".lsp points: declared size {LINE_POINT_LEN} does not match actual {remainder}"
+        )));
+    }
+    if header != 1 {
+        return Err(GameplayError::new(
+            "line_header",
+            format!("The {direction:?} racing line has header {header}; expected 1"),
+        )
+        .into());
+    }
+    let count = body_len / LINE_POINT_LEN;
+    if let Some(expected) = expected_count
+        && expected > MAX_LINE_POINTS
+    {
+        return Err(GameplayError {
+            point_index: Some(MAX_LINE_POINTS),
+            ..GameplayError::new(
+                "line_point_count",
+                format!(
+                    "The {direction:?} racing line expects {expected} points; the supported maximum is {MAX_LINE_POINTS}"
+                ),
+            )
+        }
+        .into());
+    }
+    if bytes.len() > MAX_LINE_BYTES {
+        let point_index =
+            expected_count.map_or(MAX_LINE_POINTS, |expected| expected.min(MAX_LINE_POINTS));
+        let expectation = expected_count.map_or_else(
+            || format!("the supported maximum is {MAX_LINE_POINTS}"),
+            |expected| format!("expected {expected}"),
+        );
+        return Err(GameplayError {
+            point_index: Some(point_index),
+            ..GameplayError::new(
+                "line_point_count",
+                format!(
+                    "The {direction:?} racing line has more than {MAX_LINE_POINTS} points; {expectation}"
+                ),
+            )
+        }
+        .into());
+    }
+    if let Some(expected) = expected_count {
+        if count != expected {
+            return Err(GameplayError {
+                point_index: Some(count.min(expected)),
+                ..GameplayError::new(
+                    "line_point_count",
+                    format!(
+                        "The {direction:?} racing line has {count} points; expected {expected}"
+                    ),
+                )
+            }
+            .into());
+        }
+    } else if count == 0 {
+        return Err(GameplayError {
+            point_index: Some(0),
+            ..GameplayError::new(
+                "line_point_count",
+                format!("The {direction:?} racing line has no points; expected at least 1"),
+            )
+        }
+        .into());
+    }
+    Ok(count)
+}
+
 pub(crate) fn parse_racing_line(
     bytes: &[u8],
     direction: Direction,
     expected_count: Option<usize>,
 ) -> anyhow::Result<Vec<[f32; 2]>> {
+    line_point_count(bytes, direction, expected_count)?;
     let line = RacingLine::parse(bytes).map_err(|error| {
         GameplayError::new(
             "line_malformed",
             format!("Cannot parse the {direction:?} racing line: {error}"),
         )
     })?;
-    if line.header != 1 {
-        return Err(GameplayError::new(
-            "line_header",
-            format!(
-                "The {direction:?} racing line has header {}; expected 1",
-                line.header
-            ),
-        )
-        .into());
-    }
-    if let Some(expected) = expected_count
-        && line.points.len() != expected
-    {
-        return Err(GameplayError {
-            point_index: Some(line.points.len().min(expected)),
-            ..GameplayError::new(
-                "line_point_count",
-                format!(
-                    "The {direction:?} racing line has {} points; expected {expected}",
-                    line.points.len()
-                ),
-            )
-        }
-        .into());
-    }
     for (index, &[x, z]) in line.points.iter().enumerate() {
         if !x.is_finite() || !z.is_finite() {
             return Err(GameplayError {
@@ -624,6 +705,15 @@ pub(crate) struct NativeRacingLine {
 }
 
 #[cfg(test)]
+fn read_racing_line(reader: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(LINE_READ_LIMIT);
+    reader
+        .take(LINE_READ_LIMIT as u64)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(test)]
 pub(crate) fn read_native_racing_line(
     installation: &std::path::Path,
     files: &crate::import::TrackFiles,
@@ -643,7 +733,7 @@ pub(crate) fn read_native_racing_line(
             )
         })?
         .to_owned();
-    let bytes = std::fs::read(installation.join(&relative)).map_err(|error| {
+    let read_error = |error: std::io::Error| {
         GameplayError::new(
             "line_missing",
             format!(
@@ -651,7 +741,9 @@ pub(crate) fn read_native_racing_line(
                 relative.display()
             ),
         )
-    })?;
+    };
+    let file = std::fs::File::open(installation.join(&relative)).map_err(read_error)?;
+    let bytes = read_racing_line(file).map_err(read_error)?;
     let points = parse_racing_line(&bytes, direction, expected_count)?;
     Ok(NativeRacingLine {
         path: relative,
@@ -1086,6 +1178,92 @@ mod tests {
             "line_point_count",
         );
         assert_eq!(error.point_index, Some(1));
+    }
+
+    #[test]
+    fn point_count_is_checked_before_decoded_values() {
+        let root = tempfile::tempdir().unwrap();
+        let error = line_error(
+            read_stock_line(
+                root.path(),
+                Direction::Forward,
+                &line_bytes(&[[f32::NAN, 0.0], [3.0, 4.0]]),
+                Some(3),
+            ),
+            "line_point_count",
+        );
+        assert!(
+            error.message.contains("has 2 points; expected 3"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn header_only_lines_without_an_expected_count_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &1u32.to_le_bytes(), None),
+            "line_point_count",
+        );
+        assert_eq!(error.point_index, Some(0));
+        assert!(error.message.contains("has no points"), "{}", error.message);
+
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &2u32.to_le_bytes(), None),
+            "line_header",
+        );
+        assert!(
+            error.message.contains("header 2; expected 1"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn supported_maximum_line_points_are_accepted() {
+        let root = tempfile::tempdir().unwrap();
+        let points = vec![[0.0, 0.0]; MAX_LINE_POINTS];
+        let line =
+            read_stock_line(root.path(), Direction::Forward, &line_bytes(&points), None).unwrap();
+        assert_eq!(line.points.len(), MAX_LINE_POINTS);
+    }
+
+    #[test]
+    fn oversized_lines_are_rejected_before_decoding() {
+        let root = tempfile::tempdir().unwrap();
+        let points = vec![[0.0, 0.0]; MAX_LINE_POINTS + 1];
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &line_bytes(&points), None),
+            "line_point_count",
+        );
+        assert_eq!(error.point_index, Some(MAX_LINE_POINTS));
+        assert!(
+            error
+                .message
+                .contains(&format!("more than {MAX_LINE_POINTS} points")),
+            "{}",
+            error.message
+        );
+
+        let error = line_error(
+            read_stock_line(
+                root.path(),
+                Direction::Forward,
+                &line_bytes(&points),
+                Some(3),
+            ),
+            "line_point_count",
+        );
+        assert_eq!(error.point_index, Some(3));
+        assert!(error.message.contains("expected 3"), "{}", error.message);
+    }
+
+    #[test]
+    fn line_reads_stop_at_the_supported_size_when_the_source_keeps_growing() {
+        let bytes = read_racing_line(std::io::repeat(0)).unwrap();
+        assert_eq!(bytes.len(), LINE_READ_LIMIT);
+        assert!(bytes.len() > MAX_LINE_BYTES);
     }
 
     #[test]
