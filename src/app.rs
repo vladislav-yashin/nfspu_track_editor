@@ -703,24 +703,36 @@ impl Editor {
 
     fn queue_viewport(&mut self, request: ViewportRequest) {
         if self.pending_viewport.is_some() {
-            request.fail_unavailable("Another viewport capture is already pending");
+            request.fail_busy("Another viewport capture is already pending");
             return;
         }
         if self.preview.is_none() {
             request.fail_unavailable("The viewport renderer is unavailable");
             return;
         }
-        if self.object_drag.is_some() {
-            request.fail_unavailable("Finish the active viewport drag before capturing");
-            return;
-        }
-        if self.viewport_is_covered() {
-            request.fail_unavailable("Close panels and dialogs before capturing the viewport");
+        if let Some(message) = self.viewport_obstruction() {
+            request.fail_unavailable(message);
             return;
         }
         if let Some(bound) = request.bind(&self.document) {
             self.pending_viewport = Some(bound);
         }
+    }
+
+    fn viewport_obstruction(&self) -> Option<&'static str> {
+        if self.object_drag.is_some() {
+            Some("Finish the active viewport drag before capturing")
+        } else if self.compact_inspector_open {
+            Some("Close the inspector before capturing the viewport")
+        } else if self.viewport_is_covered() {
+            Some("Close panels and dialogs before capturing the viewport")
+        } else {
+            None
+        }
+    }
+
+    fn viewport_paint_blocker(&self, rect: egui::Rect, overlay: Option<egui::Rect>) -> bool {
+        overlay.is_some() || !rect.is_positive() || self.viewport_obstruction().is_some()
     }
 
     fn fail_pending_viewport(&mut self, message: &str) {
@@ -737,6 +749,7 @@ impl Editor {
             || self.delete_request.is_some()
             || self.create_object_draft.is_some()
             || self.texture_import.is_some()
+            || self.glb_import.is_open()
     }
 
     fn paint_viewport_capture(
@@ -758,11 +771,7 @@ impl Editor {
             ));
             return;
         }
-        if self.object_drag.is_some()
-            || overlay.is_some()
-            || self.viewport_is_covered()
-            || !rect.is_positive()
-        {
+        if self.viewport_paint_blocker(rect, overlay) {
             bound.deliver_failure(CaptureFailure::Unavailable(
                 "The viewport is busy, covered, or incomplete".to_owned(),
             ));
@@ -3259,6 +3268,9 @@ impl eframe::App for Editor {
         self.refresh_import_meshes(frame.gl().map(Arc::as_ref));
         let palette = Palette::of(ui.ctx().theme());
         let compact = ui.available_width() < COMPACT_WIDTH;
+        if !compact {
+            self.compact_inspector_open = false;
+        }
         egui::Panel::top("toolbar")
             .frame(
                 workspace_frame(palette, Chrome::Panel)
@@ -3563,6 +3575,131 @@ mod tests {
         );
         assert!(editor.pending_viewport.is_none());
         assert!(!editor.mcp.as_ref().unwrap().has_pending_viewport());
+    }
+
+    #[test]
+    fn viewport_capture_refuses_dialogs_inspector_and_overlays() {
+        let document = crate::textures::test_support::document(Path::new(""));
+        let mut editor = test_editor(document);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0));
+        assert!(editor.viewport_obstruction().is_none());
+        assert!(!editor.viewport_paint_blocker(rect, None));
+        assert!(editor.viewport_paint_blocker(rect, Some(rect.shrink(10.0))));
+
+        editor.compact_inspector_open = true;
+        assert_eq!(
+            editor.viewport_obstruction(),
+            Some("Close the inspector before capturing the viewport")
+        );
+        assert!(editor.viewport_paint_blocker(rect, None));
+        editor.compact_inspector_open = false;
+
+        editor.glb_import.open_fixture();
+        assert!(editor.viewport_is_covered());
+        assert_eq!(
+            editor.viewport_obstruction(),
+            Some("Close panels and dialogs before capturing the viewport")
+        );
+        assert!(editor.viewport_paint_blocker(rect, None));
+
+        editor.glb_import = GlbImportDialog::default();
+        assert!(editor.viewport_paint_blocker(egui::Rect::ZERO, None));
+    }
+
+    #[test]
+    fn queueing_a_second_viewport_capture_reports_editor_busy() {
+        use crate::mcp::viewport_request_for_test;
+
+        let document = crate::textures::test_support::document(Path::new(""));
+        let (document_id, revision) = document_context(&document);
+        let mut editor = test_editor(document);
+        let (first, _first_receive) = viewport_request_for_test(
+            Some(document_id.clone()),
+            Some(revision),
+            1280,
+            Arc::new(|| false),
+        );
+        editor.pending_viewport = Some(first.bind(&editor.document).expect("active document"));
+        let (second, mut receive) =
+            viewport_request_for_test(Some(document_id), Some(revision), 1280, Arc::new(|| false));
+        editor.queue_viewport(second);
+        let failure = receive.try_recv().expect("busy reply").unwrap_err();
+        assert!(
+            matches!(&failure, CaptureFailure::Busy(message) if message.contains("pending")),
+            "{failure:?}"
+        );
+        assert!(editor.pending_viewport.is_some());
+    }
+
+    #[test]
+    fn viewport_failure_preserves_editor_state() {
+        use crate::mcp::viewport_request_for_test;
+
+        let mut document = crate::textures::test_support::document(Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        document.selected_object_id = Some(0);
+        let (document_id, revision) = document_context(&document);
+        let mut editor = test_editor(document);
+        editor.view = View::near([9.0, 8.0, 7.0]);
+        fill_history_drafts(&mut editor);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0));
+        let matrix = editor.view.matrix(rect).to_cols_array();
+        let history = history_context(&editor);
+        let selected = editor
+            .document
+            .lock()
+            .expect("editor state")
+            .as_ref()
+            .and_then(|document| document.selected_object_id);
+        let dirty = editor
+            .document
+            .lock()
+            .expect("editor state")
+            .as_ref()
+            .is_some_and(Document::has_unsaved_changes);
+
+        let endpoint = Endpoint::start(editor.document.clone(), Default::default(), None).unwrap();
+        let (request, mut receive) =
+            viewport_request_for_test(Some(document_id), Some(revision), 1280, Arc::new(|| false));
+        endpoint.queue_viewport_for_test(request);
+        editor.mcp = Some(endpoint);
+
+        let context = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::logic(&mut editor, &context, &mut frame);
+
+        let failure = receive.try_recv().unwrap().unwrap_err();
+        assert!(
+            matches!(&failure, CaptureFailure::Unavailable(message) if message.contains("renderer")),
+            "{failure:?}"
+        );
+        assert_eq!(editor.view.matrix(rect).to_cols_array(), matrix);
+        assert_eq!(history_context(&editor), history);
+        assert_eq!(
+            editor
+                .document
+                .lock()
+                .expect("editor state")
+                .as_ref()
+                .and_then(|document| document.selected_object_id),
+            selected
+        );
+        assert_eq!(
+            editor
+                .document
+                .lock()
+                .expect("editor state")
+                .as_ref()
+                .is_some_and(Document::has_unsaved_changes),
+            dirty
+        );
+        assert!(editor.draft.is_some());
+        assert!(editor.edge_draft.is_some());
+        assert!(editor.object_draft.is_some());
+        assert!(editor.object_drag.is_some());
+        assert_eq!(editor.delete_request, Some(0));
     }
 
     fn document_context(document: &Document) -> (String, u64) {

@@ -191,7 +191,7 @@ The response returns the resulting revision and created object with its new ID. 
 
 ### Capture the viewport
 
-Call `get_viewport_screenshot` to receive one inline `image/png` block and structured `document_id`, `track_id`, `revision`, `width`, and `height`. The image shows the next complete active 3D viewport with the current view, selection, and viewport annotations. Panels, dialogs, and the desktop outside the viewport are excluded.
+Call `get_viewport_screenshot` to receive one inline `image/png` block and structured `document_id`, `track_id`, `revision`, `width`, and `height`. The image shows the next complete active 3D viewport with the current view, selection, and viewport annotations. Panels, dialogs including the model import dialog, the narrow-window inspector, and the desktop outside the viewport are excluded.
 
 ```json
 {
@@ -205,7 +205,7 @@ Call `get_viewport_screenshot` to receive one inline `image/png` block and struc
 
 `max_dimension` sets the longest returned side from 1 to 2048 pixels and defaults to 1280. The image keeps the viewport aspect ratio and is never upscaled. The physical viewport readback is capped at 16 megapixels, and the encoded PNG is capped at 8 MiB; larger frames return a structured failure.
 
-The endpoint queues one capture at a time and returns `editor_busy` when another capture is waiting. A capture waits for the next drawn frame with a five-second deadline, so a client that disconnects or cancels before the frame arrives leaves no queued capture behind; a call whose frame misses the deadline returns `timeout`. If the renderer is unavailable, a drag is active, or a panel or dialog covers the viewport, the tool returns `capture_unavailable` without an image. A client can request again after the condition clears.
+The endpoint queues one capture at a time and returns `editor_busy` when another capture is queued or the previous frame is still pending. A capture waits for the next drawn frame with a five-second deadline, so a client that disconnects or cancels before the frame arrives leaves no queued capture behind; a call whose frame misses the deadline returns `timeout`. If the renderer is unavailable, a drag is active, the narrow-window inspector is open, or a panel or dialog covers the viewport, the tool returns `capture_unavailable` without an image. A client can request again after the condition clears.
 
 ### Import large GLB models
 

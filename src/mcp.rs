@@ -193,6 +193,10 @@ impl ViewportRequest {
             .result
             .send(Err(CaptureFailure::Unavailable(message.into())));
     }
+
+    pub(crate) fn fail_busy(self, message: impl Into<String>) {
+        let _ = self.result.send(Err(CaptureFailure::Busy(message.into())));
+    }
 }
 
 impl BoundViewport {
@@ -337,17 +341,22 @@ async fn dispatch_viewport(
     };
     match received {
         Ok(Ok(capture)) => complete_viewport(capture, &document),
-        Ok(Err(CaptureFailure::Stale)) => capture_error(
-            "conflict",
-            "The document changed before the viewport frame was captured",
-        ),
-        Ok(Err(CaptureFailure::Unavailable(message))) => {
-            capture_error("capture_unavailable", message)
-        }
+        Ok(Err(failure)) => capture_failure_result(failure),
         Err(error) => capture_error(
             "capture_unavailable",
             format!("Editor stopped handling the viewport capture: {error}"),
         ),
+    }
+}
+
+fn capture_failure_result(failure: CaptureFailure) -> CallToolResult {
+    match failure {
+        CaptureFailure::Stale => capture_error(
+            "conflict",
+            "The document changed before the viewport frame was captured",
+        ),
+        CaptureFailure::Busy(message) => capture_error("editor_busy", message),
+        CaptureFailure::Unavailable(message) => capture_error("capture_unavailable", message),
     }
 }
 
@@ -2493,10 +2502,17 @@ mod tests {
         let result = &reply["result"];
         assert_ne!(result["isError"], true, "{reply:#}");
         let metadata = &result["structuredContent"];
-        assert_eq!(metadata["document_id"], document_id);
-        assert_eq!(metadata["revision"], revision);
-        assert_eq!(metadata["width"], 2);
-        assert_eq!(metadata["height"], 2);
+        assert_eq!(
+            metadata,
+            &json!({
+                "document_id": document_id,
+                "track_id": "coastal",
+                "revision": revision,
+                "width": 2,
+                "height": 2,
+            }),
+            "{reply:#}"
+        );
         assert_eq!(result["content"].as_array().unwrap().len(), 1);
         assert_eq!(result["content"][0]["type"], "image");
         assert_eq!(result["content"][0]["mimeType"], "image/png");
@@ -2509,6 +2525,198 @@ mod tests {
         let document = active.as_ref().unwrap();
         assert_eq!(document.revision(), revision);
         assert_eq!(document.selected_object_id, selection);
+    }
+
+    #[test]
+    fn viewport_screenshot_carries_track_metadata_for_a_vertical_bottom_up_frame() {
+        use rmcp::model::ContentBlock;
+
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let pixels = [
+            255, 0, 0, 255, 255, 0, 0, 255, // bottom row: red
+            0, 255, 0, 255, 0, 255, 0, 255, // green
+            0, 0, 255, 255, 0, 0, 255, 255, // blue
+            255, 255, 255, 255, 255, 255, 255, 255, // top row: white
+        ];
+        let result = complete_viewport(
+            CapturedViewport {
+                frame: CapturedFrame {
+                    width: 2,
+                    height: 4,
+                    pixels: pixels.to_vec(),
+                    row_order: crate::viewport::mcp_image::RowOrder::BottomUp,
+                },
+                document_id: document_id.clone(),
+                track_id: Some("coastal".into()),
+                revision,
+                max_dimension: 1280,
+            },
+            &shared,
+        );
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(
+            result.structured_content,
+            Some(json!({
+                "document_id": document_id,
+                "track_id": "coastal",
+                "revision": revision,
+                "width": 2,
+                "height": 4,
+            }))
+        );
+        assert_eq!(result.content.len(), 1);
+        let ContentBlock::Image(content) = &result.content[0] else {
+            panic!("expected one image block");
+        };
+        assert_eq!(content.mime_type, "image/png");
+        let png = STANDARD.decode(&content.data).unwrap();
+        assert_eq!(
+            decode_png(&png),
+            (
+                2,
+                4,
+                [
+                    255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 255,
+                    0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+                ]
+                .to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn viewport_screenshot_rejects_a_frame_delivered_after_the_document_changed() {
+        use rmcp::model::ContentBlock;
+
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let capture = CapturedViewport {
+            frame: CapturedFrame {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 0, 0, 255],
+                row_order: crate::viewport::mcp_image::RowOrder::TopDown,
+            },
+            document_id,
+            track_id: None,
+            revision,
+            max_dimension: 1280,
+        };
+        let shared = Arc::new(Mutex::new(Some(document)));
+        {
+            let mut active = shared.lock().expect("editor state");
+            active
+                .as_mut()
+                .unwrap()
+                .edit_object(0, ObjectEdit::Move([9.0, 8.0, 7.0]))
+                .unwrap();
+        }
+        let result = complete_viewport(capture, &shared);
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["code"],
+            "conflict",
+            "{result:#?}"
+        );
+        assert!(
+            !result
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image(_)))
+        );
+    }
+
+    #[test]
+    fn viewport_capture_failures_map_to_documented_codes() {
+        for (failure, code) in [
+            (CaptureFailure::Stale, "conflict"),
+            (CaptureFailure::Busy("busy".into()), "editor_busy"),
+            (
+                CaptureFailure::Unavailable("unavailable".into()),
+                "capture_unavailable",
+            ),
+        ] {
+            let result = capture_failure_result(failure);
+            assert_eq!(
+                result.structured_content.unwrap()["code"],
+                code,
+                "unexpected code for {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn viewport_screenshot_recovers_after_a_structured_failure_over_http() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let call = |id| {
+            let host = host.clone();
+            let session = session.clone();
+            let document_id = document_id.clone();
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                        "params": {
+                            "name": "get_viewport_screenshot",
+                            "arguments": {
+                                "document_id": document_id,
+                                "expected_revision": revision,
+                            },
+                        },
+                    }),
+                    Duration::from_secs(5),
+                )
+            })
+        };
+
+        let first = call(3);
+        wait_for_pending_viewport(&endpoint);
+        take_queued_viewport(&endpoint).fail_unavailable("The viewport renderer is unavailable");
+        let (_, reply) = first.join().unwrap().unwrap();
+        assert_eq!(
+            reply["result"]["structuredContent"]["code"], "capture_unavailable",
+            "{reply:#}"
+        );
+        assert!(
+            !reply["result"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"))
+        );
+
+        let second = call(4);
+        wait_for_pending_viewport(&endpoint);
+        let request = take_queued_viewport(&endpoint);
+        request
+            .bind(&shared)
+            .expect("current document")
+            .deliver_frame(CapturedFrame {
+                width: 1,
+                height: 1,
+                pixels: vec![10, 20, 30, 255],
+                row_order: crate::viewport::mcp_image::RowOrder::TopDown,
+            });
+        let (_, reply) = second.join().unwrap().unwrap();
+        assert_ne!(reply["result"]["isError"], true, "{reply:#}");
+        let metadata = &reply["result"]["structuredContent"];
+        assert_eq!(metadata["document_id"], document_id);
+        assert_eq!(metadata["revision"], revision);
+        assert_eq!(metadata["width"], 1);
+        assert_eq!(metadata["height"], 1);
+        assert_eq!(reply["result"]["content"][0]["type"], "image");
+        assert_eq!(reply["result"]["content"][0]["mimeType"], "image/png");
     }
 
     #[test]
