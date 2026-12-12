@@ -558,11 +558,105 @@ fn prepare_line(
             .chain(&points[..start_slice])
             .flat_map(|point| [point.x, point.z]),
     ));
-    anyhow::ensure!(
-        RacingLine::parse(&bytes)?.points.len() == count,
-        "Generated line did not round-trip"
-    );
+    parse_racing_line(&bytes, direction, Some(count))?;
     Ok(bytes)
+}
+
+pub(crate) fn parse_racing_line(
+    bytes: &[u8],
+    direction: Direction,
+    expected_count: Option<usize>,
+) -> anyhow::Result<Vec<[f32; 2]>> {
+    let line = RacingLine::parse(bytes).map_err(|error| {
+        GameplayError::new(
+            "line_malformed",
+            format!("Cannot parse the {direction:?} racing line: {error}"),
+        )
+    })?;
+    if line.header != 1 {
+        return Err(GameplayError::new(
+            "line_header",
+            format!(
+                "The {direction:?} racing line has header {}; expected 1",
+                line.header
+            ),
+        )
+        .into());
+    }
+    if let Some(expected) = expected_count
+        && line.points.len() != expected
+    {
+        return Err(GameplayError {
+            point_index: Some(line.points.len().min(expected)),
+            ..GameplayError::new(
+                "line_point_count",
+                format!(
+                    "The {direction:?} racing line has {} points; expected {expected}",
+                    line.points.len()
+                ),
+            )
+        }
+        .into());
+    }
+    for (index, &[x, z]) in line.points.iter().enumerate() {
+        if !x.is_finite() || !z.is_finite() {
+            return Err(GameplayError {
+                point_index: Some(index),
+                position: Some(Box::new([x, 0.0, z])),
+                ..GameplayError::new(
+                    "line_non_finite",
+                    format!("The {direction:?} racing line point {index} is not finite"),
+                )
+            }
+            .into());
+        }
+    }
+    Ok(line.points)
+}
+
+/// Resolves a native LSP through the active track source, including loader roles.
+/// Gated until the MCP racing-line read registers the tool that consumes it.
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct NativeRacingLine {
+    pub path: std::path::PathBuf,
+    pub points: Vec<[f32; 2]>,
+}
+
+#[cfg(test)]
+pub(crate) fn read_native_racing_line(
+    installation: &std::path::Path,
+    files: &crate::import::TrackFiles,
+    direction: Direction,
+    expected_count: Option<usize>,
+) -> anyhow::Result<NativeRacingLine> {
+    let native = crate::circuit::line_path(&files.id, direction == Direction::Backward);
+    let relative = files
+        .source_path(&native)
+        .ok_or_else(|| {
+            GameplayError::new(
+                "line_missing",
+                format!(
+                    "The {direction:?} racing line resource {} is not declared by the active track source",
+                    native.display()
+                ),
+            )
+        })?
+        .to_owned();
+    let bytes = std::fs::read(installation.join(&relative)).map_err(|error| {
+        GameplayError::new(
+            "line_missing",
+            format!(
+                "Cannot read the {direction:?} racing line {}: {error}",
+                relative.display()
+            ),
+        )
+    })?;
+    let points = parse_racing_line(&bytes, direction, expected_count)?;
+    Ok(NativeRacingLine {
+        path: relative,
+        points,
+    })
 }
 
 fn xz(point: Vec3) -> Vec2 {
@@ -629,10 +723,16 @@ fn triangle_interval(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::circuit::{Circuit, line_path, tests::oval};
+    use crate::{
+        circuit::{Circuit, line_path, tests::oval},
+        import::{Installation, TrackFiles},
+    };
     use nfs_formats::ais::RacingLine;
     use serde_json::json;
-    use std::fs;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
 
     const START_SLICE: usize = 37;
 
@@ -763,5 +863,259 @@ mod tests {
         let forward = circuit.gameplay.forward_line.as_ref().unwrap();
         assert_eq!(lines[0].points, staged_order(forward));
         assert_eq!(lines[1].points, staged_order(forward));
+    }
+
+    fn line_bytes(points: &[[f32; 2]]) -> Vec<u8> {
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        for point in points {
+            bytes.extend(point[0].to_le_bytes());
+            bytes.extend(point[1].to_le_bytes());
+        }
+        bytes
+    }
+
+    fn stock_files(id: &str) -> TrackFiles {
+        TrackFiles {
+            id: id.into(),
+            camera_scene: None,
+            object_scene: None,
+            geometry: format!("GameData/Track/{id}.crp").into(),
+            fsh: format!("GameData/Track/{id}.fsh").into(),
+            edg: None,
+            package: None,
+        }
+    }
+
+    fn installed_files(root: &Path) -> TrackFiles {
+        let directory = root.join("CustomTracks/test_track");
+        fs::create_dir_all(&directory).unwrap();
+        for name in [
+            "test_track.crp",
+            "test_track.fsh",
+            "test_track.edg",
+            "test_track.env",
+            "test_track.map",
+            "test_track_fstart.scn",
+            "test_track_bstart.scn",
+        ] {
+            fs::write(directory.join(name), []).unwrap();
+        }
+        fs::write(
+            directory.join("east.lsp"),
+            line_bytes(&[[10.0, 11.0], [12.0, 13.0]]),
+        )
+        .unwrap();
+        fs::write(
+            directory.join("west.lsp"),
+            line_bytes(&[[20.0, 21.0], [22.0, 23.0]]),
+        )
+        .unwrap();
+        let manifest = json!({
+            "schema": 1,
+            "id": "test_track",
+            "name": "Test Track",
+            "resources": {
+                "geometry": "test_track.crp",
+                "textures": "test_track.fsh",
+                "edges": "test_track.edg",
+                "environment": "test_track.env",
+                "map": "test_track.map",
+                "start_forward": "test_track_fstart.scn",
+                "start_backward": "test_track_bstart.scn",
+                "racing_line_forward": "east.lsp",
+                "racing_line_backward": "west.lsp"
+            }
+        });
+        fs::write(
+            directory.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let installation = Installation::discover(root).unwrap();
+        assert_eq!(installation.tracks.len(), 1);
+        assert!(installation.tracks[0].package.is_some());
+        installation.tracks.into_iter().next().unwrap()
+    }
+
+    fn read_stock_line(
+        root: &Path,
+        direction: Direction,
+        bytes: &[u8],
+        expected_count: Option<usize>,
+    ) -> anyhow::Result<NativeRacingLine> {
+        let files = stock_files("test_track");
+        let path = root.join(line_path("test_track", direction == Direction::Backward));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        read_native_racing_line(root, &files, direction, expected_count)
+    }
+
+    fn line_error(result: anyhow::Result<NativeRacingLine>, code: &str) -> GameplayError {
+        let error = result.err().unwrap_or_else(|| panic!("expected {code}"));
+        let error = error
+            .downcast::<GameplayError>()
+            .unwrap_or_else(|error| panic!("expected a gameplay error: {error:#}"));
+        assert_eq!(error.code, code, "{}", error.message);
+        error
+    }
+
+    #[test]
+    fn installed_package_line_roles_resolve_forward_and_backward() {
+        let root = tempfile::tempdir().unwrap();
+        let files = installed_files(root.path());
+        let forward =
+            read_native_racing_line(root.path(), &files, Direction::Forward, None).unwrap();
+        assert_eq!(
+            forward.path,
+            PathBuf::from("CustomTracks")
+                .join("test_track")
+                .join("east.lsp")
+        );
+        assert_eq!(forward.points, vec![[10.0, 11.0], [12.0, 13.0]]);
+        let backward =
+            read_native_racing_line(root.path(), &files, Direction::Backward, None).unwrap();
+        assert_eq!(
+            backward.path,
+            PathBuf::from("CustomTracks")
+                .join("test_track")
+                .join("west.lsp")
+        );
+        assert_eq!(backward.points, vec![[20.0, 21.0], [22.0, 23.0]]);
+    }
+
+    #[test]
+    fn stock_track_lines_resolve_from_the_native_work_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let forward = read_stock_line(
+            root.path(),
+            Direction::Forward,
+            &line_bytes(&[[1.0, 2.0], [3.0, 4.0]]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(forward.path, line_path("test_track", false));
+        assert_eq!(forward.points, vec![[1.0, 2.0], [3.0, 4.0]]);
+        let backward = read_stock_line(
+            root.path(),
+            Direction::Backward,
+            &line_bytes(&[[5.0, 6.0], [7.0, 8.0]]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(backward.path, line_path("test_track", true));
+        assert_eq!(backward.points, vec![[5.0, 6.0], [7.0, 8.0]]);
+    }
+
+    #[test]
+    fn missing_line_files_report_line_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let error = line_error(
+            read_native_racing_line(
+                root.path(),
+                &stock_files("test_track"),
+                Direction::Forward,
+                None,
+            ),
+            "line_missing",
+        );
+        assert!(
+            error.message.contains("test_track0.lsp"),
+            "{}",
+            error.message
+        );
+
+        let files = installed_files(root.path());
+        fs::remove_file(root.path().join("CustomTracks/test_track/west.lsp")).unwrap();
+        let error = line_error(
+            read_native_racing_line(root.path(), &files, Direction::Backward, None),
+            "line_missing",
+        );
+        assert!(error.message.contains("west.lsp"), "{}", error.message);
+    }
+
+    #[test]
+    fn bad_line_headers_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&line_bytes(&[[1.0, 2.0]])[4..]);
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &bytes, None),
+            "line_header",
+        );
+        assert!(
+            error.message.contains("header 2; expected 1"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn malformed_line_pairs_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.extend([1, 2, 3, 4, 5, 6]);
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &bytes, None),
+            "line_malformed",
+        );
+        assert!(error.message.contains(".lsp points"), "{}", error.message);
+
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &[0, 1, 2], None),
+            "line_malformed",
+        );
+        assert!(error.message.contains(".lsp header"), "{}", error.message);
+    }
+
+    #[test]
+    fn line_point_counts_must_match_the_expected_size() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = line_bytes(&[[1.0, 2.0], [3.0, 4.0]]);
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &bytes, Some(3)),
+            "line_point_count",
+        );
+        assert_eq!(error.point_index, Some(2));
+        assert!(
+            error.message.contains("has 2 points; expected 3"),
+            "{}",
+            error.message
+        );
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &bytes, Some(1)),
+            "line_point_count",
+        );
+        assert_eq!(error.point_index, Some(1));
+    }
+
+    #[test]
+    fn non_finite_line_points_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let error = line_error(
+            read_stock_line(
+                root.path(),
+                Direction::Forward,
+                &line_bytes(&[[f32::NAN, 0.0]]),
+                None,
+            ),
+            "line_non_finite",
+        );
+        assert_eq!(error.point_index, Some(0));
+        let position = error.position.as_deref().unwrap();
+        assert!(position[0].is_nan());
+        assert_eq!(position[1], 0.0);
+        assert_eq!(position[2], 0.0);
+
+        let error = line_error(
+            read_stock_line(
+                root.path(),
+                Direction::Forward,
+                &line_bytes(&[[1.0, 2.0], [3.0, f32::INFINITY]]),
+                None,
+            ),
+            "line_non_finite",
+        );
+        assert_eq!(error.point_index, Some(1));
+        assert!(error.position.unwrap()[2].is_infinite());
     }
 }
