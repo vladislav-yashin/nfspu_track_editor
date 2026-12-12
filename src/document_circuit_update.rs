@@ -130,10 +130,15 @@ impl Document {
     pub(crate) fn commit_circuit_replacement(
         &mut self,
         prepared: PreparedUpdate,
-    ) -> CircuitUpdateResult {
+    ) -> Result<CircuitUpdateResult> {
         let changed = prepared.replacement.is_some();
         if let Some((road, objects, edges)) = prepared.replacement {
-            let previous_edges = self.edges.as_ref().expect("Preflight requires an EDG");
+            let previous_edges = self.edges.as_ref().ok_or_else(|| {
+                GameplayError::new(
+                    "circuit_edge_override",
+                    "The generated EDG edge resource is missing",
+                )
+            })?;
             let mut gameplay = (*self.gameplay).clone();
             gameplay.route = Some(Arc::clone(&road.route));
             let selected_object = self
@@ -169,12 +174,12 @@ impl Document {
                 }),
             });
         }
-        CircuitUpdateResult {
+        Ok(CircuitUpdateResult {
             document_id: self.id.to_string(),
             revision: self.revision,
             changed,
             summary: prepared.summary,
-        }
+        })
     }
 
     pub(super) fn apply_circuit_road(&mut self, state: &RoadState) {
@@ -793,6 +798,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn committing_a_prepared_route_without_edges_returns_a_structured_error() {
+        let root = tempfile::tempdir().unwrap();
+        let original = oval();
+        let mut document = document(root.path(), &original);
+        let prepared = document
+            .prepare_circuit_replacement(resized(&original), |gameplay| CircuitUpdateGameplay {
+                effective: gameplay.clone(),
+                indexed: IndexedReplacements::default(),
+            })
+            .unwrap();
+        document.edges = None;
+        let error = document.commit_circuit_replacement(prepared).err().unwrap();
+        assert_eq!(
+            error.downcast_ref::<GameplayError>().unwrap().code,
+            "circuit_edge_override"
+        );
+        assert_eq!(document.revision(), 0);
+        assert_eq!(document.history_lengths(), (0, 0));
+        assert!(document.circuit_render_state().1.is_none());
+    }
+
+    #[test]
+    fn outside_route_collision_range_does_not_identify_a_primitive() {
+        let root = tempfile::tempdir().unwrap();
+        let original = oval();
+        let geometry = generated_geometry(&original);
+        let crp = Crp::parse(&geometry).unwrap();
+        let mut articles = crp
+            .articles(&geometry)
+            .unwrap()
+            .iter()
+            .map(|article| copy_parts(&crp, &geometry, &article.parts).unwrap())
+            .collect::<Vec<_>>();
+        let mut extra = articles[0].clone();
+        extra[1] = NewPart::level(tags::NAME, b"Road 999\0".to_vec());
+        articles.push(extra);
+        let levels = crp
+            .level
+            .iter()
+            .filter(|entry| !entry.is_level(tags::ARTI))
+            .chain(&crp.material_entries);
+        let geometry =
+            write_circuit(articles, copy_parts(&crp, &geometry, levels).unwrap()).unwrap();
+        let document = document_with_geometry(root.path(), &original, geometry);
+        let error = reject(&document, resized(&original), "circuit_mesh_override");
+        let error = error.downcast_ref::<GameplayError>().unwrap();
+        assert!(error.article_id.is_some());
+        assert!(error.message.contains("Road 999"));
+        assert!(error.message.contains("outside-route"));
+        assert!(error.primitive_id.is_none());
+    }
+
+    #[test]
     fn primitive_overrides_and_saved_mesh_changes_name_the_road_primitive() {
         let root = tempfile::tempdir().unwrap();
         let original = oval();
@@ -1076,7 +1134,7 @@ pub(crate) mod tests {
                 indexed: IndexedReplacements::default(),
             })
             .unwrap();
-        assert!(document.commit_circuit_replacement(update).changed);
+        assert!(document.commit_circuit_replacement(update).unwrap().changed);
         let after = document.road_geometry_source();
         let after_crp = Crp::parse(after).unwrap();
         let after_articles = after_crp.articles(after).unwrap();

@@ -79,10 +79,9 @@ pub(crate) fn replace_circuit_road(
                         format!(" at section {section}, primitive {primitive}")
                     }
                     (Some(section), None) => format!(" starting at section {section}"),
-                    (None, Some(primitive)) => {
-                        format!(" at primitive {primitive}, outside the route")
+                    (None, _) => {
+                        " (article has an invalid or outside-route section range)".to_owned()
                     }
-                    _ => String::new(),
                 };
                 return Err(GameplayError {
                     section,
@@ -194,11 +193,11 @@ fn matches_circuit_collision(
     else {
         return Err((None, None));
     };
+    if start.saturating_add(article.primitives.len()) > slices.len() {
+        return Err((None, None));
+    }
     if article.transform.is_some() || article.primitives.is_empty() {
         return Err(((start < slices.len()).then_some(start), None));
-    }
-    if start.saturating_add(article.primitives.len()) > slices.len() {
-        return Err((None, Some(slices.len().saturating_sub(start))));
     }
     for (primitive_id, primitive) in article.primitives.iter().enumerate() {
         let section = start + primitive_id;

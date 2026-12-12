@@ -2108,7 +2108,7 @@ impl EditorTools {
                 !context.ct.is_cancelled(),
                 GameplayError::new("cancelled", "Circuit update was cancelled")
             );
-            Ok(document.commit_circuit_replacement(prepared?))
+            document.commit_circuit_replacement(prepared?)
         })
         .await
         .context("Circuit update worker stopped")
@@ -5179,6 +5179,7 @@ mod tests {
         use crate::{
             circuit::tests::oval,
             document::circuit_update::tests::{http_fixture, probe_bytes, resized},
+            document::tests::with_unchanged_sources,
             objects::MeshKey,
         };
         use nfs_formats::crp::Crp;
@@ -5293,12 +5294,21 @@ mod tests {
             initial_history
         );
 
-        let changed = read(24, "update_circuit", request(3, &replacement));
+        let changed = with_unchanged_sources(&[root.path()], || {
+            read(24, "update_circuit", request(3, &replacement))
+        });
         assert_eq!(changed["revision"], 4);
         assert_eq!(changed["changed"], true);
         assert_eq!(changed["track_id"], original.id);
         assert_eq!(changed["slice_count"], replacement.slices().unwrap().len());
         let after = bytes();
+        let retry = with_unchanged_sources(&[root.path()], || {
+            tool(25, "update_circuit", request(3, &replacement))
+        });
+        assert_eq!(retry["isError"], true, "{retry:#}");
+        assert_eq!(retry["structuredContent"]["code"], "conflict", "{retry:#}");
+        assert_eq!(read(26, "get_editor_context", json!({}))["revision"], 4);
+        assert_eq!(bytes(), after);
         let after_probes = probes(30, 4);
         for (before, after) in before_probes.iter().zip(&after_probes) {
             assert!(
@@ -5386,6 +5396,60 @@ mod tests {
             document.object(later).unwrap().transform.position,
             [12.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn update_circuit_rejects_a_missing_marker_over_http() {
+        use crate::{
+            circuit::{marker, tests::oval},
+            document::{
+                circuit_update::tests::{http_fixture, resized},
+                tests::with_unchanged_sources,
+            },
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let original = oval();
+        let replacement = resized(&original);
+        let (document, placement) = http_fixture(root.path(), &original);
+        let marker = marker(&original.id);
+        std::fs::remove_file(root.path().join(&marker)).unwrap();
+        let revision = document.revision();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let scene = json!(document.object(placement).unwrap());
+        let edges = document.edges.as_ref().unwrap().serialize().unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let response = with_unchanged_sources(&[root.path()], || {
+            call(
+                2,
+                "tools/call",
+                json!({
+                    "name": "update_circuit",
+                    "arguments": {
+                        "document_id": document_id, "expected_revision": revision,
+                        "centerline": replacement.centerline, "width": replacement.width,
+                    }
+                }),
+            )
+        });
+        let error = &response["result"]["structuredContent"];
+        assert_eq!(response["result"]["isError"], true, "{response:#}");
+        assert_eq!(error["code"], "invalid_circuit_marker");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains(marker.to_str().unwrap())
+        );
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert!(document.circuit_render_state().1.is_none());
+        assert_eq!(document.edges.as_ref().unwrap().serialize().unwrap(), edges);
+        assert_eq!(json!(document.object(placement).unwrap()), scene);
     }
 
     #[test]

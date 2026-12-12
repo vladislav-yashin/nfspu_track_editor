@@ -8,7 +8,7 @@
 ## 2. Commit and stage
 
 - [x] 2.1 Implement the typed call and verify no-op, concurrent revision change, single-step Undo and Redo with probes.
-- [ ] 2.2 Stage and reopen an updated circuit. Compare both lines, start scenes, map, EDG, marker, registration and untouched resource hashes.
+- [x] 2.2 Stage and reopen an updated circuit. Compare both lines, start scenes, map, EDG, marker, registration and untouched resource hashes.
 - [ ] 2.3 Document the request and conflict policy and run the README example on a generated fixture.
 
 ## 3. Integration
