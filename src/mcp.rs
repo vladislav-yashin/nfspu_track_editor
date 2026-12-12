@@ -5175,6 +5175,65 @@ mod tests {
     }
 
     #[test]
+    fn readme_update_circuit_example_matches_http_responses() {
+        use crate::{
+            circuit::{generate, tests::oval},
+            document::tests::{circuit_template, reopen_circuit, with_unchanged_sources},
+        };
+
+        let template = tempfile::tempdir().unwrap();
+        let packages = tempfile::tempdir().unwrap();
+        circuit_template(template.path());
+        let mut route = oval();
+        route.id = "test_oval".to_owned();
+        let package = generate(&route, template.path(), "coastal", packages.path(), &[]).unwrap();
+        let document = reopen_circuit(&package, &route.id);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let context = call(2, "tools/call", json!({"name": "get_editor_context"}));
+        let context = &context["result"]["structuredContent"];
+
+        let example = include_str!("../README.md")
+            .split_once("#### Example: Widen the test oval")
+            .unwrap()
+            .1
+            .split_once("### Export a Track Loader package")
+            .unwrap()
+            .0;
+        let [mut request, mut changed, mut unchanged]: [Value; 3] = example
+            .split("```json")
+            .skip(1)
+            .map(|block| serde_json::from_str(block.split_once("```").unwrap().0).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        for value in [&mut request, &mut changed, &mut unchanged] {
+            assert_eq!(value["document_id"], "<document_id>");
+            value["document_id"] = context["document_id"].clone();
+        }
+        assert_eq!(request["centerline"], "<centerline from route.json>");
+        request["centerline"] = json!(route.centerline);
+        assert_eq!(context["revision"], request["expected_revision"]);
+
+        with_unchanged_sources(&[template.path(), &package], || {
+            for (id, expected) in [(3, changed), (4, unchanged)] {
+                let response = call(
+                    id,
+                    "tools/call",
+                    json!({"name": "update_circuit", "arguments": request}),
+                );
+                let result = &response["result"];
+                assert_ne!(result["isError"], true, "{response:#}");
+                assert_eq!(result["structuredContent"], expected);
+                request["expected_revision"] = result["structuredContent"]["revision"].clone();
+            }
+        });
+        let active = shared.lock().unwrap();
+        assert_eq!(active.as_ref().unwrap().history_lengths(), (1, 0));
+    }
+
+    #[test]
     fn update_circuit_round_trips_one_history_entry_over_http() {
         use crate::{
             circuit::tests::oval,
@@ -5452,6 +5511,69 @@ mod tests {
         assert_eq!(json!(document.object(placement).unwrap()), scene);
     }
 
+    // Both tests use the single detached-preparation hook.
+    static CIRCUIT_PREPARATION_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn update_circuit_reports_missing_edg_over_http() {
+        use crate::{
+            circuit::tests::oval,
+            document::{
+                circuit_update::tests::{http_fixture, resized},
+                tests::with_unchanged_sources,
+            },
+        };
+
+        let _preparation = CIRCUIT_PREPARATION_TEST.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let original = oval();
+        let (document, placement) = http_fixture(root.path(), &original);
+        let replacement = resized(&original);
+        let revision = document.revision();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let object = json!(document.object(placement).unwrap());
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let active = shared.clone();
+        *CIRCUIT_PREPARED.lock().unwrap() = Some((
+            document_id.clone(),
+            Box::new(move || active.lock().unwrap().as_mut().unwrap().edges = None),
+        ));
+
+        // The first call loses EDG at commit time; the second has no EDG at preflight.
+        with_unchanged_sources(&[root.path()], || {
+            for id in [2, 3] {
+                let response = call(
+                    id,
+                    "tools/call",
+                    json!({
+                        "name": "update_circuit",
+                        "arguments": {
+                            "document_id": document_id, "expected_revision": revision,
+                            "centerline": replacement.centerline, "width": replacement.width,
+                        }
+                    }),
+                );
+                assert_eq!(response["result"]["isError"], true, "{response:#}");
+                assert_eq!(
+                    response["result"]["structuredContent"],
+                    json!({
+                        "code": "circuit_edge_override",
+                        "message": "The generated EDG edge resource is missing"
+                    })
+                );
+            }
+        });
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert!(document.edges.is_none());
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert!(document.circuit_render_state().1.is_none());
+        assert_eq!(json!(document.object(placement).unwrap()), object);
+    }
+
     #[test]
     fn update_circuit_rechecks_revision_after_detached_preparation_over_http() {
         use crate::{
@@ -5459,6 +5581,7 @@ mod tests {
             document::circuit_update::tests::{http_fixture, probe_bytes, resized},
         };
 
+        let _preparation = CIRCUIT_PREPARATION_TEST.lock().unwrap();
         let root = tempfile::tempdir().unwrap();
         let original = oval();
         let replacement = resized(&original);

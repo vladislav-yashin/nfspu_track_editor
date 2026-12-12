@@ -4082,7 +4082,7 @@ pub(crate) mod tests {
         result
     }
 
-    fn circuit_template(root: &Path) {
+    pub(crate) fn circuit_template(root: &Path) {
         use crate::{circuit, circuit_registration as registration, import::package_track_path};
 
         let mut catalogue = vec![0; nfs_formats::career::TRACK_RECORD_SIZE];
@@ -4120,7 +4120,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn reopen_circuit(root: &Path, id: &str) -> Document {
+    pub(crate) fn reopen_circuit(root: &Path, id: &str) -> Document {
         let track = crate::import::Installation::discover(root)
             .unwrap()
             .load(id)
@@ -4157,6 +4157,89 @@ pub(crate) mod tests {
         assert!(document.has_unsaved_changes());
     }
 
+    const AUTHORED_SCENERY: &str = "Authored scenery";
+
+    fn prepend_circuit_scenery(bytes: &[u8], scenery: Vec<crate::crp_export::NewPart>) -> Vec<u8> {
+        use crate::crp_export::{copy_parts, write_circuit};
+        use nfs_formats::crp::{Crp, tags};
+
+        let crp = Crp::parse(bytes).unwrap();
+        let mut articles = vec![scenery];
+        for article in crp.articles(bytes).unwrap() {
+            articles.push(copy_parts(&crp, bytes, &article.parts).unwrap());
+        }
+        let levels = crp
+            .level
+            .iter()
+            .filter(|entry| !entry.is_level(tags::ARTI))
+            .chain(&crp.material_entries);
+        write_circuit(articles, copy_parts(&crp, bytes, levels).unwrap()).unwrap()
+    }
+
+    fn seed_circuit_scenery(root: &Path, id: &str) -> Vec<crate::crp_export::NewPart> {
+        use crate::crp_export::{NewPart, copy_parts, primitive_parts, sort_parts};
+        use nfs_formats::crp::{Crp, tags};
+
+        let path = crate::import::package_track_path(id, ".crp");
+        let bytes = fs::read(root.join(&path)).unwrap();
+        let crp = Crp::parse(&bytes).unwrap();
+        let (article, mut geometry) = crp
+            .articles(&bytes)
+            .unwrap()
+            .into_iter()
+            .find_map(|article| {
+                let geometry = crp.article_geometry(&bytes, &article).unwrap();
+                geometry
+                    .name
+                    .starts_with("Circuit surface ")
+                    .then_some((article, geometry))
+            })
+            .unwrap();
+        let mut scenery = copy_parts(&crp, &bytes, [article.level(tags::BASE).unwrap()]).unwrap();
+        scenery.push(NewPart::level(
+            tags::NAME,
+            format!("{AUTHORED_SCENERY}\0").into_bytes(),
+        ));
+        for primitive in &mut geometry.primitives {
+            for position in &mut primitive.positions {
+                position[0] += 300.0;
+            }
+        }
+        scenery.extend(primitive_parts(&geometry.primitives).unwrap());
+        sort_parts(&mut scenery[2..]);
+        // Put it before the generated runs so its ID can survive a shrink.
+        write_resource(
+            root,
+            &path,
+            &prepend_circuit_scenery(&bytes, scenery.clone()),
+        );
+        scenery
+    }
+
+    fn circuit_scenery(document: &Document) -> &Object {
+        let object = document
+            .objects()
+            .find(|object| object.name == AUTHORED_SCENERY)
+            .unwrap();
+        assert_eq!(object.source, MeshKey::Crp(0));
+        object
+    }
+
+    fn add_circuit_placement(document: &mut Document) -> usize {
+        let tag = u32::from_le_bytes(*b"PROP");
+        document.load_assets(vec![crate::objects::LibraryAsset {
+            tag,
+            name: "Authored placement".to_owned(),
+            fourcc: "PROP".to_owned(),
+        }]);
+        document
+            .create_object(tag, [20.0, 0.0, 30.0], [0.0; 3])
+            .unwrap()
+            .object
+            .unwrap()
+            .id
+    }
+
     #[test]
     fn updated_circuit_stages_and_reopens_under_its_original_identity() {
         use crate::{
@@ -4189,14 +4272,22 @@ pub(crate) mod tests {
         });
         // A legacy map in the source distinguishes regeneration from copying.
         write_resource(&source, &native(".map"), b"[header]\ncount=0\n");
+        let scenery = seed_circuit_scenery(&source, id);
         let roots = [template_root.path(), source.as_path()];
         let mut document = with_unchanged_sources(&roots, || reopen_circuit(&source, id));
+        let scenery_id = circuit_scenery(&document).id;
+        let placement_id = with_unchanged_sources(&roots, || add_circuit_placement(&mut document));
+        let placement = document.object(placement_id).unwrap().clone();
         let mut replacement = resized(&original);
         replacement.width = Some(18.0);
         assert!(replacement.slices().unwrap().len() > original.slices().unwrap().len());
         with_unchanged_sources(&roots, || {
             replace_circuit_route(&mut document, &replacement)
         });
+        assert_eq!(circuit_scenery(&document).id, scenery_id);
+        let retained = document.object(placement_id).unwrap();
+        assert_eq!(retained.source, placement.source);
+        assert_eq!(retained.transform, placement.transform);
         assert!(!document.geometry_objects_changed());
         let reject_save = |document: &mut Document| {
             assert!(document.has_unsaved_changes());
@@ -4229,16 +4320,6 @@ pub(crate) mod tests {
         });
         replacement.gameplay.backward_line = Some(backward_line);
 
-        let tag = u32::from_le_bytes(*b"PROP");
-        document.load_assets(vec![crate::objects::LibraryAsset {
-            tag,
-            name: "Authored placement".to_owned(),
-            fourcc: "PROP".to_owned(),
-        }]);
-        let position = [20.0, 0.0, 30.0];
-        with_unchanged_sources(&roots, || {
-            document.create_object(tag, position, [0.0; 3]).unwrap();
-        });
         reject_save(&mut document);
         let authored_scene = document.scene_bytes().unwrap();
         let authored_camera = document.camera_bytes().unwrap();
@@ -4260,6 +4341,7 @@ pub(crate) mod tests {
         let raw_geometry = expected.geometry(&source_geometry).unwrap();
         let (geometry, _) =
             crate::crp_export::static_circuit(&raw_geometry, id, &[], false).unwrap();
+        let geometry = prepend_circuit_scenery(&geometry, scenery);
         let mut regenerated = BTreeMap::from([
             (native(".crp"), geometry),
             (native(".map"), expected.map.to_vec()),
@@ -4328,6 +4410,10 @@ pub(crate) mod tests {
         let staged_roots = [roots[0], roots[1], staged.as_path()];
         let reopened = with_unchanged_sources(&staged_roots, || reopen_circuit(&staged, id));
         assert_eq!(reopened.camera_positions().next(), Some(camera));
+        assert_eq!(
+            circuit_scenery(&reopened).transform,
+            circuit_scenery(&document).transform
+        );
         assert_eq!(reopened.track_geometry, regenerated[&native(".crp")]);
         assert_eq!(
             reopened
@@ -4375,8 +4461,8 @@ pub(crate) mod tests {
         assert!(
             reopened
                 .objects()
-                .any(|object| object.source == MeshKey::Scn(tag)
-                    && object.transform.position == position)
+                .any(|object| object.source == placement.source
+                    && object.transform == placement.transform)
         );
 
         with_unchanged_sources(&staged_roots, || {
@@ -4444,8 +4530,18 @@ pub(crate) mod tests {
         let source = with_unchanged_sources(&[template.path()], || {
             circuit::generate(&larger, template.path(), "coastal", packages.path(), &[]).unwrap()
         });
+        seed_circuit_scenery(&source, id);
         let roots = [template.path(), source.as_path()];
         let mut document = with_unchanged_sources(&roots, || reopen_circuit(&source, id));
+        let scenery_id = circuit_scenery(&document).id;
+        let placement_id = with_unchanged_sources(&roots, || add_circuit_placement(&mut document));
+        let placement = document.object(placement_id).unwrap().clone();
+        let assert_preserved = |document: &Document| {
+            assert_eq!(circuit_scenery(document).id, scenery_id);
+            let current = document.object(placement_id).unwrap();
+            assert_eq!(current.source, placement.source);
+            assert_eq!(current.transform, placement.transform);
+        };
         let generated_objects = |document: &Document| {
             document
                 .objects()
@@ -4457,6 +4553,7 @@ pub(crate) mod tests {
         let excess = *before.last_key_value().unwrap().0;
         document.selected_object_id = Some(excess);
         with_unchanged_sources(&roots, || replace_circuit_route(&mut document, &smaller));
+        assert_preserved(&document);
         let after = generated_objects(&document);
         assert!(after.len() < before.len());
         assert!(
@@ -4477,6 +4574,16 @@ pub(crate) mod tests {
             with_unchanged_sources(&roots, || document.stage_track(staging.path())).unwrap();
         let staged_roots = [roots[0], roots[1], staged.as_path()];
         let reopened = with_unchanged_sources(&staged_roots, || reopen_circuit(&staged, id));
+        assert_eq!(
+            circuit_scenery(&reopened).transform,
+            circuit_scenery(&document).transform
+        );
+        assert!(
+            reopened
+                .objects()
+                .any(|object| object.source == placement.source
+                    && object.transform == placement.transform)
+        );
         let bytes = &reopened.track_geometry;
         let crp = Crp::parse(bytes).unwrap();
         let articles = crp.articles(bytes).unwrap();
@@ -4501,10 +4608,12 @@ pub(crate) mod tests {
         }
         assert!(reopened_objects.is_empty());
         with_unchanged_sources(&staged_roots, || document.undo());
+        assert_preserved(&document);
         assert_eq!(generated_objects(&document), before);
         assert_eq!(document.selected_object_id, Some(excess));
-        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.history_lengths(), (1, 1));
         with_unchanged_sources(&staged_roots, || document.redo());
+        assert_preserved(&document);
         assert_eq!(generated_objects(&document), after);
         assert_eq!(document.selected_object_id, None);
         assert!(document.has_unsaved_changes());
