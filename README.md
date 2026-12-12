@@ -342,10 +342,10 @@ Ground snapping supports absolute Y coordinates of 256 metres or less (|Y| ≤ 2
 | `code` | Meaning |
 | --- | --- |
 | `conflict` | The document ID or revision is stale, or no document is open. |
-| `invalid_object` | `object_id` does not name a live placement. |
+| `invalid_object` | `object_id` does not name a live placement for scaling, duplication, or ground snapping. |
 | `unsupported_target` | The target is a CRP world article or a record that cannot store the requested transform. |
 | `invalid_scale` | A scale value is nonfinite or nonpositive, or the target record cannot express that anisotropy. |
-| `invalid_object_edit` | A position coordinate or rotation angle validated for a move, rotation, or deletion is not finite, a duplicate offset is not finite, or the offset overflows a resulting clone coordinate. |
+| `invalid_object_edit` | A move has a nonfinite position coordinate, a rotation has a nonfinite angle, `object_id` does not name a live placement for a move, rotation, or deletion, or a duplicate offset is nonfinite or overflows a resulting clone coordinate. |
 | `no_surface` | No collision patch lies at or below the target pivot. |
 | `no_bounds` | The affected group has no drawable bounds. |
 | `unsupported_numerical_configuration` | The request exceeds the 256 m absolute Y range or the ±100,000 m horizontal query range, or fails the stable rigid `f32` contact checks. |
