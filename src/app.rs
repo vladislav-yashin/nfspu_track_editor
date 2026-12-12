@@ -493,12 +493,21 @@ impl Editor {
 
     fn report(&mut self, result: Result<String>) {
         self.error = result.is_err();
-        self.missing_enhanced = result.as_ref().is_err_and(|error| error.is::<track_loader::MissingEnhanced>());
+        self.missing_enhanced = result
+            .as_ref()
+            .is_err_and(|error| error.is::<track_loader::MissingEnhanced>());
         self.status = result.unwrap_or_else(|error| format!("{error:#}"));
     }
 
-    fn create_installed_circuit(&mut self, template: &str, gl: Option<&glow::Context>) -> Result<()> {
-        let source = self.installation.as_ref().context("Open the game folder first")?;
+    fn create_installed_circuit(
+        &mut self,
+        template: &str,
+        gl: Option<&glow::Context>,
+    ) -> Result<()> {
+        let source = self
+            .installation
+            .as_ref()
+            .context("Open the game folder first")?;
         track_loader::require_enhanced(&source.root)?;
         let Some(path) = rfd::FileDialog::new()
             .set_title("Open circuit route")
@@ -509,12 +518,25 @@ impl Editor {
         };
         let route = Circuit::read(&path)?;
         let installed = circuit::install(&route, source, template)?;
-        self.installation = Some(Installation::discover(&source.root)
-            .with_context(|| format!("Circuit installed at {}. Cannot refresh the track list", installed.directory.display()))?);
+        self.installation = Some(Installation::discover(&source.root).with_context(|| {
+            format!(
+                "Circuit installed at {}. Cannot refresh the track list",
+                installed.directory.display()
+            )
+        })?);
         self.report(Ok(String::new()));
         self.open_track(&route.id, gl, false);
-        anyhow::ensure!(!self.error, "Circuit installed at {}. {}", installed.directory.display(), self.status);
-        let loader_status = if installed.loader_installed { "Track Loader installed. " } else { "" };
+        anyhow::ensure!(
+            !self.error,
+            "Circuit installed at {}. {}",
+            installed.directory.display(),
+            self.status
+        );
+        let loader_status = if installed.loader_installed {
+            "Track Loader installed. "
+        } else {
+            ""
+        };
         let race_type = if installed.circuit_race_type {
             ""
         } else {
@@ -536,7 +558,10 @@ impl Editor {
             ui.set_width(420.0);
             ui.heading("Install NFS5 Enhanced");
             ui.label(&self.status);
-            ui.hyperlink_to("Open NFS5 Enhanced releases", track_loader::ENHANCED_RELEASES);
+            ui.hyperlink_to(
+                "Open NFS5 Enhanced releases",
+                track_loader::ENHANCED_RELEASES,
+            );
             close = ui.button("Close").clicked();
         });
         if close || response.should_close() {
@@ -584,11 +609,19 @@ impl Editor {
                 imported_tags: track.imported_tags,
             };
             let preview = Arc::new(render_track.preview(gl, &[], None)?);
-            let position = document.cameras.first().map(|camera| camera.position).or_else(|| {
-                render_track.geometry.world.iter()
-                    .flat_map(|article| article.meshes())
-                    .find_map(|mesh| mesh.mesh.vertices.first().map(|vertex| vertex.position))
-            }).unwrap_or_default();
+            let position = document
+                .cameras
+                .first()
+                .map(|camera| camera.position)
+                .or_else(|| {
+                    render_track
+                        .geometry
+                        .world
+                        .iter()
+                        .flat_map(|article| article.meshes())
+                        .find_map(|mesh| mesh.mesh.vertices.first().map(|vertex| vertex.position))
+                })
+                .unwrap_or_default();
             self.view = View::near(position);
             let count = document.cameras.len();
             let objects = document.objects().count();
@@ -694,11 +727,10 @@ impl Editor {
                 && let Some(path) = rfd::FileDialog::new()
                     .set_title("Select the game installation")
                     .pick_folder()
+                && let Some(id) = self.discover(&path)
             {
-                if let Some(id) = self.discover(&path) {
-                    self.open_track(&id, frame.gl().map(Arc::as_ref), false);
-                    ui.ctx().request_repaint();
-                }
+                self.open_track(&id, frame.gl().map(Arc::as_ref), false);
+                ui.ctx().request_repaint();
             }
             if let Some(id) = requested_track {
                 self.open_track(&id, frame.gl().map(Arc::as_ref), false);
@@ -3160,7 +3192,10 @@ mod tests {
         let draft = EnhancedExportDraft::new("test_oval".to_owned(), None);
         assert_eq!(draft.id, "test_oval");
         assert_eq!(draft.accelerate_rendering, Some(true));
-        assert_eq!(draft.track_type, Some(crate::enhanced_export::TrackType::Circuit));
+        assert_eq!(
+            draft.track_type,
+            Some(crate::enhanced_export::TrackType::Circuit)
+        );
 
         let metadata = crate::enhanced_export::Metadata::for_id("test_oval");
         let installed = EnhancedExportDraft::new("test_oval".to_owned(), Some(metadata));

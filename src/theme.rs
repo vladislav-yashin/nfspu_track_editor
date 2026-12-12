@@ -127,8 +127,9 @@ fn contrast_ratio(first: Color32, second: Color32) -> f32 {
 mod tests {
     use super::*;
 
-    const THEMES: [(&str, fn() -> Palette); 2] =
-        [("dark", Palette::dark), ("light", Palette::light)];
+    type Theme = (&'static str, fn() -> Palette);
+
+    const THEMES: [Theme; 2] = [("dark", Palette::dark), ("light", Palette::light)];
 
     #[test]
     fn dark_palette_keeps_the_shipped_colours() {

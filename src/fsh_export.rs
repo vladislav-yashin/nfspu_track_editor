@@ -320,7 +320,7 @@ pub fn append_entries<'a>(
         header[14..16].copy_from_slice(&(extra_mips << 12).to_le_bytes());
         output.extend(header);
         for mip in &image.mips {
-            for pixel in mip.chunks_exact(4) {
+            for pixel in mip.as_chunks::<4>().0.iter() {
                 output.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
             }
         }
@@ -374,7 +374,7 @@ fn write_entry(
     output[offset + 14..offset + 16]
         .copy_from_slice(&((properties & 0x0fff) | ((levels - 1) << 12)).to_le_bytes());
     for mip in &image.mips {
-        for pixel in mip.chunks_exact(4) {
+        for pixel in mip.as_chunks::<4>().0.iter() {
             output.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
         }
     }

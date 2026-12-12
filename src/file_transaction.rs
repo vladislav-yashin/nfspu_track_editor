@@ -282,6 +282,22 @@ fn is_safe_relative(path: &Path) -> bool {
             .all(|component| matches!(component, Component::Normal(_)))
 }
 
+/// Publish a fully written snapshot, allowing Windows to release transient file handles.
+pub fn publish_snapshot(
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) -> std::io::Result<()> {
+    for delay in [20, 50, 100] {
+        match std::fs::rename(source, destination) {
+            Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
+            result => return result,
+        }
+    }
+    std::fs::rename(source, destination)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,19 +425,4 @@ mod tests {
         assert!(!recover(root.path(), &track).unwrap());
         assert!(!staging.exists());
     }
-}
-/// Publish a fully written snapshot, allowing Windows to release transient file handles.
-pub fn publish_snapshot(
-    source: &std::path::Path,
-    destination: &std::path::Path,
-) -> std::io::Result<()> {
-    for delay in [20, 50, 100] {
-        match std::fs::rename(source, destination) {
-            Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied => {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-            }
-            result => return result,
-        }
-    }
-    std::fs::rename(source, destination)
 }

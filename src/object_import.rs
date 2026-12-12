@@ -395,7 +395,9 @@ fn decode_model(bytes: &[u8], multiplier: usize, image_limit: usize) -> Result<M
             if multiplier > 1 && (count > MAX_VERTICES || index_count * sides > MAX_CORNERS) {
                 let axis = spatial_axis(bounds(vertices.iter()));
                 let mut triangles: Vec<_> = indices
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|tri| {
                         let key = tri
                             .iter()
@@ -414,9 +416,11 @@ fn decode_model(bytes: &[u8], multiplier: usize, image_limit: usize) -> Result<M
                 slot,
                 &vertices,
                 &indices,
-                determinant < 0.0,
-                model.materials[&slot].double_sided,
-                uv.is_some(),
+                PartitionOptions {
+                    mirrored: determinant < 0.0,
+                    double_sided: model.materials[&slot].double_sided,
+                    has_uv: uv.is_some(),
+                },
             )?;
         }
         if start != model.parts.len() {
@@ -608,16 +612,25 @@ fn material_diagnostics(material: &gltf::Material<'_>, name: &str) -> Vec<Diagno
     diagnostics
 }
 
+struct PartitionOptions {
+    mirrored: bool,
+    double_sided: bool,
+    has_uv: bool,
+}
+
 fn partition(
     parts: &mut Vec<Part>,
     part_limit: usize,
     material: usize,
     vertices: &[Vertex],
     indices: &[u32],
-    mirrored: bool,
-    double_sided: bool,
-    has_uv: bool,
+    options: PartitionOptions,
 ) -> Result<()> {
+    let PartitionOptions {
+        mirrored,
+        double_sided,
+        has_uv,
+    } = options;
     let mut part = Part {
         material,
         has_uv,
@@ -628,7 +641,7 @@ fn partition(
     // CRP winding is clockwise. Mirrored node transforms already reverse the face.
     let order = if mirrored { [0, 1, 2] } else { [0, 2, 1] };
     let corners = if double_sided { 6 } else { 3 };
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let new_vertices = tri
             .iter()
             .filter(|index| !remap.contains_key(*index))
@@ -1076,9 +1089,11 @@ pub mod tests {
             1,
             &vertices,
             &(0..258).collect::<Vec<_>>(),
-            true,
-            false,
-            false,
+            PartitionOptions {
+                mirrored: true,
+                double_sided: false,
+                has_uv: false,
+            },
         )
         .unwrap();
         assert_eq!(
@@ -1092,7 +1107,16 @@ pub mod tests {
             .take(MAX_PART_CORNERS + 3)
             .collect();
         partition(
-            &mut parts, MAX_PARTS, 1, &vertices, &indices, true, false, false,
+            &mut parts,
+            MAX_PARTS,
+            1,
+            &vertices,
+            &indices,
+            PartitionOptions {
+                mirrored: true,
+                double_sided: false,
+                has_uv: false,
+            },
         )
         .unwrap();
         assert_eq!(
@@ -1749,7 +1773,9 @@ fn decode_image(
             let rgba = match info.pixel_format {
                 PixelFormat::L8 => samples.iter().flat_map(|&v| [v, v, v, 255]).collect(),
                 PixelFormat::RGB24 => samples
-                    .chunks_exact(3)
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .flat_map(|p| [p[0], p[1], p[2], 255])
                     .collect(),
                 _ => anyhow::bail!("JPEG must use grayscale or RGB samples"),
@@ -1764,7 +1790,7 @@ fn decode_image(
     );
     // In glTF OPAQUE mode the base-color alpha channel is ignored.
     if !keep_alpha {
-        for pixel in rgba.chunks_exact_mut(4) {
+        for pixel in rgba.as_chunks_mut::<4>().0.iter_mut() {
             pixel[3] = 255;
         }
     }

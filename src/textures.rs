@@ -282,7 +282,7 @@ impl TextureCatalog {
 
 impl TexturePixels {
     pub fn new(width: u32, height: u32, rgba: Vec<u8>, levels: u32) -> Self {
-        let has_alpha = rgba.chunks_exact(4).any(|pixel| pixel[3] < 255);
+        let has_alpha = rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 255);
         let levels = levels.clamp(1, MAX_MIP_LEVELS);
         let mut mips = vec![rgba];
         let (mut w, mut h) = (width as usize, height as usize);
@@ -475,7 +475,7 @@ pub mod test_support {
         data.extend([0, 0, 0, 0, 0, 0]);
         data.extend(((image.mips.len() as u16 - 1) << 12).to_le_bytes());
         for mip in &image.mips {
-            for pixel in mip.chunks_exact(4) {
+            for pixel in mip.as_chunks::<4>().0.iter() {
                 data.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
             }
         }
