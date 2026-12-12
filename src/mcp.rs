@@ -43,6 +43,18 @@ use tokio::runtime::{Builder, Runtime};
 pub type SharedDocument = Arc<Mutex<Option<Document>>>;
 type PendingOpen = Arc<Mutex<Option<OpenCircuit>>>;
 type PendingHistory = Arc<Mutex<Option<HistoryCommand>>>;
+
+/// The projection cached for one document revision. The cache keeps exactly
+/// one slot, so reading many pages of the same revision projects the effective
+/// geometry once.
+#[derive(Clone)]
+struct GeometrySnapshot {
+    document_id: String,
+    revision: u64,
+    snapshot: Arc<TrackSnapshot>,
+}
+
+type GeometrySnapshotCache = Arc<Mutex<Option<GeometrySnapshot>>>;
 pub(crate) type HistoryCancellation = Arc<dyn Fn() -> bool + Send + Sync>;
 
 pub struct OpenCircuit {
@@ -165,6 +177,7 @@ struct EditorTools {
     document: SharedDocument,
     pending_open: PendingOpen,
     pending_history: PendingHistory,
+    geometry_cache: GeometrySnapshotCache,
     ui: egui::Context,
     tool_router: ToolRouter<Self>,
 }
@@ -720,7 +733,8 @@ fn geometry_page(page: GeometryPage<'_>) -> Result<Value> {
         }
         if entries.len() <= 1 {
             anyhow::bail!(
-                "Geometry entry exceeds the {MAX_GEOMETRY_PAGE_BYTES}-byte page limit; request a smaller section"
+                "A single entry in the {} section at offset {offset} exceeds the {MAX_GEOMETRY_PAGE_BYTES}-byte page limit and cannot be returned",
+                section.name()
             );
         }
         entries.pop();
@@ -760,6 +774,40 @@ fn inspection(document: &Document, prepared: &Prepared, bindings: &Bindings) -> 
 }
 
 impl EditorTools {
+    /// Returns the projection for `document_id` at `revision`, reusing the
+    /// single cached slot while it still matches. The caller holds the editor
+    /// lock, so no edit can change the revision before the cache is updated.
+    fn geometry_snapshot(
+        &self,
+        document: &Document,
+        document_id: &str,
+        revision: u64,
+    ) -> Result<Arc<TrackSnapshot>> {
+        let cached = {
+            let cache = self.geometry_cache.lock().expect("geometry cache");
+            cache
+                .as_ref()
+                .filter(|cached| cached.document_id == document_id && cached.revision == revision)
+                .map(|cached| Arc::clone(&cached.snapshot))
+        };
+        if let Some(snapshot) = cached {
+            return Ok(snapshot);
+        }
+        let (geometry, circuit) = document.geometry_read_snapshot()?;
+        let objects: Vec<_> = document.objects().collect();
+        let snapshot = Arc::new(track_geometry::project_track(
+            circuit.as_deref(),
+            &geometry,
+            &objects,
+        )?);
+        *self.geometry_cache.lock().expect("geometry cache") = Some(GeometrySnapshot {
+            document_id: document_id.to_owned(),
+            revision,
+            snapshot: Arc::clone(&snapshot),
+        });
+        Ok(snapshot)
+    }
+
     fn read_gameplay(
         &self,
         read: impl FnOnce(&Document) -> Result<serde_json::Value>,
@@ -1209,6 +1257,7 @@ impl EditorTools {
         }
         let active = self.document.lock().expect("editor state");
         let Some(document) = active.as_ref() else {
+            self.geometry_cache.lock().expect("geometry cache").take();
             return geometry_error("no_document", "Open a track first");
         };
         if let Err(error) = document.check_revision(&request.document_id, request.expected_revision)
@@ -1220,21 +1269,13 @@ impl EditorTools {
         };
         let track_id = document.track_id().to_owned();
         let revision = document.revision();
-        let (geometry, circuit) = match document.geometry_read_snapshot() {
+        let snapshot = match self.geometry_snapshot(document, &document_id, revision) {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 return geometry_error("geometry_unavailable", format!("{error:#}"));
             }
         };
-        let objects: Vec<_> = document.objects().collect();
-        let snapshot = match track_geometry::project_track(circuit.as_deref(), &geometry, &objects)
-        {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                return geometry_error("geometry_unavailable", format!("{error:#}"));
-            }
-        };
-        let total = section.total(&snapshot);
+        let total = section.total(snapshot.as_ref());
         let total_u64 = match u64::try_from(total) {
             Ok(total) => total,
             Err(_) => {
@@ -1258,7 +1299,7 @@ impl EditorTools {
             section,
             offset: request.offset,
             limit: request.limit,
-            snapshot: &snapshot,
+            snapshot: snapshot.as_ref(),
         }) {
             Ok(page) => CallToolResult::structured(page),
             Err(error) => geometry_error("page_too_large", format!("{error:#}")),
@@ -1640,6 +1681,7 @@ impl Endpoint {
             .with_json_response(true);
         let pending_open: PendingOpen = Default::default();
         let pending_history: PendingHistory = Default::default();
+        let geometry_cache: GeometrySnapshotCache = Default::default();
         let requests = pending_open.clone();
         let history = pending_history.clone();
         let service = StreamableHttpService::new(
@@ -1648,6 +1690,7 @@ impl Endpoint {
                     document: document.clone(),
                     pending_open: requests.clone(),
                     pending_history: history.clone(),
+                    geometry_cache: geometry_cache.clone(),
                     ui: ui.clone(),
                     tool_router: EditorTools::tool_router(),
                 })
@@ -2336,6 +2379,7 @@ mod tests {
             document: Default::default(),
             pending_open: Default::default(),
             pending_history: Default::default(),
+            geometry_cache: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
         };
@@ -2620,10 +2664,18 @@ mod tests {
         {
             let mut active = shared.lock().expect("editor state");
             let document = active.as_mut().unwrap();
+            // A revision or document change must invalidate the page cache, so
+            // advance the revision before swapping the effective geometry.
+            let edit = document
+                .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+                .unwrap();
+            assert_eq!(edit.revision, 1);
             document.load_objects(Vec::new(), None, crate::document::tests::minimal_crp());
         }
+        let context = tool(4, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(context["revision"], 1);
         let unavailable = tool(
-            4,
+            5,
             "get_track_geometry",
             geometry_request(&context, "slices", 0, 1),
         );
@@ -2755,6 +2807,7 @@ mod tests {
             document: Default::default(),
             pending_open: Default::default(),
             pending_history: Default::default(),
+            geometry_cache: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
         };
@@ -2822,6 +2875,150 @@ mod tests {
             assert_eq!(response["structuredContent"]["revision"], 1);
         }
         assert_eq!(capture(), before);
+    }
+
+    #[test]
+    fn track_geometry_pages_reuse_one_revision_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Mutex::new(Some(geometry_document(root.path()))));
+        let tools = EditorTools {
+            document: shared.clone(),
+            pending_open: Default::default(),
+            pending_history: Default::default(),
+            geometry_cache: Default::default(),
+            ui: Default::default(),
+            tool_router: EditorTools::tool_router(),
+        };
+        let context = tools.get_editor_context().structured_content.unwrap();
+        let document_id = context["document_id"].as_str().unwrap().to_owned();
+        let request = |revision, offset| {
+            Parameters(TrackGeometryRequest {
+                document_id: document_id.clone(),
+                expected_revision: revision,
+                section: "instances".into(),
+                offset,
+                limit: 1,
+            })
+        };
+        let cached = || {
+            tools
+                .geometry_cache
+                .lock()
+                .expect("geometry cache")
+                .clone()
+                .expect("cached geometry")
+        };
+
+        let first = tools
+            .get_track_geometry(request(0, 0))
+            .structured_content
+            .unwrap();
+        assert!(first["total"].as_u64().unwrap() > 1, "{first:#}");
+        let cached_first = cached();
+        let second = tools
+            .get_track_geometry(request(0, 1))
+            .structured_content
+            .unwrap();
+        assert_ne!(
+            first["entries"][0]["object_id"],
+            second["entries"][0]["object_id"]
+        );
+        assert!(
+            Arc::ptr_eq(&cached_first.snapshot, &cached().snapshot),
+            "pages of one revision rebuilt the projection"
+        );
+
+        let revision = {
+            let mut active = shared.lock().expect("editor state");
+            let document = active.as_mut().unwrap();
+            document
+                .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+                .unwrap()
+                .revision
+        };
+        assert_eq!(revision, 1);
+        let edited = tools
+            .get_track_geometry(request(revision, 0))
+            .structured_content
+            .unwrap();
+        assert_eq!(edited["revision"], 1);
+        assert_ne!(
+            edited["entries"][0]["transform"],
+            first["entries"][0]["transform"]
+        );
+        let cached_edited = cached();
+        assert!(
+            !Arc::ptr_eq(&cached_first.snapshot, &cached_edited.snapshot),
+            "an edit reused the previous revision"
+        );
+        assert_eq!(cached_edited.revision, 1);
+
+        let replacement = geometry_document(root.path());
+        *shared.lock().expect("editor state") = Some(replacement);
+        let next_context = tools.get_editor_context().structured_content.unwrap();
+        assert_ne!(next_context["document_id"], context["document_id"]);
+        let next = tools
+            .get_track_geometry(Parameters(TrackGeometryRequest {
+                document_id: next_context["document_id"].as_str().unwrap().to_owned(),
+                expected_revision: 0,
+                section: "instances".into(),
+                offset: 0,
+                limit: 1,
+            }))
+            .structured_content
+            .unwrap();
+        assert_eq!(next["revision"], 0);
+        let cached_next = cached();
+        assert!(
+            !Arc::ptr_eq(&cached_edited.snapshot, &cached_next.snapshot),
+            "a document change reused the previous document"
+        );
+        assert_eq!(
+            cached_next.document_id,
+            next_context["document_id"].as_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn geometry_page_reports_an_entry_over_the_byte_budget() {
+        let snapshot = TrackSnapshot {
+            slices: Vec::new(),
+            slice_availability: SliceAvailability::Unavailable,
+            projection: track_geometry::GeometryProjection {
+                meshes: Vec::new(),
+                vertices: Vec::new(),
+                polygons: vec![track_geometry::PolygonRecord {
+                    mesh_id: 0,
+                    polygon_id: 0,
+                    vertex_ids: (0..100_000).collect(),
+                    uvs: None,
+                    material: 0,
+                    primitive_index: 0,
+                    visual: true,
+                    collision: true,
+                }],
+                instances: Vec::new(),
+                diagnostics: Default::default(),
+            },
+        };
+        let error = geometry_page(GeometryPage {
+            document_id: "document",
+            track_id: "track",
+            revision: 0,
+            section: GeometrySection::Polygons,
+            offset: 0,
+            limit: 1,
+            snapshot: &snapshot,
+        })
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(
+                "A single entry in the polygons section at offset 0 exceeds the 262144-byte page limit"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("smaller section"), "{message}");
     }
 
     fn run_history_requests(

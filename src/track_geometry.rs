@@ -170,7 +170,9 @@ pub(crate) struct MeshRecord {
     /// road articles whose primitives lost [`ROAD_DRAW_FLAGS`] are collision
     /// only even though their polygons still exist.
     pub visual: bool,
-    /// Whether the article contributes collision geometry.
+    /// Whether the article contributes collision geometry in the editor's
+    /// collision model. Only Instance and Static bundles rank, and library-base
+    /// articles never do.
     pub collision: bool,
 }
 
@@ -202,7 +204,9 @@ pub(crate) struct PolygonRecord {
     /// Whether this polygon is in the renderer's draw list. Generated road
     /// polygons only draw when their primitive keeps [`ROAD_DRAW_FLAGS`].
     pub visual: bool,
-    /// Whether this polygon belongs to the article's collision bundle.
+    /// Whether this polygon belongs to the article's collision bundle. Uses
+    /// the same Instance/Static, non-library rule as
+    /// [`crate::collision_probe::probe`].
     pub collision: bool,
 }
 
@@ -263,7 +267,8 @@ pub(crate) fn article_vertex_parts(
 pub(crate) struct SourceArticle<'a> {
     pub source: MeshSource,
     pub article_index: usize,
-    /// Whether the article's bundle contributes collision geometry.
+    /// Whether the article's bundle contributes collision geometry in the
+    /// editor's collision model.
     pub collides: bool,
     pub geometry: &'a ArticleGeometry,
     /// The source `vt` part of each primitive, parallel to
@@ -392,16 +397,20 @@ fn project_source_geometry<'a>(
             .article_geometry(data, article)
             .context("Cannot decode a track article")?;
         let parts = article_vertex_parts(&crp, data, article)?;
-        let source = if geometry.base.as_ref().is_some_and(|base| base.is_library()) {
+        let library = geometry.base.as_ref().is_some_and(|base| base.is_library());
+        let source = if library {
             MeshSource::Library
         } else {
             MeshSource::World
         };
-        let collides = !matches!(
-            crp.bundle_of(data, article)
-                .context("Cannot classify a track article")?,
-            BundleKind::Anim | BundleKind::MidGround
-        );
+        // Mirror the editor's collision model in `collision_probe::probe`: only
+        // Instance and Static bundles are ranked, and library-base articles are
+        // excluded even from those. Generated road articles stay Static here
+        // and remain colliding when they are collision-only.
+        let bundle = crp
+            .bundle_of(data, article)
+            .context("Cannot classify a track article")?;
+        let collides = matches!(bundle, BundleKind::Instance | BundleKind::Static) && !library;
         geometries.push(geometry);
         vertex_parts.push(parts);
         metadata.push((source, article_index, collides));
@@ -1931,6 +1940,53 @@ mod tests {
                 .iter()
                 .any(|polygon| polygon.mesh_id == visual.mesh_id)
         );
+    }
+
+    #[test]
+    fn collision_labels_match_the_editor_collision_model() {
+        let quad = quad_primitive(1);
+        let prop = u32::from_le_bytes(*b"PROP");
+        let bytes = write_circuit(
+            vec![
+                named_article("World static", std::slice::from_ref(&quad)),
+                library_parts(std::slice::from_ref(&quad), prop, "Library static"),
+            ],
+            vec![NewPart::level(tags::NAME, b"Roles\0".to_vec())],
+        )
+        .unwrap();
+        let projection = project_track(None, &bytes, &[]).unwrap().projection;
+        let world = projection
+            .meshes
+            .iter()
+            .find(|mesh| mesh.name == "World static")
+            .unwrap();
+        assert!(world.collision);
+        let library = projection
+            .meshes
+            .iter()
+            .find(|mesh| mesh.name == "Library static")
+            .unwrap();
+        assert!(library.visual);
+        assert!(
+            !library.collision,
+            "library articles never rank in the editor collision model"
+        );
+
+        // The editor still ranks the Static bundle of a collision-only
+        // generated road, so its mesh must stay labeled colliding.
+        let circuit = banked_circuit();
+        let slices = circuit.slices().unwrap();
+        let road = road_crp(&template(), &slices, &circuit.id, &vec![1; slices.len()], 0).unwrap();
+        let (staged, placements) = static_circuit(&road, "collision_road", &[], false).unwrap();
+        assert!(placements.is_empty());
+        let projection = project_track(None, &staged, &[]).unwrap().projection;
+        let collision_road = projection
+            .meshes
+            .iter()
+            .find(|mesh| is_generated_road(&mesh.name, mesh.tag))
+            .unwrap();
+        assert!(collision_road.collision);
+        assert!(!collision_road.visual);
     }
 
     #[test]
