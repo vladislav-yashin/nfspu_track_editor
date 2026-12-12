@@ -24,6 +24,20 @@
 //! normals are not source data: they are recomputed from the edited triangles
 //! with CRP's clockwise winding, and a position whose incident faces cancel is
 //! not given a fabricated normal.
+//!
+//! The private writer repacks triangles by material, so source primitive
+//! attributes that the decoded snapshot does not carry are not preserved:
+//! `flags`, view-list keys (`key_hi`) and the `DF` colour stream are replaced
+//! by the import profile's defaults (`0x0202`, `0x8000`, opaque white),
+//! matching the imported primitives in `object_import`. Positions, per-corner
+//! UVs, material slots and recomputed normals are kept. Preserving the dropped
+//! attributes would require a decode-layer change, so the loss is documented
+//! here.
+//!
+//! Packing requires a UV stream on every source primitive: articles without
+//! UVs and chunks that would mix textured and untextured triangles are
+//! rejected as unsupported layouts, because the writer only emits the
+//! documented indexed `vI`+`uI` shape.
 
 use crate::{
     crp_export::{self, NewPart},
@@ -789,10 +803,33 @@ impl PrivateMeshAsset {
 /// Packs the working-copy triangles into triangle-list primitives.
 ///
 /// Triangles are grouped by material and split whenever a primitive would
-/// exceed the `u8` index range or the per-primitive corner budget. Normals and
-/// UVs are emitted only when every position or corner in a primitive has one;
-/// otherwise the stream is omitted instead of inventing an attribute.
+/// exceed the `u8` index range or the per-primitive corner budget. Every packed
+/// primitive needs per-corner UVs, so untextured or mixed meshes are rejected
+/// before packing. Normals are emitted only when every position in a primitive
+/// has one; otherwise the stream is omitted instead of inventing an attribute.
 fn pack_primitives(mesh: &DecodedMesh, normals: &BTreeMap<usize, Vec3>) -> Result<Vec<Primitive>> {
+    let untextured = mesh
+        .polygons
+        .iter()
+        .filter(|polygon| polygon.uvs.is_none())
+        .count();
+    if untextured != 0 {
+        let reason = if untextured == mesh.polygons.len() {
+            "no_uvs"
+        } else {
+            "mixed_uvs"
+        };
+        return Err(MeshError::unsupported_layout(
+            mesh.article_index,
+            mesh.polygons
+                .iter()
+                .find(|polygon| polygon.uvs.is_none())
+                .map(|polygon| polygon.primitive_index),
+            reason,
+            "Mesh packing needs per-corner UVs on every source primitive; the private writer only emits indexed vI+uI primitives",
+        )
+        .into());
+    }
     let positions: HashMap<usize, Vec3> = mesh
         .vertices
         .iter()
@@ -811,7 +848,6 @@ fn pack_primitives(mesh: &DecodedMesh, normals: &BTreeMap<usize, Vec3>) -> Resul
         let mut chunk = Vec::new();
         let mut chunk_vertices = BTreeSet::new();
         let mut chunk_uvs = BTreeSet::<[u32; 2]>::new();
-        let mut chunk_has_uvs = true;
         let mut chunk_corners = 0usize;
         for polygon in polygons {
             let added = polygon
@@ -819,15 +855,14 @@ fn pack_primitives(mesh: &DecodedMesh, normals: &BTreeMap<usize, Vec3>) -> Resul
                 .iter()
                 .filter(|vertex_id| !chunk_vertices.contains(*vertex_id))
                 .count();
-            let added_uvs = if chunk_has_uvs {
-                polygon.uvs.as_ref().map_or(0, |uvs| {
-                    uvs.iter()
-                        .filter(|uv| !chunk_uvs.contains(&uv.map(f32::to_bits)))
-                        .count()
-                })
-            } else {
-                0
-            };
+            let uvs = polygon
+                .uvs
+                .as_ref()
+                .context("Packing lost a validated corner UV")?;
+            let added_uvs = uvs
+                .iter()
+                .filter(|uv| !chunk_uvs.contains(&uv.map(f32::to_bits)))
+                .count();
             if !chunk.is_empty()
                 && (chunk_vertices.len().saturating_add(added) > MAX_PRIMITIVE_VERTICES
                     || chunk_uvs.len().saturating_add(added_uvs) > MAX_PRIMITIVE_UVS
@@ -839,21 +874,11 @@ fn pack_primitives(mesh: &DecodedMesh, normals: &BTreeMap<usize, Vec3>) -> Resul
                 chunk.clear();
                 chunk_vertices.clear();
                 chunk_uvs.clear();
-                chunk_has_uvs = true;
                 chunk_corners = 0;
             }
             chunk.push(polygon);
             chunk_vertices.extend(polygon.vertex_ids);
-            match (chunk_has_uvs, polygon.uvs) {
-                (true, Some(uvs)) => {
-                    chunk_uvs.extend(uvs.iter().map(|uv| uv.map(f32::to_bits)));
-                }
-                (true, None) => {
-                    chunk_has_uvs = false;
-                    chunk_uvs.clear();
-                }
-                (false, _) => {}
-            }
+            chunk_uvs.extend(uvs.iter().map(|uv| uv.map(f32::to_bits)));
             chunk_corners += CORNERS_PER_POLYGON;
         }
         if !chunk.is_empty() {
@@ -894,7 +919,6 @@ fn packed_primitive(
     let mut local_index = HashMap::<usize, u8>::new();
     let mut local_uvs = Vec::new();
     let mut local_uv_index = HashMap::<[u32; 2], u8>::new();
-    let with_uvs = chunk.iter().all(|polygon| polygon.uvs.is_some());
     let mut vertex_indices = Vec::with_capacity(chunk.len() * CORNERS_PER_POLYGON);
     let mut uv_indices = Vec::with_capacity(chunk.len() * CORNERS_PER_POLYGON);
     let mut colors = Vec::with_capacity(chunk.len() * CORNERS_PER_POLYGON);
@@ -916,30 +940,25 @@ fn packed_primitive(
                 }
             };
             vertex_indices.push(local);
-            if with_uvs {
-                let uv = polygon
-                    .uvs
-                    .as_ref()
-                    .and_then(|uvs| uvs.get(corner))
-                    .context("Packed primitive lost a corner UV")?;
-                let key = uv.map(f32::to_bits);
-                let local = match local_uv_index.get(&key) {
-                    Some(&local) => local,
-                    None => {
-                        let local = u8::try_from(local_uvs.len())
-                            .context("Packed primitive exceeds its UV window")?;
-                        local_uv_index.insert(key, local);
-                        local_uvs.push(*uv);
-                        local
-                    }
-                };
-                uv_indices.push(local);
-            }
+            let uv = polygon
+                .uvs
+                .as_ref()
+                .and_then(|uvs| uvs.get(corner))
+                .context("Packed primitive lost a corner UV")?;
+            let key = uv.map(f32::to_bits);
+            let local = match local_uv_index.get(&key) {
+                Some(&local) => local,
+                None => {
+                    let local = u8::try_from(local_uvs.len())
+                        .context("Packed primitive exceeds its UV window")?;
+                    local_uv_index.insert(key, local);
+                    local_uvs.push(*uv);
+                    local
+                }
+            };
+            uv_indices.push(local);
             colors.push(u32::MAX);
         }
-    }
-    if !with_uvs {
-        uv_indices.clone_from(&vertex_indices);
     }
     let mut min = Vec3::splat(f32::INFINITY);
     let mut max = Vec3::splat(f32::NEG_INFINITY);
@@ -3376,6 +3395,45 @@ mod tests {
             crp.article_geometry(&appended, &source_articles[0])
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn uvless_and_mixed_meshes_are_rejected_before_packing() {
+        let (bytes, placement) = seam_placement();
+        let crp = Crp::parse(&bytes).unwrap();
+        let edited = placement
+            .apply(
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 0,
+                    position: [0.0, 2.0, 0.0],
+                })],
+            )
+            .unwrap();
+        assert!(edited.changed);
+
+        let mut uvless = edited.clone();
+        for polygon in &mut uvless.mesh.polygons {
+            polygon.uvs = None;
+        }
+        let error = mesh_error(
+            PrivateMeshAsset::from_edit(&uvless, u32::from_le_bytes(*b"i010"), &crp, &bytes)
+                .unwrap_err(),
+        );
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("no_uvs"));
+        assert_eq!(error.article_index, Some(0));
+        assert_eq!(error.primitive_index, Some(0));
+
+        let mut mixed = edited;
+        mixed.mesh.polygons[1].uvs = None;
+        let error = mesh_error(
+            PrivateMeshAsset::from_edit(&mixed, u32::from_le_bytes(*b"i011"), &crp, &bytes)
+                .unwrap_err(),
+        );
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("mixed_uvs"));
+        assert_eq!(error.article_index, Some(0));
     }
 
     #[test]

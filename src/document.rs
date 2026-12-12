@@ -95,7 +95,8 @@ enum Edit {
     ///
     /// `before` and `after` carry both the SCN binding and the exact asset
     /// value, so undo restores the original article identity and redo restores
-    /// the modified geometry without leaving an unreferenced private asset.
+    /// the modified geometry. A version is only dropped once no placement
+    /// record can be revived onto its tag.
     Mesh {
         object_id: usize,
         before: MeshBinding,
@@ -963,11 +964,15 @@ impl Document {
     /// a private library article and retargets only that placement's SCN
     /// record. Sibling placements keep the original tag and article bytes.
     /// Later effective writes reuse the private tag with a new immutable
-    /// version. Both the binding and the exact asset value are recorded, so
-    /// undo restores the source article identity and removes the private
-    /// version, while redo reinstates it. Validation, tag allocation, article
-    /// growth and round-trip decoding all run before the edit is committed, so
-    /// a rejected batch leaves no asset, revision or history entry behind.
+    /// version only while no other placement record still names it; a clone
+    /// that copied the tag is privatized under a fresh tag instead of
+    /// rewriting its sibling through the shared article. Both the binding and
+    /// the exact asset value are recorded, so undo restores the source article
+    /// identity, while redo reinstates it. A version stays active while any
+    /// placement record can still be revived onto it, so undo never leaves a
+    /// stale `Scn` binding. Validation, tag allocation, article growth and
+    /// round-trip decoding all run before the edit is committed, so a rejected
+    /// batch leaves no asset, revision or history entry behind.
     pub fn edit_mesh(
         &mut self,
         object_id: usize,
@@ -1002,8 +1007,16 @@ impl Document {
                 asset: None,
             });
         }
+        // A private tag belongs to one placement. Clones copy their source
+        // tag, so reusing it here would rewrite the sibling's geometry through
+        // the shared article; such a clone is privatized under a fresh tag.
         let tag = match source {
-            MeshKey::Scn(tag) if self.mesh_assets.contains_key(&tag) => tag,
+            MeshKey::Scn(tag)
+                if self.mesh_assets.contains_key(&tag)
+                    && !self.mesh_tag_shared_by_other_placement(tag, object_id) =>
+            {
+                tag
+            }
             _ => self.allocate_private_mesh_tag(&crp, &bytes)?,
         };
         let article_count = crp.articles(&bytes)?.len();
@@ -1061,6 +1074,17 @@ impl Document {
                 polygons: asset.polygons(),
                 primitives: asset.primitives(),
             }),
+        })
+    }
+
+    /// Whether another placement record names `tag`.
+    ///
+    /// Deleted records count: a clone undone by history keeps its SCN source so
+    /// redo can revive it, and reviving a placement onto a removed version
+    /// would decode stale geometry.
+    fn mesh_tag_shared_by_other_placement(&self, tag: u32, object_id: usize) -> bool {
+        self.objects.iter().any(|object| {
+            object.id != object_id && matches!(object.source, MeshKey::Scn(source) if source == tag)
         })
     }
 
@@ -1995,7 +2019,9 @@ impl Document {
                 if let Some(asset) = &binding.asset {
                     debug_assert_eq!(binding.source, MeshKey::Scn(asset.tag()));
                     self.mesh_assets.insert(asset.tag(), asset.clone());
-                } else if let Some(asset) = (if forward { before } else { after }).asset.as_ref() {
+                } else if let Some(asset) = (if forward { before } else { after }).asset.as_ref()
+                    && !self.mesh_tag_shared_by_other_placement(asset.tag(), object_id)
+                {
                     self.mesh_assets.remove(&asset.tag());
                 }
             }
@@ -3554,13 +3580,72 @@ pub(crate) mod tests {
     }
 
     fn shared_mesh_fixture(root: &Path) -> Document {
+        shared_mesh_fixture_with(root, shared_mesh_geometry())
+    }
+
+    fn shared_mesh_fixture_with(root: &Path, geometry: Vec<u8>) -> Document {
         let mut document = document(root);
         let scene = shared_mesh_scene();
         let mut objects = Vec::new();
         crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
-        document.load_objects(objects, Some(scene.into_bytes()), shared_mesh_geometry());
+        document.load_objects(objects, Some(scene.into_bytes()), geometry);
         document.set_objects_mode(true);
         document
+    }
+
+    /// The shared mesh article plus `extra` empty article runs, so a fixture
+    /// can fill the article table without building drawable geometry for it.
+    fn padded_shared_mesh_geometry(extra: usize) -> Vec<u8> {
+        use crate::crp_export::{NewPart, write_circuit};
+
+        let bytes = shared_mesh_geometry();
+        let crp = Crp::parse(&bytes).unwrap();
+        let articles = crp.articles(&bytes).unwrap();
+        let parts = articles[0]
+            .parts
+            .iter()
+            .map(|entry| NewPart::copy(&crp, &bytes, entry).unwrap())
+            .collect::<Vec<_>>();
+        let materials = crp
+            .material_entries
+            .iter()
+            .map(|entry| NewPart::copy(&crp, &bytes, entry).unwrap())
+            .collect::<Vec<_>>();
+        let mut all = vec![parts];
+        all.extend((0..extra).map(|_| Vec::new()));
+        write_circuit(all, materials).unwrap()
+    }
+
+    /// The shared mesh geometry with one extra library article reserved under
+    /// `tag`, so tag allocation has to skip an existing imported name.
+    fn shared_mesh_geometry_with_library_tag(tag: &[u8; 4]) -> Vec<u8> {
+        use crate::crp_export::{append_articles, private_article_parts};
+
+        let bytes = shared_mesh_geometry();
+        let geometry = nfs_formats::crp::ArticleGeometry {
+            name: "Reserved".into(),
+            base: None,
+            transform: Some(glam::Mat4::IDENTITY.to_cols_array()),
+            transforms: Vec::new(),
+            primitives: vec![nfs_formats::crp::Primitive {
+                lod: 0,
+                prim_type: nfs_formats::crp::prim_type::LIST,
+                flags: 0x0202,
+                material: 0,
+                key_hi: 0x8000,
+                sphere: [0.5, 0.0, 0.5, 1.0],
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                normals: Vec::new(),
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                colors: vec![u32::MAX; 3],
+                vertex_indices: vec![0, 1, 2],
+                uv_indices: vec![0, 1, 2],
+                vt_first: 0,
+            }],
+        };
+        let parts =
+            private_article_parts(u32::from_le_bytes(*tag), &geometry.name, &geometry).unwrap();
+        append_articles(&bytes, vec![parts]).unwrap()
     }
 
     fn decoded_object(
@@ -3811,6 +3896,222 @@ pub(crate) mod tests {
         document.redo();
         assert_eq!(document.mesh_assets[&tag], second_asset);
         assert_eq!(document.gameplay_geometry_bytes().unwrap(), second_geometry);
+    }
+
+    #[test]
+    fn editing_a_clone_privatizes_it_instead_of_rewriting_the_shared_tag() {
+        use crate::mesh_edit::{MeshOperation, MeshVertexMove};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut document = shared_mesh_fixture(root.path());
+        let first = document
+            .edit_mesh(
+                0,
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 0,
+                    position: [0.0, 2.0, 0.0],
+                })],
+            )
+            .unwrap();
+        let tag = first.asset.as_ref().unwrap().tag;
+        let first_asset = document.mesh_assets[&tag].clone();
+        let first_geometry = document.gameplay_geometry_bytes().unwrap();
+        let sibling = decoded_object(&document, &first_geometry, 0);
+
+        let cloned = document.duplicate_object(0, [8.0, 0.0, 0.0]).unwrap();
+        let clone_id = cloned.object_ids[0];
+        assert_eq!(document.object(clone_id).unwrap().source, MeshKey::Scn(tag));
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), first_geometry);
+
+        let second = document
+            .edit_mesh(
+                clone_id,
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 1,
+                    position: [2.0, 2.0, 0.0],
+                })],
+            )
+            .unwrap();
+        let clone_tag = second.asset.as_ref().unwrap().tag;
+        assert_ne!(clone_tag, tag);
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        assert_eq!(
+            document.object(clone_id).unwrap().source,
+            MeshKey::Scn(clone_tag)
+        );
+        assert_eq!(document.mesh_assets.len(), 2);
+        assert_eq!(document.mesh_assets[&tag], first_asset);
+
+        let edited_geometry = document.gameplay_geometry_bytes().unwrap();
+        let unchanged = decoded_object(&document, &edited_geometry, 0);
+        assert_eq!(unchanged.meshes[0].polygons, sibling.meshes[0].polygons);
+        assert_eq!(
+            unchanged.meshes[0]
+                .vertices
+                .iter()
+                .map(|vertex| vertex.position)
+                .collect::<Vec<_>>(),
+            sibling.meshes[0]
+                .vertices
+                .iter()
+                .map(|vertex| vertex.position)
+                .collect::<Vec<_>>()
+        );
+        let clone = decoded_object(&document, &edited_geometry, clone_id);
+        assert_eq!(
+            clone.meshes[0].vertices[1].position,
+            Vec3::new(2.0, 2.0, 0.0)
+        );
+        let tags = article_tags(&edited_geometry);
+        assert_eq!(tags.iter().filter(|&&value| value == tag).count(), 1);
+        assert_eq!(tags.iter().filter(|&&value| value == clone_tag).count(), 1);
+
+        document.undo();
+        assert_eq!(document.object(clone_id).unwrap().source, MeshKey::Scn(tag));
+        assert!(!document.mesh_assets.contains_key(&clone_tag));
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), first_geometry);
+        document.redo();
+        assert_eq!(
+            document.object(clone_id).unwrap().source,
+            MeshKey::Scn(clone_tag)
+        );
+        assert_eq!(document.mesh_assets[&tag], first_asset);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), edited_geometry);
+    }
+
+    #[test]
+    fn undoing_a_shared_private_edit_keeps_the_referenced_version() {
+        use crate::mesh_edit::{MeshOperation, MeshVertexMove};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut document = shared_mesh_fixture(root.path());
+        let first = document
+            .edit_mesh(
+                0,
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 0,
+                    position: [0.0, 2.0, 0.0],
+                })],
+            )
+            .unwrap();
+        let tag = first.asset.as_ref().unwrap().tag;
+        let first_asset = document.mesh_assets[&tag].clone();
+        let cloned = document.duplicate_object(0, [8.0, 0.0, 0.0]).unwrap();
+        let clone_id = cloned.object_ids[0];
+        let shared_geometry = document.gameplay_geometry_bytes().unwrap();
+        let shared_clone = decoded_object(&document, &shared_geometry, clone_id);
+
+        // History must unwind the clone before the mesh edit, so the clone is
+        // a deleted record when the edit is undone. Its SCN source still names
+        // the private tag so redo can revive it, which keeps the version alive.
+        document.undo();
+        document.undo();
+        assert_eq!(
+            document.object(0).unwrap().source,
+            MeshKey::Scn(SHARED_MESH_TAG)
+        );
+        assert_eq!(
+            document.objects[clone_id].source,
+            MeshKey::Scn(tag),
+            "an undone clone keeps its source so redo can revive it"
+        );
+        assert_eq!(document.mesh_assets[&tag], first_asset);
+
+        document.redo();
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        document.redo();
+        assert_eq!(document.object(clone_id).unwrap().source, MeshKey::Scn(tag));
+        let redone_geometry = document.gameplay_geometry_bytes().unwrap();
+        assert_eq!(redone_geometry, shared_geometry);
+        let redone_clone = decoded_object(&document, &redone_geometry, clone_id);
+        assert_eq!(
+            redone_clone.meshes[0].polygons,
+            shared_clone.meshes[0].polygons
+        );
+        assert_eq!(
+            redone_clone.meshes[0]
+                .vertices
+                .iter()
+                .map(|vertex| vertex.position)
+                .collect::<Vec<_>>(),
+            shared_clone.meshes[0]
+                .vertices
+                .iter()
+                .map(|vertex| vertex.position)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn mesh_edit_rejects_a_full_article_table_without_side_effects() {
+        use crate::mesh_edit::{MeshOperation, MeshVertexMove};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut document =
+            shared_mesh_fixture_with(root.path(), padded_shared_mesh_geometry(65_534));
+        let original_scene = document.scene_bytes().unwrap();
+        let original_geometry = document.gameplay_geometry_bytes().unwrap();
+        assert_eq!(
+            Crp::parse(&original_geometry)
+                .unwrap()
+                .articles(&original_geometry)
+                .unwrap()
+                .len(),
+            65_535
+        );
+
+        let error = document
+            .edit_mesh(
+                0,
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 0,
+                    position: [0.0, 2.0, 0.0],
+                })],
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no room for another private article"),
+            "{error}"
+        );
+        assert_eq!(document.revision(), 0);
+        assert_eq!(document.history_lengths(), (0, 0));
+        assert!(document.mesh_assets.is_empty());
+        assert_eq!(document.scene_bytes().unwrap(), original_scene);
+        assert_eq!(
+            document.gameplay_geometry_bytes().unwrap(),
+            original_geometry
+        );
+    }
+
+    #[test]
+    fn private_tag_allocation_skips_a_reserved_imported_tag() {
+        use crate::mesh_edit::{MeshOperation, MeshVertexMove};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut document =
+            shared_mesh_fixture_with(root.path(), shared_mesh_geometry_with_library_tag(b"I000"));
+        let result = document
+            .edit_mesh(
+                0,
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 0,
+                    position: [0.0, 2.0, 0.0],
+                })],
+            )
+            .unwrap();
+        let tag = result.asset.as_ref().unwrap().tag;
+        assert_eq!(tag, u32::from_le_bytes(*b"I001"));
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        let tags = article_tags(&document.gameplay_geometry_bytes().unwrap());
+        assert!(tags.contains(&u32::from_le_bytes(*b"I000")));
+        assert!(tags.contains(&tag));
     }
 
     #[test]

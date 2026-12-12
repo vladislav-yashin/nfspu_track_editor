@@ -1508,3 +1508,60 @@ fn primitive_bytes(primitive: &Primitive, offsets: [usize; 4]) -> Result<Vec<u8>
     data.extend_from_slice(&primitive.uv_indices);
     Ok(data)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn private_article(tag: &[u8; 4]) -> Vec<NewPart> {
+        let geometry = ArticleGeometry {
+            name: "Cap fixture".into(),
+            base: None,
+            transform: Some(Mat4::IDENTITY.to_cols_array()),
+            transforms: Vec::new(),
+            primitives: vec![Primitive {
+                lod: 0,
+                prim_type: prim_type::LIST,
+                flags: 0x0202,
+                material: 0,
+                key_hi: 0x8000,
+                sphere: [0.5, 0.0, 0.5, 1.0],
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                normals: Vec::new(),
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                colors: vec![u32::MAX; 3],
+                vertex_indices: vec![0, 1, 2],
+                uv_indices: vec![0, 1, 2],
+                vt_first: 0,
+            }],
+        };
+        private_article_parts(u32::from_le_bytes(*tag), &geometry.name, &geometry).unwrap()
+    }
+
+    #[test]
+    fn append_cap_accepts_the_last_article_and_rejects_the_next() {
+        const MAX_ARTICLES: usize = u16::MAX as usize;
+        let fixture = write_circuit(vec![Vec::new(); MAX_ARTICLES - 1], Vec::new()).unwrap();
+        // `Crp::parse` ties `header_a` to the parsed article table, so the
+        // `checked_add` guard cannot overflow once this cap holds: the cap is
+        // the reachable boundary.
+        let appended = append_articles(&fixture, vec![private_article(b"i900")]).unwrap();
+        let crp = Crp::parse(&appended).unwrap();
+        assert_eq!(crp.articles(&appended).unwrap().len(), MAX_ARTICLES);
+        assert_eq!(crp.header_a >> 5, MAX_ARTICLES as u32);
+
+        let error = append_articles(&appended, vec![private_article(b"i901")]).unwrap_err();
+        assert!(error.to_string().contains("65,535 articles"), "{error}");
+        assert_eq!(
+            Crp::parse(&appended).unwrap().header_a >> 5,
+            MAX_ARTICLES as u32
+        );
+
+        // `Crp::parse` rejects a `header_a` that disagrees with the article
+        // table, so a count large enough to overflow `checked_add` cannot
+        // reach `append_articles` through a parsed track.
+        let mut tampered = fixture;
+        tampered[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Crp::parse(&tampered).is_err());
+    }
+}
