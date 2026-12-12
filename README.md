@@ -507,6 +507,174 @@ For example, a generated `test_oval` route (120 by 80 metres, 14 metres wide) wi
 }
 ```
 
+### Edit a placed visual mesh
+
+`edit_mesh` inspects and edits geometry of one live SCN placement that references a static visual library article. It does not accept CRP world articles, including generated road, collision and gameplay geometry, or animated articles, articles with more than one LOD, non-triangle primitive lists and non-identity article transforms. Read `list_objects` first and pass its `document_id` and `revision` plus the placement's `id` as `object_id`. All vertex coordinates are asset-local metres with Y up, not game-space coordinates, and are unaffected by the placement transform.
+
+The call has one inspect mode and one write mode. Send exactly one mode per request. Every mesh, vertex, polygon and corner ID is revision-scoped: any edit, undo or redo invalidates it, and a later request must use the new revision and inspect again.
+
+Inspect mode takes `section`, `offset` and `limit` and must omit `mesh_id` and `operations`. `section` is one of `meshes`, `vertices`, `polygons` or `corners`; `offset` is a zero-based entry index across the whole placement and `limit` is from 1 to 256. The call is read-only: it leaves the revision, history, selection, pending editor input and dirty state unchanged.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 0,
+  "object_id": 0,
+  "section": "polygons",
+  "offset": 0,
+  "limit": 1
+}
+```
+
+```json
+{
+  "document_id": "<document-id>",
+  "track_id": "coastal",
+  "revision": 0,
+  "mode": "inspect",
+  "object_id": 0,
+  "asset_tag": 1213416781,
+  "coordinate_space": "asset_local_metres",
+  "section": "polygons",
+  "offset": 0,
+  "limit": 1,
+  "total": 2,
+  "entries": [
+    {
+      "mesh_id": 0,
+      "polygon_id": 0,
+      "vertex_ids": [0, 1, 2],
+      "uvs": [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
+      "material": 0,
+      "texture": "mesh",
+      "primitive_id": 0
+    }
+  ],
+  "next_offset": 1,
+  "max_limit": 256,
+  "max_bytes": 262144,
+  "capabilities": {
+    "write": true,
+    "operations": ["move_vertex", "add_triangle", "replace_triangle", "remove_triangle"]
+  },
+  "limits": {
+    "max_operations": 4096,
+    "max_vertices": 262144,
+    "max_polygons": 262144,
+    "max_primitives": 4096,
+    "max_coordinate": 100000.0,
+    "max_page_entries": 256,
+    "max_page_bytes": 262144
+  },
+  "totals": {"meshes": 1, "vertices": 4, "polygons": 2, "corners": 6}
+}
+```
+
+| `section` | One entry | Identities and fields |
+| --- | --- | --- |
+| `meshes` | One decoded article | `mesh_id`, `article_index`, `name`, `vertex_count`, `polygon_count`, `materials[].slot`, `materials[].texture` |
+| `vertices` | One shared position | `mesh_id`, `vertex_id`, `position` in asset-local metres |
+| `polygons` | One source triangle | `mesh_id`, `polygon_id`, `vertex_ids`, per-corner `uvs`, `material`, `texture`, `primitive_id` |
+| `corners` | One polygon corner | `mesh_id`, `polygon_id`, `corner_id`, `corner`, `vertex_id`, `uv` |
+
+Follow `next_offset` until it is `null` instead of advancing by `limit`. An offset equal to `total` returns an empty page and a null `next_offset`; an unknown section, a zero limit, a limit above 256 or an offset above `total` returns a structured error. `capabilities.write` is false with `reason` set to `no_uvs` or `mixed_uvs` when the source layout cannot be packed into a private asset. In that case inspection still works, but every effective write fails with the same reason. `totals` counts the whole placement. `limits` repeats the bounds enforced by the write path.
+
+Write mode takes `mesh_id` and `operations` and must omit `section`, `offset` and `limit`. Every operation has a `kind`:
+
+| `kind` | Fields | Effect |
+| --- | --- | --- |
+| `move_vertex` | `vertex_id`, `position` | Sets one existing position to an absolute asset-local XYZ coordinate. |
+| `add_triangle` | `vertex_ids`, `material`, `uvs` | Appends one triangle that references three existing positions. |
+| `replace_triangle` | `polygon_id`, `vertex_ids`, `material`, `uvs` | Replaces one existing triangle and its attributes. |
+| `remove_triangle` | `polygon_id` | Removes one existing triangle. |
+
+Every reference names the inspected snapshot. Later operations in the same batch do not see positions moved or triangles added by earlier operations, so a new face cannot name a triangle that does not exist in the inspected revision. A vertex can be moved once and a polygon can be replaced or removed once per batch; repeated targets return `duplicate_target`. New faces must use three existing positions, a material slot already used by the mesh, three finite UV pairs and a non-degenerate triangle.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 0,
+  "object_id": 0,
+  "mesh_id": 0,
+  "operations": [
+    {"kind": "move_vertex", "vertex_id": 0, "position": [0.0, 2.0, 0.0]},
+    {
+      "kind": "replace_triangle",
+      "polygon_id": 1,
+      "vertex_ids": [1, 3, 0],
+      "material": 0,
+      "uvs": [[0.25, 0.5], [0.5, 0.75], [0.75, 1.0]]
+    }
+  ]
+}
+```
+
+```json
+{
+  "document_id": "<document-id>",
+  "track_id": "coastal",
+  "revision": 1,
+  "object_id": 0,
+  "mesh_id": 0,
+  "changed": true,
+  "moved_vertices": 1,
+  "added_polygons": 0,
+  "replaced_polygons": 1,
+  "removed_polygons": 0,
+  "asset": {
+    "tag": 808464457,
+    "name": "Shared mesh",
+    "vertices": 4,
+    "polygons": 2,
+    "primitives": 1
+  },
+  "mode": "write"
+}
+```
+
+The response reports the new `revision`, `changed`, how many positions and polygons each operation affected, and the private asset written by an effective edit. The private tag is allocated for this track and stays with the placement across later edits; the sample value is only illustrative. A zero-distance move, a replacement with identical vertices, material and UVs, or an empty `operations` list succeeds with `changed: false`, the same revision and no history entry.
+
+The first effective write creates one private copy-on-write library article and retargets only the addressed placement's SCN record. Other placements that shared the source article keep it and are unchanged. Later effective writes reuse the private tag with a new immutable version. One successful batch increments the revision once and creates exactly one entry in the shared Undo history; `undo` restores the previous binding and exact scene and geometry bytes, and `redo` reinstates the edited asset. A rejected batch leaves the revision, history, selection, dirty state, assets and bytes unchanged.
+
+Remaining triangles are rebuilt in draw order, so `polygon_id` values are dense from 0 after an effective edit and a removed triangle's ID can be reused by the next triangle in order. Positions are never deleted: a position unreferenced by any remaining triangle keeps its ID and can still be moved by a later revision. Removing the last triangle returns `empty_mesh` instead of writing an empty visual.
+
+The private writer repacks triangles into `pr` primitives by material. Attributes that the decoded snapshot does not expose are reset to the import defaults: primitive `flags` become `0x0202`, the view-list key `key_hi` becomes `0x8000`, and the `DF` colour stream becomes opaque white. Positions, per-corner UVs, material slots and recomputed area-weighted normals are preserved. Inspect a placement first to confirm `capabilities.write`; an untextured mesh (`no_uvs`) or a mesh that mixes textured and untextured triangles (`mixed_uvs`) is rejected as `unsupported_layout`.
+
+Limits apply before any mutation:
+
+| Bound | Value |
+| --- | --- |
+| Operations per batch | 4096 |
+| Positions per private asset | 262,144 |
+| Triangles per private asset | 262,144 |
+| Packed primitives per private asset | 4096 |
+| Absolute asset-local coordinate | ±100,000 m |
+| Page entries / page bytes | 256 / 262,144 |
+
+Errors are structured. `code` identifies the failure and the remaining fields identify the failed target or limit when they apply: `object_id`, `mesh_id`, `article_index`, `primitive_index`, `reason`, `limit`, `max`, `found`, `offset`, `total`, `operation`, `vertex_id` or `polygon_id`.
+
+| `code` | Meaning |
+| --- | --- |
+| `conflict` | The document ID or revision is stale, or no document is open. |
+| `invalid_request` | Both modes or neither mode were supplied, or a mode is missing its required fields. |
+| `invalid_section` | `section` is not `meshes`, `vertices`, `polygons` or `corners`. |
+| `invalid_object` | `object_id` does not name a live placement. |
+| `missing_mesh` | The placement's visual tag has no matching library article, or the tag is zero. |
+| `unsupported_target` | The placement addresses a CRP world or physics article, or a retired source. |
+| `unsupported_layout` | The article is animated, has multiple LODs, a non-identity transform, a non-triangle primitive or an unpackable UV layout (`no_uvs`, `mixed_uvs`). |
+| `invalid_reference` | An operation names a mesh, vertex, polygon or material slot outside the inspected snapshot. `reason` names the field. |
+| `duplicate_target` | A batch moves one vertex twice or replaces and removes one polygon more than once. |
+| `invalid_attribute` | A position or UV is nonfinite, or an absolute position exceeds ±100,000 m. `reason` is `position` or `uv`. |
+| `degenerate_triangle` | A new or moved triangle repeats a vertex, has coincident corners or zero area. `reason` is `duplicate_vertex`, `coincident_vertices` or `zero_area`. |
+| `empty_mesh` | The batch would remove the last triangle. `reason` is `last_triangle`. |
+| `inconsistent_normals` | An edited position's incident triangles cancel, so no stable normal exists. |
+| `limit_exceeded` | An operation, position, polygon, primitive or page limit was exceeded. `limit`, `max` and `found` identify it. |
+| `invalid_bounds` | The page limit is zero or the offset is above the section total. |
+| `page_too_large` | One page entry alone exceeds 256 KiB. |
+| `invalid_mesh_edit` | The document could not prepare its geometry or private asset, for example because it has no editable forward scene. |
+
+Every error leaves the revision, history, selection, dirty state, assets and files unchanged.
+
 ### Capture the viewport
 
 Call `get_viewport_screenshot` to receive one inline `image/png` block and structured `document_id`, `track_id`, `revision`, `width`, and `height`. The image shows the next complete active 3D viewport with the current view, selection, and viewport annotations. Panels, dialogs including the model import dialog, the narrow-window inspector, and the desktop outside the viewport are excluded.

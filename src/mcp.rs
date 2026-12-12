@@ -14,6 +14,11 @@ use crate::{
         MoveRequest, ObjectEdit, Position, SnapError,
         circuit_update::{CircuitUpdateGameplay, IndexedReplacements},
     },
+    mesh_edit::{
+        InspectionSection, MAX_MESH_COORDINATE, MAX_MESH_OPERATIONS, MAX_MESH_PAGE_BYTES,
+        MAX_MESH_PAGE_ENTRIES, MAX_MESH_POLYGONS, MAX_MESH_PRIMITIVES, MAX_MESH_VERTICES,
+        MeshError, MeshOperation, MeshTriangleFace, MeshVertexMove, PlacementMesh,
+    },
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     objects::ScaleError,
     textures::MAX_PNG_BYTES,
@@ -948,6 +953,117 @@ struct TrackGeometryRequest {
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+struct EditMeshRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// Live placement ID from list_objects.
+    object_id: usize,
+    /// Inspect mode: one of `meshes`, `vertices`, `polygons` or `corners`.
+    /// Omit together with offset, limit, mesh_id and operations for write mode.
+    section: Option<String>,
+    /// Inspect mode: zero-based entry index across the placement.
+    offset: Option<u64>,
+    /// Inspect mode: number of entries to return, from 1 to 256.
+    limit: Option<u64>,
+    /// Write mode: mesh ID from an inspect page at expected_revision.
+    mesh_id: Option<usize>,
+    /// Write mode: ordered operations against the inspected snapshot.
+    operations: Option<Vec<EditMeshOperationRequest>>,
+}
+
+/// One typed mesh operation in a write-mode batch.
+///
+/// Every reference names the inspected snapshot, so an operation cannot target
+/// a triangle added or replaced earlier in the same batch.
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum EditMeshOperationRequest {
+    /// Move one existing position to an absolute asset-local XYZ coordinate.
+    MoveVertex {
+        vertex_id: usize,
+        position: Position,
+    },
+    /// Append a triangle that references three existing positions.
+    AddTriangle {
+        vertex_ids: [usize; 3],
+        material: u16,
+        uvs: [[f32; 2]; 3],
+    },
+    /// Replace one source triangle with a new triangle and attributes.
+    ReplaceTriangle {
+        polygon_id: usize,
+        vertex_ids: [usize; 3],
+        material: u16,
+        uvs: [[f32; 2]; 3],
+    },
+    /// Remove one source triangle. Remaining polygons renumber densely.
+    RemoveTriangle { polygon_id: usize },
+}
+
+impl EditMeshOperationRequest {
+    fn operation(&self) -> MeshOperation {
+        match *self {
+            Self::MoveVertex {
+                vertex_id,
+                position,
+            } => MeshOperation::MoveVertex(MeshVertexMove {
+                vertex_id,
+                position,
+            }),
+            Self::AddTriangle {
+                vertex_ids,
+                material,
+                uvs,
+            } => MeshOperation::AddTriangle(MeshTriangleFace {
+                vertex_ids,
+                material,
+                uvs,
+            }),
+            Self::ReplaceTriangle {
+                polygon_id,
+                vertex_ids,
+                material,
+                uvs,
+            } => MeshOperation::ReplaceTriangle {
+                polygon_id,
+                face: MeshTriangleFace {
+                    vertex_ids,
+                    material,
+                    uvs,
+                },
+            },
+            Self::RemoveTriangle { polygon_id } => MeshOperation::RemoveTriangle { polygon_id },
+        }
+    }
+}
+
+/// A request-shape failure kept separate from mesh address and edit failures so
+/// it can be returned with its own structured code.
+#[derive(Debug)]
+struct MeshRequestError {
+    code: &'static str,
+    message: String,
+}
+
+impl std::fmt::Display for MeshRequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for MeshRequestError {}
+
+fn mesh_request_error(code: &'static str, message: impl Into<String>) -> anyhow::Error {
+    MeshRequestError {
+        code,
+        message: message.into(),
+    }
+    .into()
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct StageCircuitRequest {
     document_id: String,
     expected_revision: u64,
@@ -1820,6 +1936,80 @@ fn geometry_page(page: GeometryPage<'_>) -> Result<Value> {
         }
         entries.pop();
     }
+}
+
+fn mesh_limits() -> Value {
+    json!({
+        "max_operations": MAX_MESH_OPERATIONS,
+        "max_vertices": MAX_MESH_VERTICES,
+        "max_polygons": MAX_MESH_POLYGONS,
+        "max_primitives": MAX_MESH_PRIMITIVES,
+        "max_coordinate": MAX_MESH_COORDINATE,
+        "max_page_entries": MAX_MESH_PAGE_ENTRIES,
+        "max_page_bytes": MAX_MESH_PAGE_BYTES,
+    })
+}
+
+fn mesh_totals(placement: &PlacementMesh) -> Value {
+    let vertices: usize = placement
+        .meshes
+        .iter()
+        .map(|mesh| mesh.vertices.len())
+        .sum();
+    let polygons: usize = placement
+        .meshes
+        .iter()
+        .map(|mesh| mesh.polygons.len())
+        .sum();
+    json!({
+        "meshes": placement.meshes.len(),
+        "vertices": vertices,
+        "polygons": polygons,
+        "corners": polygons.saturating_mul(3),
+    })
+}
+
+fn mesh_capabilities(placement: &PlacementMesh) -> Value {
+    let blocker = placement
+        .meshes
+        .iter()
+        .find_map(|mesh| mesh.write_blocker());
+    let mut capabilities = json!({
+        "write": blocker.is_none(),
+        "operations": ["move_vertex", "add_triangle", "replace_triangle", "remove_triangle"],
+    });
+    if let Some((reason, primitive)) = blocker {
+        capabilities["reason"] = json!(reason);
+        if let Some(primitive) = primitive {
+            capabilities["primitive_id"] = json!(primitive);
+        }
+    }
+    capabilities
+}
+
+/// Maps mesh failures onto the documented error codes. Stale document
+/// contexts and request-shape failures take precedence over address errors,
+/// and a structured [`MeshError`] is returned with its target fields intact.
+fn mesh_error(error: anyhow::Error, fallback: &'static str) -> CallToolResult {
+    if error.is::<EditConflict>() {
+        return CallToolResult::structured_error(json!({
+            "code": "conflict",
+            "message": format!("{error:#}"),
+        }));
+    }
+    if let Some(request) = error.downcast_ref::<MeshRequestError>() {
+        return CallToolResult::structured_error(json!({
+            "code": request.code,
+            "message": request.message,
+        }));
+    }
+    if let Some(mesh) = error.downcast_ref::<MeshError>() {
+        return CallToolResult::structured_error(json!(mesh));
+    }
+    CallToolResult::structured_error(json!({
+        "code": fallback,
+        "message": format!("{error:#}"),
+    }))
 }
 
 fn inspection(document: &Document, prepared: &Prepared, bindings: &Bindings) -> serde_json::Value {
@@ -2778,6 +2968,96 @@ impl EditorTools {
         }) {
             Ok(page) => CallToolResult::structured(page),
             Err(error) => geometry_error("page_too_large", format!("{error:#}")),
+        }
+    }
+
+    #[tool(
+        description = "Inspect or edit one placed visual mesh through revision-scoped mesh, vertex and polygon IDs. Inspect mode takes section, offset and limit and leaves editor state unchanged; write mode takes mesh_id and a bounded ordered operations list and commits one undoable revision. Coordinates are asset-local metres."
+    )]
+    fn edit_mesh(&self, Parameters(request): Parameters<EditMeshRequest>) -> CallToolResult {
+        let mut active = self.document.lock().expect("editor state");
+        let result: Result<serde_json::Value> = (|| {
+            let document = active.as_mut().ok_or(EditConflict)?;
+            document.check_revision(&request.document_id, request.expected_revision)?;
+            let context = Document::context(Some(document));
+            let document_id = context.document_id.clone().context("Open a track first")?;
+            let track_id = context.track_id.unwrap_or_default().to_owned();
+            let inspects =
+                request.section.is_some() || request.offset.is_some() || request.limit.is_some();
+            if inspects {
+                if request.mesh_id.is_some() || request.operations.is_some() {
+                    return Err(mesh_request_error(
+                        "invalid_request",
+                        "Inspect mode does not accept mesh_id or operations; use one mode per request",
+                    ));
+                }
+                let (Some(section), Some(offset), Some(limit)) =
+                    (request.section.as_deref(), request.offset, request.limit)
+                else {
+                    return Err(mesh_request_error(
+                        "invalid_request",
+                        "Inspect mode requires section, offset and limit",
+                    ));
+                };
+                let section = InspectionSection::parse(section).ok_or_else(|| {
+                    mesh_request_error(
+                        "invalid_section",
+                        "Use one of: meshes, vertices, polygons, corners",
+                    )
+                })?;
+                let placement = document.inspect_mesh(request.object_id)?;
+                let page = placement.page(section, offset, limit)?;
+                return Ok(json!({
+                    "document_id": document_id,
+                    "track_id": track_id,
+                    "revision": document.revision(),
+                    "mode": "inspect",
+                    "object_id": placement.object_id,
+                    "asset_tag": placement.asset_tag,
+                    "coordinate_space": "asset_local_metres",
+                    "section": page.section,
+                    "offset": page.offset,
+                    "limit": page.limit,
+                    "total": page.total,
+                    "entries": page.entries,
+                    "next_offset": page.next_offset,
+                    "max_limit": page.max_limit,
+                    "max_bytes": page.max_bytes,
+                    "capabilities": mesh_capabilities(&placement),
+                    "limits": mesh_limits(),
+                    "totals": mesh_totals(&placement),
+                }));
+            }
+            let (Some(mesh_id), Some(operations)) = (request.mesh_id, request.operations.as_ref())
+            else {
+                return Err(mesh_request_error(
+                    "invalid_request",
+                    "Write mode requires mesh_id and operations, or supply section, offset and limit to inspect",
+                ));
+            };
+            let operations: Vec<MeshOperation> = operations
+                .iter()
+                .map(EditMeshOperationRequest::operation)
+                .collect();
+            let edit = document.edit_mesh(request.object_id, mesh_id, &operations)?;
+            let mut payload =
+                serde_json::to_value(&edit).context("Cannot serialize the mesh edit result")?;
+            let fields = payload
+                .as_object_mut()
+                .expect("Mesh edit results are JSON objects");
+            fields.insert("document_id".into(), json!(document_id));
+            fields.insert("track_id".into(), json!(track_id));
+            fields.insert("mode".into(), json!("write"));
+            Ok(payload)
+        })();
+        match result {
+            Ok(payload) => {
+                if payload["changed"].as_bool() == Some(true) {
+                    self.ui.request_repaint();
+                }
+                CallToolResult::structured(payload)
+            }
+            Err(error) => mesh_error(error, "invalid_mesh_edit"),
         }
     }
 
@@ -9399,6 +9679,640 @@ mod tests {
         assert_eq!(selected["selected_object"]["id"], 1);
 
         pump.join().unwrap();
+    }
+
+    #[test]
+    fn readme_mesh_edit_examples_replay_over_http() {
+        let source = tempfile::tempdir().unwrap();
+        let mut fixture = crate::document::tests::shared_mesh_fixture(source.path());
+        fixture.selected_object_id = Some(1);
+        let document_id = Document::context(Some(&fixture)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(fixture)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 2);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let structured = |id, name, arguments| {
+            let response = tool(id, name, arguments);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let inspect = |revision: u64, object_id: usize, section: &str, offset: u64, limit: u64| {
+            json!({
+                "document_id": document_id,
+                "expected_revision": revision,
+                "object_id": object_id,
+                "section": section,
+                "offset": offset,
+                "limit": limit,
+            })
+        };
+        let write = |revision: u64, operations: serde_json::Value| {
+            json!({
+                "document_id": document_id,
+                "expected_revision": revision,
+                "object_id": 0,
+                "mesh_id": 0,
+                "operations": operations,
+            })
+        };
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_lengths(),
+                document.selected_object_id,
+                document.has_unsaved_changes(),
+                document.geometry_read_snapshot().unwrap().0,
+                document.scene_bytes_for_test().unwrap(),
+            )
+        };
+
+        // Discovery: the typed tool exposes the common contract and both modes.
+        let tools = call(2, "tools/list", json!({}));
+        let mesh_tool = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "edit_mesh")
+            .unwrap_or_else(|| panic!("edit_mesh is not discoverable: {tools:#}"));
+        let schema = &mesh_tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "{schema:#}");
+        let required = schema["required"].as_array().unwrap();
+        for field in ["document_id", "expected_revision", "object_id"] {
+            assert!(
+                required.iter().any(|required| required == field),
+                "edit_mesh does not require {field}: {schema:#}"
+            );
+            assert!(
+                schema["properties"][field].is_object(),
+                "edit_mesh has no {field}: {schema:#}"
+            );
+        }
+        for field in ["section", "offset", "limit", "mesh_id", "operations"] {
+            assert!(
+                schema["properties"][field].is_object(),
+                "edit_mesh has no {field}: {schema:#}"
+            );
+        }
+        let operations_schema = &schema["properties"]["operations"]["items"];
+        let operation_schema = match operations_schema["$ref"].as_str() {
+            Some(reference) => {
+                let name = reference.rsplit('/').next().unwrap();
+                &schema["$defs"][name]
+            }
+            None => operations_schema,
+        };
+        let variants = operation_schema["oneOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("operations are not typed: {schema:#}"));
+        assert_eq!(variants.len(), 4, "{schema:#}");
+        for kind in [
+            "move_vertex",
+            "add_triangle",
+            "replace_triangle",
+            "remove_triangle",
+        ] {
+            assert!(
+                variants
+                    .iter()
+                    .any(|variant| variant["properties"]["kind"]["const"] == kind),
+                "missing operation {kind}: {schema:#}"
+            );
+        }
+
+        let context = structured(3, "get_editor_context", json!({}));
+        assert_eq!(context["revision"], 0);
+        let original = snapshot();
+
+        // Inspect mode pages the placement without changing editor state.
+        let inspected = structured(4, "edit_mesh", inspect(0, 0, "polygons", 0, 1));
+        assert_eq!(inspected["document_id"], json!(document_id));
+        assert_eq!(inspected["track_id"], "coastal");
+        assert_eq!(inspected["revision"], 0);
+        assert_eq!(inspected["mode"], "inspect");
+        assert_eq!(inspected["object_id"], 0);
+        assert_eq!(inspected["asset_tag"], 1213416781);
+        assert_eq!(inspected["coordinate_space"], "asset_local_metres");
+        assert_eq!(inspected["section"], "polygons");
+        assert_eq!(inspected["offset"], 0);
+        assert_eq!(inspected["limit"], 1);
+        assert_eq!(inspected["total"], 2);
+        assert_eq!(inspected["next_offset"], 1);
+        assert_eq!(inspected["max_limit"], MAX_MESH_PAGE_ENTRIES);
+        assert_eq!(inspected["max_bytes"], MAX_MESH_PAGE_BYTES);
+        assert_eq!(
+            inspected["entries"],
+            json!([{
+                "mesh_id": 0,
+                "polygon_id": 0,
+                "vertex_ids": [0, 1, 2],
+                "uvs": [[0.0, 0.0], [0.0, 1.0], [1.0, 0.0]],
+                "material": 0,
+                "texture": "mesh",
+                "primitive_id": 0,
+            }])
+        );
+        assert_eq!(
+            inspected["capabilities"],
+            json!({
+                "write": true,
+                "operations": [
+                    "move_vertex",
+                    "add_triangle",
+                    "replace_triangle",
+                    "remove_triangle",
+                ],
+            })
+        );
+        assert_eq!(
+            inspected["limits"],
+            json!({
+                "max_operations": MAX_MESH_OPERATIONS,
+                "max_vertices": MAX_MESH_VERTICES,
+                "max_polygons": MAX_MESH_POLYGONS,
+                "max_primitives": MAX_MESH_PRIMITIVES,
+                "max_coordinate": MAX_MESH_COORDINATE,
+                "max_page_entries": MAX_MESH_PAGE_ENTRIES,
+                "max_page_bytes": MAX_MESH_PAGE_BYTES,
+            })
+        );
+        assert_eq!(
+            inspected["totals"],
+            json!({"meshes": 1, "vertices": 4, "polygons": 2, "corners": 6})
+        );
+
+        let first_vertices = structured(5, "edit_mesh", inspect(0, 0, "vertices", 0, 2));
+        assert_eq!(
+            first_vertices["entries"],
+            json!([
+                {"mesh_id": 0, "vertex_id": 0, "position": [0.0, 0.0, 0.0]},
+                {"mesh_id": 0, "vertex_id": 1, "position": [2.0, 0.0, 0.0]},
+            ])
+        );
+        assert_eq!(first_vertices["next_offset"], 2);
+        let second_vertices = structured(6, "edit_mesh", inspect(0, 0, "vertices", 2, 2));
+        assert_eq!(
+            second_vertices["entries"],
+            json!([
+                {"mesh_id": 0, "vertex_id": 2, "position": [0.0, 0.0, 2.0]},
+                {"mesh_id": 0, "vertex_id": 3, "position": [2.0, 0.0, 2.0]},
+            ])
+        );
+        assert_eq!(second_vertices["next_offset"], serde_json::Value::Null);
+        let original_polygons = structured(7, "edit_mesh", inspect(0, 0, "polygons", 0, 2));
+        assert_eq!(original_polygons["entries"].as_array().unwrap().len(), 2);
+
+        // Stale document and revision contexts are rejected first.
+        let mut stale_document = inspect(0, 0, "vertices", 0, 1);
+        stale_document["document_id"] = json!("00000000-0000-0000-0000-000000000000");
+        let stale_document = tool(8, "edit_mesh", stale_document);
+        assert_eq!(
+            stale_document["structuredContent"]["code"], "conflict",
+            "{stale_document:#}"
+        );
+        let stale_revision = tool(9, "edit_mesh", inspect(99, 0, "vertices", 0, 1));
+        assert_eq!(
+            stale_revision["structuredContent"]["code"], "conflict",
+            "{stale_revision:#}"
+        );
+
+        // A zero-distance move and an empty batch are successful no-ops.
+        let noop = structured(
+            10,
+            "edit_mesh",
+            write(
+                0,
+                json!([{"kind": "move_vertex", "vertex_id": 0, "position": [0.0, 0.0, 0.0]}]),
+            ),
+        );
+        assert_eq!(noop["revision"], 0);
+        assert_eq!(noop["changed"], false);
+        assert!(noop.get("asset").is_none(), "{noop:#}");
+        assert_eq!(snapshot(), original);
+        let empty = structured(11, "edit_mesh", write(0, json!([])));
+        assert_eq!(empty["changed"], false);
+        assert_eq!(snapshot(), original);
+
+        // README write example: one absolute move and one triangle replacement.
+        let written = structured(
+            12,
+            "edit_mesh",
+            write(
+                0,
+                json!([
+                    {"kind": "move_vertex", "vertex_id": 0, "position": [0.0, 2.0, 0.0]},
+                    {
+                        "kind": "replace_triangle",
+                        "polygon_id": 1,
+                        "vertex_ids": [1, 3, 0],
+                        "material": 0,
+                        "uvs": [[0.25, 0.5], [0.5, 0.75], [0.75, 1.0]],
+                    },
+                ]),
+            ),
+        );
+        assert_eq!(written["document_id"], json!(document_id));
+        assert_eq!(written["track_id"], "coastal");
+        assert_eq!(written["mode"], "write");
+        assert_eq!(written["revision"], 1);
+        assert_eq!(written["object_id"], 0);
+        assert_eq!(written["mesh_id"], 0);
+        assert_eq!(written["changed"], true);
+        assert_eq!(written["moved_vertices"], 1);
+        assert_eq!(written["added_polygons"], 0);
+        assert_eq!(written["replaced_polygons"], 1);
+        assert_eq!(written["removed_polygons"], 0);
+        assert_eq!(
+            written["asset"],
+            json!({
+                "tag": 808464457,
+                "name": "Shared mesh",
+                "vertices": 4,
+                "polygons": 2,
+                "primitives": 1,
+            })
+        );
+        let edited = snapshot();
+        assert_eq!(edited.0, 1);
+        assert_eq!(edited.1, (1, 0));
+        assert_eq!(edited.2, Some(1));
+        assert!(edited.3);
+        assert_ne!(edited.4, original.4);
+        assert_ne!(edited.5, original.5);
+
+        let edited_vertices = structured(13, "edit_mesh", inspect(1, 0, "vertices", 0, 1));
+        assert_eq!(
+            edited_vertices["entries"],
+            json!([{"mesh_id": 0, "vertex_id": 0, "position": [0.0, 2.0, 0.0]}])
+        );
+        let edited_polygon = structured(14, "edit_mesh", inspect(1, 0, "polygons", 1, 1));
+        assert_eq!(
+            edited_polygon["entries"],
+            json!([{
+                "mesh_id": 0,
+                "polygon_id": 1,
+                "vertex_ids": [1, 3, 0],
+                "uvs": [[0.25, 0.5], [0.5, 0.75], [0.75, 1.0]],
+                "material": 0,
+                "texture": "mesh",
+                "primitive_id": 0,
+            }])
+        );
+
+        // Only the addressed placement changed; the sibling still shares the
+        // original article and pages identically.
+        let sibling = structured(15, "edit_mesh", inspect(1, 1, "polygons", 0, 2));
+        assert_eq!(sibling["entries"], original_polygons["entries"]);
+        let stale_page = tool(16, "edit_mesh", inspect(0, 0, "vertices", 0, 1));
+        assert_eq!(
+            stale_page["structuredContent"]["code"], "conflict",
+            "{stale_page:#}"
+        );
+        let stale_write = tool(
+            17,
+            "edit_mesh",
+            write(
+                0,
+                json!([{"kind": "move_vertex", "vertex_id": 1, "position": [3.0, 0.0, 0.0]}]),
+            ),
+        );
+        assert_eq!(
+            stale_write["structuredContent"]["code"], "conflict",
+            "{stale_write:#}"
+        );
+
+        // One undo entry restores the original scene and geometry bytes.
+        let undone = structured(
+            18,
+            "undo",
+            json!({"document_id": document_id, "expected_revision": 1}),
+        );
+        assert_eq!(undone["revision"], 2);
+        assert_eq!(undone["changed"], true);
+        let reverted = snapshot();
+        assert_eq!(reverted.0, 2);
+        assert_eq!(reverted.1, (0, 1));
+        assert_eq!(reverted.2, Some(1));
+        assert!(!reverted.3);
+        assert_eq!(reverted.4, original.4);
+        assert_eq!(reverted.5, original.5);
+        let reverted_pages = structured(19, "edit_mesh", inspect(2, 0, "polygons", 0, 2));
+        assert_eq!(reverted_pages["entries"], original_polygons["entries"]);
+
+        // Redo reinstates the same asset version and exact edited bytes.
+        let redone = structured(
+            20,
+            "redo",
+            json!({"document_id": document_id, "expected_revision": 2}),
+        );
+        assert_eq!(redone["revision"], 3);
+        let reinstated = snapshot();
+        assert_eq!(reinstated.0, 3);
+        assert_eq!(reinstated.1, (1, 0));
+        assert_eq!(reinstated.2, Some(1));
+        assert!(reinstated.3);
+        assert_eq!(reinstated.4, edited.4);
+        assert_eq!(reinstated.5, edited.5);
+        let redone_polygon = structured(21, "edit_mesh", inspect(3, 0, "polygons", 1, 1));
+        assert_eq!(redone_polygon["entries"], edited_polygon["entries"]);
+        let redone_vertices = structured(22, "edit_mesh", inspect(3, 0, "vertices", 0, 4));
+        assert_eq!(redone_vertices["entries"].as_array().unwrap().len(), 4);
+
+        // Every rejection leaves revision, history, selection, dirty state,
+        // assets and bytes untouched.
+        let before_invalid = snapshot();
+        let before_context = structured(23, "get_editor_context", json!({}));
+
+        let unknown = tool(24, "edit_mesh", inspect(3, 99, "meshes", 0, 1));
+        assert_eq!(
+            unknown["structuredContent"]["code"], "invalid_object",
+            "{unknown:#}"
+        );
+        assert_eq!(unknown["structuredContent"]["object_id"], 99);
+        let bad_mesh = tool(
+            25,
+            "edit_mesh",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 3,
+                "object_id": 0,
+                "mesh_id": 99,
+                "operations": [{"kind": "move_vertex", "vertex_id": 0, "position": [1.0, 0.0, 0.0]}],
+            }),
+        );
+        assert_eq!(
+            bad_mesh["structuredContent"]["code"], "invalid_reference",
+            "{bad_mesh:#}"
+        );
+        assert_eq!(bad_mesh["structuredContent"]["reason"], "mesh_id");
+        let bad_vertex = tool(
+            26,
+            "edit_mesh",
+            write(
+                3,
+                json!([{"kind": "move_vertex", "vertex_id": 99, "position": [1.0, 0.0, 0.0]}]),
+            ),
+        );
+        assert_eq!(
+            bad_vertex["structuredContent"]["code"], "invalid_reference",
+            "{bad_vertex:#}"
+        );
+        assert_eq!(bad_vertex["structuredContent"]["reason"], "vertex_id");
+        assert_eq!(bad_vertex["structuredContent"]["vertex_id"], 99);
+        let bad_polygon = tool(
+            27,
+            "edit_mesh",
+            write(3, json!([{"kind": "remove_triangle", "polygon_id": 99}])),
+        );
+        assert_eq!(
+            bad_polygon["structuredContent"]["code"], "invalid_reference",
+            "{bad_polygon:#}"
+        );
+        assert_eq!(bad_polygon["structuredContent"]["reason"], "polygon_id");
+        let bad_material = tool(
+            28,
+            "edit_mesh",
+            write(
+                3,
+                json!([{
+                    "kind": "add_triangle",
+                    "vertex_ids": [0, 1, 2],
+                    "material": 99,
+                    "uvs": [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                }]),
+            ),
+        );
+        assert_eq!(
+            bad_material["structuredContent"]["code"], "invalid_reference",
+            "{bad_material:#}"
+        );
+        assert_eq!(bad_material["structuredContent"]["reason"], "material");
+        let duplicate = tool(
+            29,
+            "edit_mesh",
+            write(
+                3,
+                json!([
+                    {"kind": "move_vertex", "vertex_id": 1, "position": [3.0, 0.0, 0.0]},
+                    {"kind": "move_vertex", "vertex_id": 1, "position": [4.0, 0.0, 0.0]},
+                ]),
+            ),
+        );
+        assert_eq!(
+            duplicate["structuredContent"]["code"], "duplicate_target",
+            "{duplicate:#}"
+        );
+        assert_eq!(duplicate["structuredContent"]["vertex_id"], 1);
+        let degenerate = tool(
+            30,
+            "edit_mesh",
+            write(
+                3,
+                json!([{
+                    "kind": "add_triangle",
+                    "vertex_ids": [0, 0, 1],
+                    "material": 0,
+                    "uvs": [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                }]),
+            ),
+        );
+        assert_eq!(
+            degenerate["structuredContent"]["code"], "degenerate_triangle",
+            "{degenerate:#}"
+        );
+        assert_eq!(
+            degenerate["structuredContent"]["reason"],
+            "duplicate_vertex"
+        );
+        assert_eq!(degenerate["structuredContent"]["operation"], "add_triangle");
+        let empty_mesh = tool(
+            31,
+            "edit_mesh",
+            write(
+                3,
+                json!([
+                    {"kind": "remove_triangle", "polygon_id": 0},
+                    {"kind": "remove_triangle", "polygon_id": 1},
+                ]),
+            ),
+        );
+        assert_eq!(
+            empty_mesh["structuredContent"]["code"], "empty_mesh",
+            "{empty_mesh:#}"
+        );
+        assert_eq!(empty_mesh["structuredContent"]["reason"], "last_triangle");
+        let bounded = tool(
+            32,
+            "edit_mesh",
+            write(
+                3,
+                json!([{"kind": "move_vertex", "vertex_id": 0, "position": [100000.5, 0.0, 0.0]}]),
+            ),
+        );
+        assert_eq!(
+            bounded["structuredContent"]["code"], "invalid_attribute",
+            "{bounded:#}"
+        );
+        assert_eq!(bounded["structuredContent"]["reason"], "position");
+        let too_many: Vec<_> = (0..=MAX_MESH_OPERATIONS)
+            .map(|_| json!({"kind": "move_vertex", "vertex_id": 0, "position": [1.0, 0.0, 0.0]}))
+            .collect();
+        let budget = tool(33, "edit_mesh", write(3, json!(too_many)));
+        assert_eq!(
+            budget["structuredContent"]["code"], "limit_exceeded",
+            "{budget:#}"
+        );
+        assert_eq!(budget["structuredContent"]["limit"], "operations");
+        assert_eq!(
+            budget["structuredContent"]["max"],
+            MAX_MESH_OPERATIONS as u64
+        );
+
+        let bad_section = tool(34, "edit_mesh", inspect(3, 0, "edges", 0, 1));
+        assert_eq!(
+            bad_section["structuredContent"]["code"], "invalid_section",
+            "{bad_section:#}"
+        );
+        let missing_mode = tool(
+            35,
+            "edit_mesh",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 3,
+                "object_id": 0,
+            }),
+        );
+        assert_eq!(
+            missing_mode["structuredContent"]["code"], "invalid_request",
+            "{missing_mode:#}"
+        );
+        let bad_offset = tool(36, "edit_mesh", inspect(3, 0, "vertices", 99, 1));
+        assert_eq!(
+            bad_offset["structuredContent"]["code"], "invalid_bounds",
+            "{bad_offset:#}"
+        );
+        let zero_limit = tool(37, "edit_mesh", inspect(3, 0, "vertices", 0, 0));
+        assert_eq!(
+            zero_limit["structuredContent"]["code"], "invalid_bounds",
+            "{zero_limit:#}"
+        );
+        let page_limit = tool(38, "edit_mesh", inspect(3, 0, "vertices", 0, 257));
+        assert_eq!(
+            page_limit["structuredContent"]["code"], "limit_exceeded",
+            "{page_limit:#}"
+        );
+        assert_eq!(page_limit["structuredContent"]["limit"], "page_entries");
+
+        assert_eq!(snapshot(), before_invalid);
+        let after_context = structured(39, "get_editor_context", json!({}));
+        assert_eq!(after_context["revision"], before_context["revision"]);
+        assert_eq!(after_context["can_undo"], before_context["can_undo"]);
+        assert_eq!(after_context["can_redo"], before_context["can_redo"]);
+
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn mesh_edit_rejects_unsupported_layouts_over_http() {
+        let source = tempfile::tempdir().unwrap();
+        let fixture = crate::document::tests::mesh_layout_fixture(source.path());
+        let document_id = Document::context(Some(&fixture)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(fixture)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let structured = |id, name, arguments| {
+            let response = tool(id, name, arguments);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let inspect = |object_id: usize, section: &str| {
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_id": object_id,
+                "section": section,
+                "offset": 0,
+                "limit": 10,
+            })
+        };
+        let write = |object_id: usize, position: [f32; 3]| {
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_id": object_id,
+                "mesh_id": 0,
+                "operations": [{"kind": "move_vertex", "vertex_id": 0, "position": position}],
+            })
+        };
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_lengths(),
+                document.has_unsaved_changes(),
+                document.geometry_read_snapshot().unwrap().0,
+            )
+        };
+
+        let plain = structured(2, "edit_mesh", inspect(0, "meshes"));
+        assert_eq!(plain["capabilities"]["write"], false);
+        assert_eq!(plain["capabilities"]["reason"], "no_uvs");
+        assert_eq!(plain["capabilities"]["primitive_id"], 0);
+        let plain_polygons = structured(3, "edit_mesh", inspect(0, "polygons"));
+        assert_eq!(plain_polygons["entries"][0]["uvs"], serde_json::Value::Null);
+        assert_eq!(plain_polygons["entries"][0]["texture"], "mesh");
+
+        let mixed = structured(4, "edit_mesh", inspect(1, "meshes"));
+        assert_eq!(mixed["capabilities"]["write"], false);
+        assert_eq!(mixed["capabilities"]["reason"], "mixed_uvs");
+        assert_eq!(mixed["totals"]["polygons"], 2);
+
+        let world = tool(5, "edit_mesh", inspect(2, "meshes"));
+        assert_eq!(
+            world["structuredContent"]["code"], "unsupported_target",
+            "{world:#}"
+        );
+        assert_eq!(world["structuredContent"]["reason"], "physics_article");
+        assert_eq!(world["structuredContent"]["object_id"], 2);
+        let absent = tool(6, "edit_mesh", inspect(3, "meshes"));
+        assert_eq!(
+            absent["structuredContent"]["code"], "missing_mesh",
+            "{absent:#}"
+        );
+        assert_eq!(absent["structuredContent"]["object_id"], 3);
+
+        let before_invalid = snapshot();
+        let plain_write = tool(7, "edit_mesh", write(0, [0.0, 1.0, 0.0]));
+        assert_eq!(
+            plain_write["structuredContent"]["code"], "unsupported_layout",
+            "{plain_write:#}"
+        );
+        assert_eq!(plain_write["structuredContent"]["reason"], "no_uvs");
+        let mixed_write = tool(8, "edit_mesh", write(1, [10.0, 1.0, 0.0]));
+        assert_eq!(
+            mixed_write["structuredContent"]["code"], "unsupported_layout",
+            "{mixed_write:#}"
+        );
+        assert_eq!(mixed_write["structuredContent"]["reason"], "mixed_uvs");
+        assert_eq!(snapshot(), before_invalid);
     }
 
     #[test]

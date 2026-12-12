@@ -170,7 +170,7 @@ impl MeshError {
         }
     }
 
-    fn invalid_object(object_id: usize, message: impl Into<String>) -> Self {
+    pub(crate) fn invalid_object(object_id: usize, message: impl Into<String>) -> Self {
         Self {
             object_id: Some(object_id),
             ..Self::new("invalid_object", message)
@@ -323,6 +323,35 @@ pub struct DecodedMesh {
     /// Material slots used by this mesh, with their CRP texture names when the
     /// material references a printable four-character name.
     pub materials: BTreeMap<u16, Option<String>>,
+}
+
+impl DecodedMesh {
+    /// Reports the source UV layout that prevents the private asset writer
+    /// from packing this mesh, with the first offending primitive index.
+    ///
+    /// Inspection uses this to advertise writability before a client builds a
+    /// batch; `pack_primitives` applies the same rule before it writes.
+    pub fn write_blocker(&self) -> Option<(&'static str, Option<usize>)> {
+        let untextured = self
+            .polygons
+            .iter()
+            .filter(|polygon| polygon.uvs.is_none())
+            .count();
+        if untextured == 0 {
+            return None;
+        }
+        let reason = if untextured == self.polygons.len() {
+            "no_uvs"
+        } else {
+            "mixed_uvs"
+        };
+        let primitive = self
+            .polygons
+            .iter()
+            .find(|polygon| polygon.uvs.is_none())
+            .map(|polygon| polygon.primitive_index);
+        Some((reason, primitive))
+    }
 }
 
 /// Every mesh article reached by one placed SCN visual.
@@ -591,20 +620,10 @@ pub struct MeshEditResult {
 
 /// Document-layer entry point for one bounded mesh edit.
 ///
-/// The `edit_mesh` MCP handler is registered by a later change; keeping the
-/// seam here lets the document own copy-on-write asset creation, SCN
+/// The `edit_mesh` MCP handler reaches this through the document's inherent
+/// entry point; the document owns copy-on-write asset creation, SCN
 /// retargeting and history while the address and working-copy layers stay
 /// independent of the editor document.
-pub trait MeshEditDocument {
-    /// Applies one bounded batch as a single undoable revision.
-    fn edit_mesh(
-        &mut self,
-        object_id: usize,
-        mesh_id: usize,
-        operations: &[MeshOperation],
-    ) -> Result<MeshEditResult>;
-}
-
 impl MeshOperation {
     fn name(&self) -> &'static str {
         match self {
@@ -808,23 +827,10 @@ impl PrivateMeshAsset {
 /// before packing. Normals are emitted only when every position in a primitive
 /// has one; otherwise the stream is omitted instead of inventing an attribute.
 fn pack_primitives(mesh: &DecodedMesh, normals: &BTreeMap<usize, Vec3>) -> Result<Vec<Primitive>> {
-    let untextured = mesh
-        .polygons
-        .iter()
-        .filter(|polygon| polygon.uvs.is_none())
-        .count();
-    if untextured != 0 {
-        let reason = if untextured == mesh.polygons.len() {
-            "no_uvs"
-        } else {
-            "mixed_uvs"
-        };
+    if let Some((reason, primitive_index)) = mesh.write_blocker() {
         return Err(MeshError::unsupported_layout(
             mesh.article_index,
-            mesh.polygons
-                .iter()
-                .find(|polygon| polygon.uvs.is_none())
-                .map(|polygon| polygon.primitive_index),
+            primitive_index,
             reason,
             "Mesh packing needs per-corner UVs on every source primitive; the private writer only emits indexed vI+uI primitives",
         )

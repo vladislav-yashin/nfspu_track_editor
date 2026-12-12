@@ -958,6 +958,27 @@ impl Document {
         })
     }
 
+    /// Decodes the mesh articles of one live placed visual without changing the
+    /// document.
+    ///
+    /// A write uses the same decode path, so inspected and written addresses
+    /// stay revision-scoped until the next edit.
+    pub fn inspect_mesh(&self, object_id: usize) -> Result<mesh_edit::PlacementMesh> {
+        ensure!(
+            self.files.object_scene.is_some() && self.object_scene.is_some(),
+            "This track has no editable forward scene"
+        );
+        let (bytes, _) = self.geometry_read_snapshot()?;
+        let crp = Crp::parse(&bytes).context("Cannot parse the effective track geometry")?;
+        let object = self.object(object_id).ok_or_else(|| {
+            mesh_edit::MeshError::invalid_object(
+                object_id,
+                format!("Object {object_id} does not exist"),
+            )
+        })?;
+        mesh_edit::decode_placement(&crp, &bytes, object)
+    }
+
     /// Applies one bounded mesh edit to a placed visual as one undoable edit.
     ///
     /// The first effective write isolates the target placement's geometry into
@@ -985,13 +1006,17 @@ impl Document {
         );
         let bytes = self.gameplay_geometry_bytes()?;
         let crp = Crp::parse(&bytes).context("Cannot parse the effective track geometry")?;
-        let source = self
-            .object(object_id)
-            .context("Object does not exist")?
-            .source;
-        let placement = {
-            let object = self.object(object_id).context("Object does not exist")?;
-            mesh_edit::decode_placement(&crp, &bytes, object)?
+        let (source, placement) = {
+            let object = self.object(object_id).ok_or_else(|| {
+                mesh_edit::MeshError::invalid_object(
+                    object_id,
+                    format!("Object {object_id} does not exist"),
+                )
+            })?;
+            (
+                object.source,
+                mesh_edit::decode_placement(&crp, &bytes, object)?,
+            )
         };
         let edited = placement.apply(mesh_id, operations)?;
         if !edited.changed {
@@ -1936,6 +1961,13 @@ impl Document {
             Some(Edit::Compound(edits)) => Some(edits.len()),
             _ => None,
         }
+    }
+
+    /// Effective forward-scene bytes. Test support for asserting that history
+    /// restores the exact scene after a mesh edit.
+    #[cfg(test)]
+    pub(crate) fn scene_bytes_for_test(&self) -> Result<Vec<u8>> {
+        self.scene_bytes()
     }
 
     pub fn undo(&mut self) {
@@ -3019,17 +3051,6 @@ impl Document {
     }
 }
 
-impl mesh_edit::MeshEditDocument for Document {
-    fn edit_mesh(
-        &mut self,
-        object_id: usize,
-        mesh_id: usize,
-        operations: &[MeshOperation],
-    ) -> Result<mesh_edit::MeshEditResult> {
-        Document::edit_mesh(self, object_id, mesh_id, operations)
-    }
-}
-
 impl WorkingState {
     pub(crate) fn move_camera(
         &mut self,
@@ -3579,7 +3600,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn shared_mesh_fixture(root: &Path) -> Document {
+    pub(crate) fn shared_mesh_fixture(root: &Path) -> Document {
         shared_mesh_fixture_with(root, shared_mesh_geometry())
     }
 
@@ -3646,6 +3667,249 @@ pub(crate) mod tests {
         let parts =
             private_article_parts(u32::from_le_bytes(*tag), &geometry.name, &geometry).unwrap();
         append_articles(&bytes, vec![parts]).unwrap()
+    }
+
+    /// A one-placement scene per tag, in object order.
+    fn mesh_scene(tags: &[(u32, &str)]) -> String {
+        let mut scene = String::new();
+        for (index, (tag, name)) in tags.iter().enumerate() {
+            if index != 0 {
+                scene.push_str("\r\n");
+            }
+            scene.push_str(&format!(
+                "GEOM_ELEMENT 5\r\n1 2 3\r\n1 0 0 0 1 0 0 0 1\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\n{name}\r\n"
+            ));
+        }
+        scene
+    }
+
+    const PLAIN_MESH_TAG: u32 = u32::from_le_bytes(*b"PLIN");
+    const MIXED_MESH_TAG: u32 = u32::from_le_bytes(*b"MIXD");
+    const WORLD_MESH_TAG: u32 = u32::from_le_bytes(*b"WRLD");
+    const ABSENT_MESH_TAG: u32 = u32::from_le_bytes(*b"NONE");
+
+    fn layout_primitive(offset: f32, textured: bool) -> nfs_formats::crp::Primitive {
+        nfs_formats::crp::Primitive {
+            lod: 0,
+            prim_type: nfs_formats::crp::prim_type::LIST,
+            flags: 0x0202,
+            material: 0,
+            key_hi: 0x8000,
+            sphere: [0.0; 4],
+            positions: vec![
+                [offset, 0.0, 0.0],
+                [offset + 1.0, 0.0, 0.0],
+                [offset, 0.0, 1.0],
+            ],
+            normals: Vec::new(),
+            uvs: if textured {
+                vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]
+            } else {
+                Vec::new()
+            },
+            colors: vec![u32::MAX; 3],
+            vertex_indices: vec![0, 1, 2],
+            uv_indices: if textured { vec![0, 1, 2] } else { Vec::new() },
+            vt_first: 0,
+        }
+    }
+
+    /// Packs primitives while allowing an article with no UV stream.
+    ///
+    /// `crp_export::primitive_parts` always emits a `uI` device, so it cannot
+    /// write the untextured and mixed layouts this fixture needs. The fixture
+    /// emits `uI` only when indices are present and omits the UV stream for
+    /// untextured primitives.
+    fn layout_primitive_parts(
+        primitives: &[nfs_formats::crp::Primitive],
+    ) -> Vec<crate::crp_export::NewPart> {
+        use crate::crp_export::NewPart;
+        use nfs_formats::crp::tags;
+
+        fn put_u32(data: &mut [u8], offset: usize, value: u32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        fn put_f32(data: &mut [u8], offset: usize, value: f32) {
+            data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let mut parts = Vec::new();
+        let mut positions = Vec::new();
+        let mut uvs = Vec::new();
+        let mut colors = Vec::new();
+        for (index, primitive) in primitives.iter().enumerate() {
+            let offsets = [colors.len(), uvs.len(), positions.len()];
+            colors.extend(
+                primitive
+                    .colors
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes()),
+            );
+            uvs.extend(
+                primitive
+                    .uvs
+                    .iter()
+                    .flat_map(|value| value.iter().flat_map(|axis| axis.to_le_bytes())),
+            );
+            for position in &primitive.positions {
+                positions.extend(
+                    position
+                        .iter()
+                        .copied()
+                        .chain([1.0])
+                        .flat_map(f32::to_le_bytes),
+                );
+            }
+            let mut data = vec![0u8; 48];
+            data[..2].copy_from_slice(&primitive.prim_type.to_le_bytes());
+            data[2..4].copy_from_slice(&primitive.flags.to_le_bytes());
+            data[4..6].copy_from_slice(&primitive.material.to_le_bytes());
+            data[6..8].copy_from_slice(&primitive.key_hi.to_le_bytes());
+            for (axis, value) in primitive.sphere.iter().enumerate() {
+                put_f32(&mut data, 8 + axis * 4, *value);
+            }
+            let streams = [
+                (!primitive.colors.is_empty()).then_some((
+                    9u32,
+                    offsets[0],
+                    primitive.colors.len() * 4,
+                    3u16,
+                    0xffffu16,
+                )),
+                (!primitive.uvs.is_empty()).then_some((
+                    10,
+                    offsets[1],
+                    primitive.uvs.len() * 8,
+                    2,
+                    1,
+                )),
+                (!primitive.positions.is_empty()).then_some((
+                    11,
+                    offsets[2],
+                    primitive.positions.len() * 16,
+                    0,
+                    0,
+                )),
+            ];
+            let streams: Vec<_> = streams.into_iter().flatten().collect();
+            put_u32(&mut data, 40, streams.len() as u32);
+            let indexed_uv = !primitive.uv_indices.is_empty();
+            put_u32(&mut data, 44, if indexed_uv { 2 } else { 1 });
+            for (slot, offset, size, kind, format) in streams {
+                data.extend(slot.to_le_bytes());
+                data.extend((offset as u32).to_le_bytes());
+                data.extend((size as u16).to_le_bytes());
+                data.extend(kind.to_le_bytes());
+                data.extend(0u16.to_le_bytes());
+                data.extend(format.to_le_bytes());
+            }
+            // The file stores each device tag reversed. A `vI` device alone has
+            // no explicit count: the remaining index area is that array.
+            data.extend(b"\x01\x00vI\0\0\0\0");
+            if indexed_uv {
+                data.extend(b"\x01\x00uI");
+                data.extend((primitive.vertex_indices.len() as u32).to_le_bytes());
+            }
+            data.extend_from_slice(&primitive.vertex_indices);
+            data.extend_from_slice(&primitive.uv_indices);
+            parts.push(NewPart::part(
+                tags::PR,
+                u16::try_from(index).unwrap(),
+                primitive.vertex_indices.len() as u32,
+                data,
+            ));
+        }
+        if !positions.is_empty() {
+            parts.push(NewPart::part(
+                tags::VT,
+                0,
+                (positions.len() / 16) as u32,
+                positions,
+            ));
+        }
+        if !uvs.is_empty() {
+            parts.push(NewPart::part(tags::UV, 0, (uvs.len() / 8) as u32, uvs));
+        }
+        if !colors.is_empty() {
+            parts.push(NewPart::part(
+                tags::DF,
+                0,
+                (colors.len() / 4) as u32,
+                colors,
+            ));
+        }
+        parts
+    }
+
+    fn layout_article(
+        tag: u32,
+        name: &str,
+        library: bool,
+        primitives: &[nfs_formats::crp::Primitive],
+    ) -> Vec<crate::crp_export::NewPart> {
+        use crate::crp_export::{NewPart, floats, sort_parts};
+        use nfs_formats::crp::tags;
+
+        let mut base = vec![0; 112];
+        base[..4].copy_from_slice(&(if library { 0x8000_u32 } else { 0 }).to_le_bytes());
+        base[68..72].copy_from_slice(&tag.to_le_bytes());
+        let mut parts = vec![
+            NewPart::level(tags::BASE, base),
+            NewPart::level(tags::NAME, name.bytes().chain([0]).collect()),
+            NewPart::part(tags::TR, 0, 1, floats(glam::Mat4::IDENTITY.to_cols_array())),
+        ];
+        parts.extend(layout_primitive_parts(primitives));
+        sort_parts(&mut parts[2..]);
+        parts
+    }
+
+    /// Placements with a fully untextured mesh, a mixed UV layout, a world
+    /// article target and a missing library tag, in object order.
+    pub(crate) fn mesh_layout_fixture(root: &Path) -> Document {
+        use crate::crp_export::{NewPart, write_circuit};
+        use nfs_formats::crp::tags;
+
+        let mut material = vec![0; 76];
+        material[..4].copy_from_slice(&3u32.to_le_bytes());
+        material[4..8].copy_from_slice(&4u32.to_le_bytes());
+        material[16..22].copy_from_slice(b"Opaque");
+        material[40..44].copy_from_slice(b"mesh");
+        let geometry = write_circuit(
+            vec![
+                layout_article(
+                    PLAIN_MESH_TAG,
+                    "Plain mesh",
+                    true,
+                    &[layout_primitive(0.0, false)],
+                ),
+                layout_article(
+                    MIXED_MESH_TAG,
+                    "Mixed mesh",
+                    true,
+                    &[layout_primitive(10.0, true), layout_primitive(20.0, false)],
+                ),
+                layout_article(
+                    WORLD_MESH_TAG,
+                    "World mesh",
+                    false,
+                    &[layout_primitive(30.0, true)],
+                ),
+            ],
+            vec![NewPart::part(tags::MT, 0, 1, material)],
+        )
+        .unwrap();
+        let scene = mesh_scene(&[
+            (PLAIN_MESH_TAG, "Plain"),
+            (MIXED_MESH_TAG, "Mixed"),
+            (WORLD_MESH_TAG, "World"),
+            (ABSENT_MESH_TAG, "Absent"),
+        ]);
+        let mut document = document(root);
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        document.load_objects(objects, Some(scene.into_bytes()), geometry);
+        document.set_objects_mode(true);
+        document
     }
 
     fn decoded_object(
