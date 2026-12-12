@@ -411,6 +411,63 @@ Choose **Stage track…** and select a folder outside the active installation. T
 - `set_circuit_start` accepts `position`, `direction`, or both on a generated circuit. `set_racing_line` takes `direction` and optional `points` in route slice order. Omitting the points restores the derived line. Bad positions or points include `position` or `point_index` in the error.
 - Supply the current `document_id` and `expected_revision` on each edit and use **Stage track…** or `stage_track` to export the edited gameplay. A stale revision returns `conflict`.
 
+#### Read a racing line
+
+Call `get_racing_line` with the current `document_id`, `expected_revision`, and `direction` (`forward` or `backward`). It is read-only: it preserves selection, revision, history, and dirty state. Coordinates are game-space metres with Y up.
+
+`source` is `authored` when a generated route stores an explicit line for the requested direction, `generated` when the editor derives it from the route, and `native` for an installed or stock `.lsp`. A generated route with only a forward line reports the backward line as `generated`; it reuses the forward line instead of reversing it.
+
+Generated reads return XYZ `points` in original route order, one per route slice, with `dimensions: "xyz"`, `heights: "available"`, and `index_convention: "route_slice"`. The package writes both LSP files starting at `start_slice`, so `crp_indices` is parallel to `points` and `crp_indices[i]` is `(i + point_count - start_slice) % point_count`. Pass `points` unchanged to `set_racing_line`; it expects the same original route order. Do not reorder points by `crp_indices`.
+
+Native reads return the requested `.lsp` in its stored CRP point order with XZ `points`, `dimensions: "xz"`, `heights: "unavailable"`, `index_convention: "crp_point"`, and the relative `resource` path. The tool does not invent heights, rotate the array to a start, or reverse it. `direction` selects which file is read, and the backward array stays in its stored order.
+
+For example, a generated test oval (120 by 80 metres, 14 m wide, 106 slices, start at original route slice 37, no explicit lines) answers a forward read like this. Only the first two `points` and `crp_indices` entries are shown; the response has 106 parallel entries. Coordinates are rounded to three decimals; the tool emits `f32` values.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 0,
+  "direction": "forward"
+}
+```
+
+```json
+{
+  "document_id": "<document-id>",
+  "track_id": "test_oval",
+  "revision": 0,
+  "direction": "forward",
+  "point_count": 106,
+  "points": [
+    [120.0, 0.0, 0.0],
+    [119.625, 0.0, 5.971]
+  ],
+  "source": "generated",
+  "dimensions": "xyz",
+  "heights": "available",
+  "index_convention": "route_slice",
+  "start_slice": 37,
+  "crp_indices": [69, 70]
+}
+```
+
+`crp_indices` maps route slice 37 to staged point 0 and route slice 0 to staged point 69. Staging uses the staged order, but reads and edits address the original route order.
+
+A failed read changes no editor state and can be retried after the cause is corrected. A `conflict` means the document or revision changed; read `get_editor_context` again and retry with the current values instead of reusing the stale revision. If a timeout leaves the outcome unknown, reading again is safe because the operation is read-only. Failures are structured errors with `code` and `message`, plus `point_index`, `section`, or `position` where applicable:
+
+| `code` | Cause | Retry |
+| --- | --- | --- |
+| `no_document` | No track is open. | Open a track, then retry. |
+| `conflict` | `document_id` or `expected_revision` is stale. | Refresh `get_editor_context`, then retry with the current values. |
+| `invalid_direction` | `direction` is not `forward` or `backward`. | Correct the argument, then retry. |
+| `line_missing` | The requested LSP is not declared by the active track source or cannot be read. | Fix the resource or source, then retry. |
+| `line_header` | The LSP header is not 1. | Replace the invalid resource, then retry. |
+| `line_malformed` | The LSP length or body is truncated, unaligned, or inconsistent with its metadata. | Replace the invalid resource, then retry. |
+| `line_point_count` | The line is empty or its count differs from the route or native slice count. | Fix the resource or route; `point_index` is the first unexpected index. |
+| `line_non_finite` | A point is NaN or infinite. | Fix the resource; `point_index` identifies the point. |
+| `invalid_racing_line`, `invalid_surface`, `invalid_barrier`, `off_road_start` | The generated route's stored gameplay fails generation. | Fix the edit identified by `point_index`, `section`, or `position`, then retry. |
+| `cannot_read_racing_line` | An unexpected route or resource failure occurred. | Read the message, correct the cause, then retry. |
+
 `probe_collision` reads the active CRP and EDG state. It takes a game-space XYZ `position`, optional XYZ `velocity` in metres per second, and optional `car_box`. The box uses `half_extents` for half-width, half-height, and half-length in metres, with optional `yaw_degrees` around Y. For example, use this tool argument object near the test oval's first turn.
 
 ```json

@@ -706,11 +706,19 @@ pub(crate) fn read_generated_racing_line(
     let effective = RacingLine::parse(&prepared.lines[index])
         .map_err(|error| line_malformed(direction, error))?;
     let count = slices.len();
-    anyhow::ensure!(
-        effective.points.len() == count,
-        "The effective {direction:?} racing line has {} points; the route has {count} slices",
-        effective.points.len()
-    );
+    if effective.points.len() != count {
+        return Err(GameplayError {
+            point_index: Some(effective.points.len().min(count)),
+            ..GameplayError::new(
+                "line_point_count",
+                format!(
+                    "The effective {direction:?} racing line has {} points; the route has {count} slices",
+                    effective.points.len()
+                ),
+            )
+        }
+        .into());
+    }
     let authored = match direction {
         Direction::Forward => circuit.gameplay.forward_line.as_deref(),
         Direction::Backward => circuit.gameplay.backward_line.as_deref(),

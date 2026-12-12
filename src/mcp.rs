@@ -2115,6 +2115,28 @@ mod tests {
     }
 
     #[test]
+    fn racing_line_read_without_a_document_reports_no_document() {
+        let shared = Arc::new(Mutex::new(None));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let result = call(
+            2,
+            "tools/call",
+            json!({
+                "name": "get_racing_line",
+                "arguments": {
+                    "document_id": "00000000-0000-0000-0000-000000000000",
+                    "expected_revision": 0,
+                    "direction": "forward",
+                },
+            }),
+        )["result"]
+            .clone();
+        assert_eq!(result["isError"], true, "{result:#}");
+        assert_eq!(result["structuredContent"]["code"], "no_document");
+    }
+
+    #[test]
     fn racing_line_read_preserves_state_and_undoes_a_backward_edit() {
         use crate::circuit::tests::oval;
 
@@ -2254,6 +2276,7 @@ mod tests {
         assert_eq!(points, backward);
         assert_eq!(points[0], backward[0]);
         assert_ne!(points[0], backward[count - 1]);
+        assert_eq!(authored["crp_indices"], json!(crp_indices));
         assert_eq!(
             error(12, "get_racing_line", read_request)["code"],
             "conflict"
@@ -2445,6 +2468,93 @@ mod tests {
             )
         };
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn readme_racing_line_example_replays_against_generated_fixture() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut route = crate::circuit::tests::oval();
+        route.id = "test_oval".to_owned();
+        let slices = route.slices().unwrap();
+        route.gameplay.start_position = Some(slices[37].center.to_array());
+        let marker = root.path().join(crate::circuit::marker("test_oval"));
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, serde_json::to_vec(&route).unwrap()).unwrap();
+
+        const CAMERAS: &str = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nCamera one\n";
+        let mut files = crate::document::track_fixture();
+        files.id = "test_oval".to_owned();
+        let document = Document::new(
+            root.path().to_owned(),
+            files,
+            CAMERAS.as_bytes().to_vec(),
+            &nfs_formats::scn::Scene::parse(CAMERAS).unwrap(),
+        )
+        .unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let context = call(
+            2,
+            "tools/call",
+            json!({"name": "get_editor_context", "arguments": {}}),
+        )["result"]["structuredContent"]
+            .clone();
+        // This request is the example from the README, including the revision.
+        let response = call(
+            3,
+            "tools/call",
+            json!({
+                "name": "get_racing_line",
+                "arguments": {
+                    "document_id": context["document_id"],
+                    "expected_revision": 0,
+                    "direction": "forward",
+                },
+            }),
+        )["result"]
+            .clone();
+        assert_ne!(response["isError"], true, "{response:#}");
+        let line = &response["structuredContent"];
+        assert_eq!(line["document_id"], context["document_id"]);
+        assert_eq!(line["track_id"], "test_oval");
+        assert_eq!(line["revision"], 0);
+        assert_eq!(line["direction"], "forward");
+        assert_eq!(line["point_count"], 106);
+        assert_eq!(line["source"], "generated");
+        assert_eq!(line["dimensions"], "xyz");
+        assert_eq!(line["heights"], "available");
+        assert_eq!(line["index_convention"], "route_slice");
+        assert_eq!(line["start_slice"], 37);
+
+        let points = line["points"].as_array().unwrap();
+        let crp_indices = line["crp_indices"].as_array().unwrap();
+        assert_eq!(points.len(), 106);
+        assert_eq!(crp_indices.len(), points.len());
+        let assert_position = |value: &serde_json::Value, expected: [f64; 3]| {
+            let actual = value.as_array().unwrap();
+            assert_eq!(actual.len(), 3, "{value:#}");
+            for (axis, expected) in actual.iter().zip(expected) {
+                let actual = axis.as_f64().unwrap();
+                assert!(
+                    (actual - expected).abs() <= 0.0005,
+                    "{actual} is not the documented {expected} in {value:#}"
+                );
+            }
+        };
+        assert_position(&points[0], [120.0, 0.0, 0.0]);
+        assert_position(&points[1], [119.625, 0.0, 5.971]);
+        assert_eq!(crp_indices[0], 69);
+        assert_eq!(crp_indices[1], 70);
+        for (index, crp_index) in crp_indices.iter().enumerate() {
+            assert_eq!(
+                crp_index.as_u64().unwrap(),
+                ((index + 106 - 37) % 106) as u64,
+                "route slice {index}"
+            );
+        }
     }
 
     fn run_history_requests(

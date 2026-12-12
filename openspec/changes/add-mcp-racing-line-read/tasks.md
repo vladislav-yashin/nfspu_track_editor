@@ -8,7 +8,7 @@
 ## 2. MCP read
 
 - [x] 2.1 Register the read and verify stale context, read-only state and a backward set/read/undo sequence.
-- [ ] 2.2 Document coordinate and order conventions and verify the README example against a generated fixture.
+- [x] 2.2 Document coordinate and order conventions and verify the README example against a generated fixture.
 
 ## 3. Integration
 
