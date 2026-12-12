@@ -159,9 +159,9 @@ pub struct Gameplay {
     #[serde(skip_serializing_if = "Option::is_none")]
     barriers: Option<Barriers>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    left_barrier_gaps: Vec<SectionRange>,
+    pub(crate) left_barrier_gaps: Vec<SectionRange>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    right_barrier_gaps: Vec<SectionRange>,
+    pub(crate) right_barrier_gaps: Vec<SectionRange>,
 }
 
 #[derive(Debug, Serialize)]
@@ -180,6 +180,8 @@ pub struct GameplayError {
     pub article_id: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primitive_id: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge_id: Option<usize>,
 }
 
 impl GameplayError {
@@ -194,6 +196,7 @@ impl GameplayError {
             surface_type: None,
             article_id: None,
             primitive_id: None,
+            edge_id: None,
         }
     }
 
@@ -431,7 +434,7 @@ impl Gameplay {
 pub(crate) fn apply_surfaces(
     surfaces: &mut [u8],
     assignments: &[SurfaceAssignment],
-) -> Result<(), GameplayError> {
+) -> anyhow::Result<()> {
     for assignment in assignments {
         let SurfaceAssignment {
             first_section,
@@ -451,7 +454,8 @@ pub(crate) fn apply_surfaces(
                         "Invalid surface {surface_type} for sections {first_section}..{end_section}"
                     ),
                 )
-            });
+            }
+            .into());
         }
         surfaces[first_section..end_section].fill(surface_type as u8);
     }

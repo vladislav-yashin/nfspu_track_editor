@@ -22,8 +22,12 @@ use crate::{
     track_loader::InstalledPackage,
 };
 
+#[path = "document_circuit_update.rs"]
+mod circuit_update;
 #[path = "document_gameplay.rs"]
 mod gameplay;
+
+pub use circuit_update::{CircuitUpdateGameplay, IndexedReplacements, PreparedCircuitUpdate};
 
 pub type Position = [f32; 3];
 

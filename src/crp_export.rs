@@ -1,11 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
 use nfs_formats::{
-    crp::{Base, Crp, CrpEntry, Material, Primitive, prim_type, tags},
+    crp::{ArticleGeometry, Base, Crp, CrpEntry, Material, Primitive, prim_type, tags},
     refpack::maybe_decompress,
 };
 
 use crate::{
+    circuit::Slice,
+    circuit_gameplay::GameplayError,
     object_import::{AlphaMode, Asset},
     objects::{MeshKey, Object},
 };
@@ -16,6 +18,168 @@ const STATIC_VISUAL_NAME: &str = "Circuit model ";
 const GENERATED_VISUAL_NAME: &str = "Circuit surface ";
 const CORNERS_PER_DRAW: usize = 96;
 const DRAWS_PER_ARTICLE: usize = 8;
+
+/// Replace generated runs and simulation data while keeping authored article
+/// indices and material bindings stable for existing document objects.
+pub(crate) fn replace_circuit_road(
+    original: &[u8],
+    road: &[u8],
+    current_slices: &[Slice],
+    objects: &[Object],
+    surface_overrides: &BTreeMap<PrimitiveId, u8>,
+) -> Result<Vec<u8>> {
+    let original = maybe_decompress(original)?;
+    let source = Crp::parse(&original)?;
+    let rebuilt = Crp::parse(road)?;
+    let mut articles = Vec::new();
+    let mut replacement = rebuilt.articles(road)?.into_iter();
+    let mut found_sections = vec![false; current_slices.len()];
+    for (id, article) in source.articles(&original)?.into_iter().enumerate() {
+        let geometry = source.article_geometry(&original, &article)?;
+        let collision = geometry
+            .base
+            .as_ref()
+            .is_some_and(|base| crate::circuit::is_generated_road(&geometry.name, base.tag_u32()));
+        let generated = collision
+            || geometry.base.as_ref().is_some_and(|base| {
+                base.flags == crate::circuit::VISUAL_FLAGS
+                    && geometry.name.starts_with(GENERATED_VISUAL_NAME)
+            });
+        let article_error = |code, reason: &str| GameplayError {
+            article_id: Some(id),
+            ..GameplayError::new(code, format!("Article {id} ({}) {reason}", geometry.name))
+        };
+        if generated {
+            if let Some((&(_, primitive), &surface)) =
+                surface_overrides.range((id, 0)..=(id, usize::MAX)).next()
+            {
+                return Err(GameplayError {
+                    primitive_id: Some(primitive),
+                    surface_type: Some(i64::from(surface)),
+                    ..article_error(
+                        "circuit_primitive_surface_override",
+                        &format!(
+                            "has a surface override on primitive {primitive}; use a route section surface assignment instead"
+                        ),
+                    )
+                }
+                .into());
+            }
+            ensure!(
+                !objects
+                    .iter()
+                    .any(|object| object.source == MeshKey::Crp(id) && object.changed()),
+                article_error(
+                    "circuit_mesh_override",
+                    "has a direct road mesh edit; revert the edit before replacing the route"
+                )
+            );
+            if collision {
+                ensure!(
+                    matches_circuit_collision(&geometry, current_slices, &mut found_sections),
+                    article_error(
+                        "circuit_mesh_override",
+                        "does not match the current route ribbon; restore the generated collision mesh before replacing the route"
+                    )
+                );
+            }
+            if let Some(article) = replacement.next() {
+                articles.push(copy_parts(&rebuilt, road, &article.parts)?);
+            }
+        } else {
+            ensure!(
+                articles.len() == id,
+                article_error(
+                    "circuit_article_id_conflict",
+                    "would change ID after shrinking the road; keep enough generated articles before this article"
+                )
+            );
+            articles.push(copy_parts(&source, &original, &article.parts)?);
+        }
+    }
+    if let Some(section) = found_sections.iter().position(|&found| !found) {
+        return Err(GameplayError {
+            section: Some(section),
+            ..GameplayError::new(
+                "circuit_road_missing",
+                format!(
+                    "The active CRP is missing generated road section {section}; restore the generated collision mesh"
+                ),
+            )
+        }
+        .into());
+    }
+    for article in replacement {
+        articles.push(copy_parts(&rebuilt, road, &article.parts)?);
+    }
+    let simulation = |entry: &CrpEntry| entry.is_level(b"SimD") || entry.is_level(b"SimT");
+    let mut levels = copy_parts(
+        &source,
+        &original,
+        source
+            .level
+            .iter()
+            .filter(|entry| !entry.is_level(tags::ARTI) && !simulation(entry)),
+    )?;
+    for entry in rebuilt
+        .level
+        .iter()
+        .filter(|entry| simulation(entry))
+        .chain(&rebuilt.material_entries)
+    {
+        levels.push(NewPart::copy(&rebuilt, road, entry)?);
+    }
+    write_circuit(articles, levels)
+}
+
+fn matches_circuit_collision(
+    article: &ArticleGeometry,
+    slices: &[Slice],
+    found_sections: &mut [bool],
+) -> bool {
+    let Some(start) = article
+        .name
+        .strip_prefix("Road ")
+        .and_then(|start| start.parse::<usize>().ok())
+    else {
+        return false;
+    };
+    if article.transform.is_some()
+        || article.primitives.is_empty()
+        || start.saturating_add(article.primitives.len()) > slices.len()
+    {
+        return false;
+    }
+    for (section, primitive) in (start..).zip(&article.primitives) {
+        let a = slices[section];
+        let b = slices[(section + 1) % slices.len()];
+        let corners = [a.left_edge, b.left_edge, a.right_edge, b.right_edge];
+        if found_sections[section]
+            || primitive.positions.len() != corners.len()
+            || !corners.iter().all(|corner| {
+                primitive
+                    .positions
+                    .iter()
+                    .any(|&position| corner.distance_squared(Vec3::from_array(position)) <= 1e-6)
+            })
+        {
+            return false;
+        }
+        found_sections[section] = true;
+    }
+    true
+}
+
+fn copy_parts<'a>(
+    crp: &Crp,
+    bytes: &[u8],
+    parts: impl IntoIterator<Item = &'a CrpEntry>,
+) -> Result<Vec<NewPart>> {
+    parts
+        .into_iter()
+        .map(|entry| NewPart::copy(crp, bytes, entry))
+        .collect()
+}
 
 pub fn static_circuit(
     original: &[u8],
@@ -629,7 +793,7 @@ pub(crate) fn surface_materials(
 }
 
 impl NewPart {
-    fn copy(crp: &Crp, source: &[u8], entry: &CrpEntry) -> Result<Self> {
+    pub(crate) fn copy(crp: &Crp, source: &[u8], entry: &CrpEntry) -> Result<Self> {
         let offset = table_offset(entry);
         Ok(Self {
             tag: source[offset..offset + 4].try_into()?,

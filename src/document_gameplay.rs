@@ -20,7 +20,7 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone, Default)]
 pub(super) struct GameplayEdits {
     pub(super) route: Option<Arc<Circuit>>,
-    installed_surfaces: BTreeMap<PrimitiveId, u8>,
+    pub(super) installed_surfaces: BTreeMap<PrimitiveId, u8>,
 }
 
 pub(super) struct PreparedSurfaces {
@@ -50,7 +50,7 @@ pub(crate) struct LineSummary {
 }
 
 impl Document {
-    fn base_circuit(&self) -> Result<Option<Circuit>> {
+    pub(super) fn base_circuit(&self) -> Result<Option<Circuit>> {
         let marker = self.installation.join(self.files.marker());
         if marker.is_file() {
             Ok(Some(Circuit::read(&marker)?))

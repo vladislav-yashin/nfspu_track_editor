@@ -24,6 +24,8 @@ mod track_loader;
 mod validation;
 mod viewport;
 
+pub use document::{CircuitUpdateGameplay, Document, IndexedReplacements, PreparedCircuitUpdate};
+
 use anyhow::{Context, Result};
 use std::{env, path::Path};
 

@@ -700,6 +700,7 @@ fn load_collision(input: &PackageInput<'_>) -> Result<TriangleGrid> {
 #[derive(Clone, Copy)]
 struct RouteSample {
     section: usize,
+    fraction: f32,
     center: Vec3,
     up: Vec3,
 }
@@ -727,6 +728,7 @@ fn route_samples(slices: &[Slice]) -> Vec<RouteSample> {
             let current = slices[section];
             samples.push(RouteSample {
                 section,
+                fraction: t,
                 center: current.center.lerp(next.center, t),
                 up: current.up.lerp(next.up, t).normalize_or_zero(),
             });
@@ -1505,9 +1507,67 @@ fn check_visual(builder: &mut Builder, slices: &[Slice], visual: &[VisualTriangl
     }
 }
 
+/// Uses the same baked articles as package validation, sampling across the
+/// proposed ribbon as well as along it. A route update cannot assume that
+/// unchanged imported scenery will cover a widened or moved collision road.
+pub(crate) fn check_rebuilt_visual_road(slices: &[Slice], geometry: &[u8]) -> Result<()> {
+    use crate::circuit_gameplay::{GameplayError, road_triangles};
+    let visual = visual_triangles(geometry).map_err(|error| {
+        GameplayError::new(
+            "circuit_visual_road",
+            format!("Cannot read visual road articles for coverage: {error:#}"),
+        )
+    })?;
+    for sample in route_samples(slices) {
+        let [[next_left, left, right], [_, _, next_right]] = road_triangles(slices, sample.section);
+        let t = sample.fraction;
+        for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let point = if t + u <= 1.0 {
+                left + (next_left - left) * t + (right - left) * u
+            } else {
+                next_right + (right - next_right) * (1.0 - t) + (next_left - next_right) * (1.0 - u)
+            };
+            let mut nearest = None;
+            let covered = visual.iter().any(|triangle| {
+                let Some((distance, height)) = triangle_distance(triangle.points, point) else {
+                    return false;
+                };
+                let offset = (height - point.y).abs();
+                let metric = distance.hypot(offset);
+                if nearest.is_none_or(|(_, best)| metric < best) {
+                    nearest = Some((triangle.asset.as_str(), metric));
+                }
+                distance <= 1e-4 && offset <= VISUAL_TOLERANCE
+            });
+            if !covered {
+                let dependency = nearest
+                    .map(|(asset, _)| asset)
+                    .or_else(|| visual.first().map(|triangle| triangle.asset.as_str()))
+                    .unwrap_or("no placed visual road article");
+                return Err(GameplayError {
+                    section: Some(sample.section),
+                    position: Some(Box::new(point.to_array())),
+                    ..GameplayError::new(
+                        "circuit_visual_coverage",
+                        format!(
+                            "Road section {} is not covered by the visual road ({dependency}); align the visual road or revise the proposed ribbon",
+                            sample.section
+                        ),
+                    )
+                }
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_visual_triangles(root: &Path, id: &str) -> Result<Vec<VisualTriangle>> {
-    let bytes = fs::read(root.join(format!("GameData/Track/{id}.crp")))?;
-    let bytes = maybe_decompress(&bytes)?;
+    visual_triangles(&fs::read(root.join(format!("GameData/Track/{id}.crp")))?)
+}
+
+fn visual_triangles(bytes: &[u8]) -> Result<Vec<VisualTriangle>> {
+    let bytes = maybe_decompress(bytes)?;
     let crp = Crp::parse(&bytes)?;
     let mut triangles = Vec::new();
     for article in crp.articles(&bytes)? {

@@ -50,7 +50,7 @@ pub struct Circuit {
     pub gameplay: Gameplay,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Slice {
     pub center: Vec3,
     pub forward: Vec3,
@@ -244,7 +244,10 @@ impl Circuit {
     }
 
     pub(crate) fn prepare_road(&self) -> Result<PreparedRoad> {
-        let slices = self.slices()?;
+        self.prepare_road_for_slices(self.slices()?)
+    }
+
+    pub(crate) fn prepare_road_for_slices(&self, slices: Vec<Slice>) -> Result<PreparedRoad> {
         let gameplay = self.gameplay.prepare(&slices)?;
         Ok(PreparedRoad {
             id: self.id.clone(),
@@ -876,7 +879,7 @@ pub(crate) mod tests {
         assert!(serde_json::from_value::<Circuit>(json).is_err());
     }
 
-    fn road_template() -> Vec<u8> {
+    pub(crate) fn road_template() -> Vec<u8> {
         let mut bytes = vec![0; 76];
         bytes[0..4].copy_from_slice(&1_u32.to_le_bytes());
         bytes[4..8].copy_from_slice(&4_u32.to_le_bytes());

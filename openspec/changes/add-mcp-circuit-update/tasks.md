@@ -3,7 +3,7 @@
 ## 1. Regeneration
 
 - [x] 1.1 Extract a detached road rebuild and test widened, banked and resized routes against generated geometry and collision.
-- [ ] 1.2 Preflight dependencies. Test incompatible lines, indexed surfaces, edge overrides, visual coverage and unrelated placement preservation.
+- [x] 1.2 Preflight dependencies. Test incompatible lines, indexed surfaces, edge overrides, visual coverage and unrelated placement preservation.
 
 ## 2. Commit and stage
 
