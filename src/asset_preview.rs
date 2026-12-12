@@ -5,8 +5,13 @@
 //! pixels at the requested document revision and own their data so callers can
 //! encode an image after releasing the editor lock.
 
-use crate::{document::Document, objects::MeshKey};
-use serde_json::{Value, json};
+use crate::{
+    document::Document,
+    objects::MeshKey,
+    viewport::mcp_image::{PngImage, RgbaView, RowOrder},
+};
+use anyhow::Result;
+use serde_json::{Map, Value, json};
 
 /// Unvalidated fields of one preview target.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -72,6 +77,7 @@ impl PreviewTargetRequest {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AssetPreviewError {
     Conflict,
+    NoDocument,
     InvalidKind(String),
     MismatchedKind {
         kind: String,
@@ -83,6 +89,7 @@ pub enum AssetPreviewError {
     },
     UnknownAsset(u32),
     UnknownTexture(String),
+    MeshUndrawable(u32),
 }
 
 impl AssetPreviewError {
@@ -90,11 +97,13 @@ impl AssetPreviewError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Conflict => "conflict",
+            Self::NoDocument => "no_document",
             Self::InvalidKind(_) => "invalid_target_kind",
             Self::MismatchedKind { .. } => "mismatched_target_kind",
             Self::MissingTarget { .. } => "missing_target",
             Self::UnknownAsset(_) => "unknown_asset",
             Self::UnknownTexture(_) => "unknown_texture",
+            Self::MeshUndrawable(_) => "mesh_undrawable",
         }
     }
 
@@ -104,6 +113,7 @@ impl AssetPreviewError {
             Self::Conflict => {
                 "The document or revision changed. Read the editor context again.".to_owned()
             }
+            Self::NoDocument => "Open a track before previewing an asset".to_owned(),
             Self::InvalidKind(kind) => {
                 format!("Unsupported asset preview kind {kind:?}; use model or texture")
             }
@@ -119,6 +129,9 @@ impl AssetPreviewError {
             Self::UnknownTexture(name) => format!(
                 "Texture {name:?} is not an effective replaceable texture in the active revision"
             ),
+            Self::MeshUndrawable(asset_tag) => format!(
+                "Asset tag {asset_tag} has no drawable triangles to frame in the active revision"
+            ),
         }
     }
 
@@ -128,7 +141,7 @@ impl AssetPreviewError {
         let code = self.code();
         let message = self.message();
         match self {
-            Self::Conflict => {
+            Self::Conflict | Self::NoDocument => {
                 json!({ "code": code, "message": message })
             }
             Self::InvalidKind(kind) => {
@@ -140,7 +153,7 @@ impl AssetPreviewError {
             Self::MissingTarget { kind, expected } => {
                 json!({ "code": code, "message": message, "kind": kind, "expected": expected })
             }
-            Self::UnknownAsset(asset_tag) => {
+            Self::UnknownAsset(asset_tag) | Self::MeshUndrawable(asset_tag) => {
                 json!({ "code": code, "message": message, "asset_tag": asset_tag })
             }
             Self::UnknownTexture(texture_name) => {
@@ -169,6 +182,19 @@ pub struct TextureSnapshot {
     pub replaced: bool,
     /// Top-down, tightly packed RGBA pixels of the effective image.
     pub rgba: Vec<u8>,
+}
+
+impl TextureSnapshot {
+    /// Encodes the effective image with alpha and aspect ratio preserved.
+    ///
+    /// The longest side is bounded by `max_dimension`; smaller images are
+    /// returned at their source size.
+    pub fn png(&self, max_dimension: u32) -> Result<PngImage> {
+        PngImage::encode(
+            RgbaView::new(self.width, self.height, &self.rgba, RowOrder::TopDown)?,
+            max_dimension,
+        )
+    }
 }
 
 /// The resolved data needed to render or encode one preview.
@@ -250,18 +276,69 @@ impl AssetPreviewSnapshot {
             .check_revision(&self.document_id, self.revision)
             .map_err(|_| AssetPreviewError::Conflict)
     }
+
+    /// Metadata that describes the resolved target alongside the image.
+    #[must_use]
+    pub fn details(&self) -> Map<String, Value> {
+        let mut details = Map::new();
+        match &self.target {
+            PreviewSnapshot::LibraryModel {
+                asset_tag,
+                name,
+                fourcc,
+                ..
+            } => {
+                details.insert("kind".into(), Value::from("model"));
+                details.insert("asset_tag".into(), Value::from(*asset_tag));
+                details.insert("name".into(), Value::from(name.clone()));
+                details.insert("fourcc".into(), Value::from(fourcc.clone()));
+            }
+            PreviewSnapshot::Texture(texture) => {
+                details.insert("kind".into(), Value::from("texture"));
+                details.insert("texture_name".into(), Value::from(texture.name.clone()));
+                details.insert("original_width".into(), Value::from(texture.original_width));
+                details.insert(
+                    "original_height".into(),
+                    Value::from(texture.original_height),
+                );
+                details.insert("replaced".into(), Value::from(texture.replaced));
+            }
+        }
+        details
+    }
+
+    /// Library asset tag when the snapshot targets a model.
+    #[must_use]
+    pub fn asset_tag(&self) -> Option<u32> {
+        match &self.target {
+            PreviewSnapshot::LibraryModel { asset_tag, .. } => Some(*asset_tag),
+            PreviewSnapshot::Texture(_) => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{document::Document, objects::MeshKey, textures::test_support};
+    use serde_json::json;
+    use std::io::Cursor;
     use std::path::Path;
 
     const TAG: u32 = 1_213_419_078;
 
     fn fixture() -> Document {
         test_support::document(Path::new(""))
+    }
+
+    fn decode_png(png: &[u8]) -> (u32, u32, Vec<u8>) {
+        let decoder = png::Decoder::new(Cursor::new(png));
+        let mut reader = decoder.read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let frame = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(frame.color_type, png::ColorType::Rgba);
+        pixels.truncate(frame.buffer_size());
+        (frame.width, frame.height, pixels)
     }
 
     fn context(document: &Document) -> (String, u64) {
@@ -479,9 +556,56 @@ mod tests {
     }
 
     #[test]
+    fn texture_png_preserves_alpha_and_reports_source_dimensions() {
+        let snapshot = TextureSnapshot {
+            name: "base".into(),
+            width: 3,
+            height: 2,
+            original_width: 2,
+            original_height: 1,
+            replaced: true,
+            rgba: [
+                255, 0, 50, 120, 0, 255, 0, 0, 10, 20, 30, 200, 1, 2, 3, 64, 4, 5, 6, 128, 7, 8, 9,
+                255,
+            ]
+            .to_vec(),
+        };
+
+        let image = snapshot.png(8).unwrap();
+        assert_eq!((image.width(), image.height()), (3, 2));
+        assert_eq!(decode_png(image.data()), (3, 2, snapshot.rgba.clone()));
+
+        let bounded = snapshot.png(2).unwrap();
+        assert_eq!((bounded.width(), bounded.height()), (2, 1));
+        let (_, _, pixels) = decode_png(bounded.data());
+        // Alpha is weighted, so the fully transparent green sample contributes
+        // no colour while the visible samples keep their alpha coverage.
+        assert_eq!(pixels, [167, 1, 34, 92, 7, 11, 16, 146]);
+    }
+
+    #[test]
+    fn texture_png_does_not_enlarge_and_keeps_portrait_orientation() {
+        let snapshot = TextureSnapshot {
+            name: "tall".into(),
+            width: 2,
+            height: 4,
+            original_width: 2,
+            original_height: 4,
+            replaced: false,
+            rgba: [9, 8, 7, 255].repeat(8),
+        };
+        let image = snapshot.png(2048).unwrap();
+        assert_eq!((image.width(), image.height()), (2, 4));
+        let portrait = snapshot.png(2).unwrap();
+        assert_eq!((portrait.width(), portrait.height()), (1, 2));
+        assert_eq!(decode_png(portrait.data()).2, [9, 8, 7, 255].repeat(2));
+    }
+
+    #[test]
     fn target_validation_errors_carry_stable_codes_and_details() {
         let cases = [
             (AssetPreviewError::Conflict, "conflict"),
+            (AssetPreviewError::NoDocument, "no_document"),
             (
                 AssetPreviewError::InvalidKind("mesh".into()),
                 "invalid_target_kind",
@@ -505,11 +629,20 @@ mod tests {
                 AssetPreviewError::UnknownTexture("missing".into()),
                 "unknown_texture",
             ),
+            (AssetPreviewError::MeshUndrawable(TAG), "mesh_undrawable"),
         ];
         for (error, code) in cases {
             assert_eq!(error.code(), code);
             assert_eq!(error.to_json()["code"], code);
             assert_eq!(error.to_string(), error.message());
         }
+        assert_eq!(
+            AssetPreviewError::MeshUndrawable(TAG).to_json(),
+            json!({
+                "code": "mesh_undrawable",
+                "message": AssetPreviewError::MeshUndrawable(TAG).message(),
+                "asset_tag": TAG,
+            })
+        );
     }
 }

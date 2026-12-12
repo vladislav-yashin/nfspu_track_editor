@@ -333,6 +333,56 @@ Call `get_viewport_screenshot` to receive one inline `image/png` block and struc
 
 The endpoint queues one capture at a time and returns `editor_busy` when another capture is queued or the previous frame is still pending. A capture waits for the next drawn frame with a five-second deadline, so a client that disconnects or cancels before the frame arrives leaves no queued capture behind; a call whose frame misses the deadline returns `timeout`. If the renderer is unavailable, a drag is active, the narrow-window inspector is open, or a panel or dialog covers the viewport, the tool returns `capture_unavailable` without an image. A client can request again after the condition clears.
 
+### Preview an asset
+
+Call `get_asset_preview` with the active `document_id` and `expected_revision` and choose exactly one target. It returns one inline `image/png` block plus structured metadata. The optional `max_dimension` bounds the longest returned side from 1 to 2048 pixels and defaults to 512. The tool does not change the viewport, selection, document, history, or files.
+
+Request a library model with the tag from `list_track_assets`.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 3,
+  "kind": "model",
+  "asset_tag": 1213419078,
+  "max_dimension": 512
+}
+```
+
+The model is rendered alone in a square neutral framebuffer from a fixed three-quarter view with the current material texture bindings and replacements. No other placements, selection accents, panels, or viewport overlays appear. The model metadata adds `kind: "model"`, `asset_tag`, `name`, and `fourcc`.
+
+Request a texture with the exact name from `list_object_textures`.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 3,
+  "kind": "texture",
+  "texture_name": "<fsh-entry-name>",
+  "max_dimension": 512
+}
+```
+
+The image contains the effective pixels for that revision: a pending replacement, or the restored pixels after Undo. Alpha and aspect ratio are preserved and smaller textures are not enlarged. `width` and `height` describe the returned PNG. `original_width` and `original_height` describe the size loaded with the track, `replaced` reports whether a replacement is active, and the metadata also includes `kind: "texture"` and `texture_name`.
+
+A target or frame that becomes stale before the reply returns `conflict` without an image. The following codes identify the other failures.
+
+| Code | Meaning |
+| --- | --- |
+| `no_document` | No track is open. |
+| `invalid_target_kind` | `kind` is not `model` or `texture`. |
+| `mismatched_target_kind` | The request combines a kind with the field of the other kind. With one target field per kind, this is the specification's ambiguous-target case, for example `kind: "model"` with `texture_name`. |
+| `missing_target` | The field required by the kind is absent or the texture name is blank. |
+| `unknown_asset` | The tag is not a drawable library asset at the active revision. |
+| `unknown_texture` | The name is not an effective replaceable texture at the active revision. |
+| `mesh_undrawable` | The library tag resolves but the loaded mesh has no triangles to frame. |
+| `invalid_max_dimension` | `max_dimension` is outside 1 to 2048. |
+| `preview_failed` | The isolated frame or effective pixels could not be encoded. |
+| `preview_unavailable` | The editor renderer is unavailable or stopped framing the model. |
+| `editor_busy` | Another asset preview is already queued. |
+| `timeout` | The editor did not frame the model within five seconds. |
+| `cancelled` | The client cancelled before the model was framed. |
+
 ### Import large GLB models
 
 Call `inspect_object_import_path` and `import_object_path` with the current `document_id`, `expected_revision` and a local `glb_path`. The loopback server reads that path with the permissions of the editor process. Inspection leaves the revision and history intact. It returns the preview fields, `max_glb_bytes`, and `split_plan` with the budget reasons, group bounds, counts, material slots, and texture usage. An invalid path response includes `glb_path` and `max_glb_bytes`. Both tools accept optional `texture_bindings` by slot and `split.max_groups` from 1 to 1024. A value of 1 requires the model to fit in a single asset. The original Base64 tools still accept GLBs up to 8 MiB.

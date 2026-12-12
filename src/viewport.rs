@@ -57,6 +57,50 @@ impl DrawInstance {
     }
 }
 
+fn accent_array(accent: egui::Color32) -> [f32; 3] {
+    let [red, green, blue, _] = accent.to_array();
+    [red, green, blue].map(|channel| f32::from(channel) / 255.0)
+}
+
+/// Frames `triangles` from a repeatable three-quarter view inside `rect`.
+///
+/// The returned model matrix applies `rotation`, so callers can spin a dialog
+/// preview without moving the camera.
+fn frame_triangles(
+    triangles: &[[Vec3; 3]],
+    rect: egui::Rect,
+    rotation: Mat3,
+) -> Option<(Mat4, Mat4)> {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for triangle in triangles {
+        for point in triangle {
+            if !point.is_finite() {
+                return None;
+            }
+            let point = rotation * *point;
+            min = min.min(point);
+            max = max.max(point);
+        }
+    }
+    if !min.is_finite() || !max.is_finite() {
+        return None;
+    }
+    let center = (min + max) * 0.5;
+    let radius = ((max - min).length() * 0.5).max(0.1);
+    let fov = 40_f32.to_radians();
+    let distance = radius / (fov * 0.5).tan() * 1.35;
+    let eye = center + Vec3::new(0.7, 0.45, 0.9).normalize() * distance;
+    let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
+    let view_projection = rh::proj::opengl::perspective(
+        fov,
+        aspect,
+        (radius * 0.02).max(0.01),
+        distance + radius * 20.0,
+    ) * rh::view::look_to_mat4(eye, (center - eye).normalize(), Vec3::Y);
+    Some((view_projection, Mat4::from_mat3(rotation)))
+}
+
 pub struct Preview {
     program: glow::Program,
     vao: glow::VertexArray,
@@ -277,120 +321,106 @@ impl Preview {
         accent: egui::Color32,
     ) {
         let preview = self.clone();
-        let [red, green, blue, _] = accent.to_array();
-        let accent = [red, green, blue].map(|channel| f32::from(channel) / 255.0);
+        let accent = accent_array(accent);
         painter.add(egui::PaintCallback {
             rect,
             callback: Arc::new(egui_glow::CallbackFn::new(move |_, painter| {
                 let gl = painter.gl();
-                let replacements = preview.replacements.lock().expect("viewport textures");
-                // egui_glow configures the viewport and clip, then restores its render state.
-                unsafe {
-                    gl.enable(glow::DEPTH_TEST);
-                    gl.depth_mask(true);
-                    gl.depth_func(glow::LEQUAL);
-                    gl.clear(glow::DEPTH_BUFFER_BIT);
-                    gl.disable(glow::BLEND);
-                    gl.use_program(Some(preview.program));
-                    gl.uniform_matrix_4_f32_slice(
-                        Some(&preview.view_projection),
-                        false,
-                        &view_projection.to_cols_array(),
-                    );
-                    gl.uniform_3_f32_slice(Some(&preview.selection_accent), &accent);
-                    gl.bind_vertex_array(Some(preview.vao));
-                    gl.active_texture(glow::TEXTURE0);
-                    for instance in &instances {
-                        let Some(batches) = preview.meshes.get(&instance.mesh) else {
-                            continue;
-                        };
-                        let model = instance.model;
-                        gl.uniform_1_i32(
-                            Some(&preview.selected_instance),
-                            i32::from(instance.selected),
-                        );
-                        gl.uniform_matrix_4_f32_slice(
-                            Some(&preview.model),
-                            false,
-                            &model.to_cols_array(),
-                        );
-                        gl.uniform_matrix_4_f32_slice(
-                            Some(&preview.normal_transform),
-                            false,
-                            &model.inverse().transpose().to_cols_array(),
-                        );
-                        for batch in batches {
-                            let mode = if let Some(surface) = batch.surface {
-                                let (texture, alpha) =
-                                    replacements.get(&surface.image).map_or_else(
-                                        || {
-                                            let (handle, alpha, _) =
-                                                preview.textures[&surface.image];
-                                            (handle, alpha)
-                                        },
-                                        |(image, handle)| (*handle, image.has_alpha),
-                                    );
-                                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                                for (axis, address) in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T]
-                                    .into_iter()
-                                    .zip(surface.address)
-                                {
-                                    let wrap = match address {
-                                        0 => glow::CLAMP_TO_EDGE,
-                                        2 => glow::MIRRORED_REPEAT,
-                                        _ => glow::REPEAT,
-                                    };
-                                    gl.tex_parameter_i32(glow::TEXTURE_2D, axis, wrap as i32);
-                                }
-                                if surface.blend && alpha { 2 } else { 1 }
-                            } else {
-                                0
-                            };
-                            gl.uniform_1_i32(Some(&preview.texture_mode), mode);
-                            gl.draw_elements(
-                                glow::TRIANGLES,
-                                batch.count,
-                                glow::UNSIGNED_INT,
-                                batch.offset,
-                            );
-                        }
-                    }
-                    gl.bind_texture(glow::TEXTURE_2D, None);
-                    gl.bind_vertex_array(None);
-                    gl.disable(glow::DEPTH_TEST);
-                    gl.depth_mask(false);
-                }
+                preview.draw_instances(gl, view_projection, &instances, accent);
             })),
         });
     }
 
+    /// Draws instances with the already-selected program, vertex array and
+    /// framebuffer. The caller owns the viewport and color clear.
+    fn draw_instances(
+        &self,
+        gl: &glow::Context,
+        view_projection: Mat4,
+        instances: &[DrawInstance],
+        accent: [f32; 3],
+    ) {
+        let replacements = self.replacements.lock().expect("viewport textures");
+        // egui_glow configures the viewport and clip, then restores its render state.
+        unsafe {
+            gl.enable(glow::DEPTH_TEST);
+            gl.depth_mask(true);
+            gl.depth_func(glow::LEQUAL);
+            gl.clear(glow::DEPTH_BUFFER_BIT);
+            gl.disable(glow::BLEND);
+            gl.use_program(Some(self.program));
+            gl.uniform_matrix_4_f32_slice(
+                Some(&self.view_projection),
+                false,
+                &view_projection.to_cols_array(),
+            );
+            gl.uniform_3_f32_slice(Some(&self.selection_accent), &accent);
+            gl.bind_vertex_array(Some(self.vao));
+            gl.active_texture(glow::TEXTURE0);
+            for instance in instances {
+                let Some(batches) = self.meshes.get(&instance.mesh) else {
+                    continue;
+                };
+                let model = instance.model;
+                gl.uniform_1_i32(Some(&self.selected_instance), i32::from(instance.selected));
+                gl.uniform_matrix_4_f32_slice(Some(&self.model), false, &model.to_cols_array());
+                gl.uniform_matrix_4_f32_slice(
+                    Some(&self.normal_transform),
+                    false,
+                    &model.inverse().transpose().to_cols_array(),
+                );
+                for batch in batches {
+                    let mode = if let Some(surface) = batch.surface {
+                        let (texture, alpha) = replacements.get(&surface.image).map_or_else(
+                            || {
+                                let (handle, alpha, _) = self.textures[&surface.image];
+                                (handle, alpha)
+                            },
+                            |(image, handle)| (*handle, image.has_alpha),
+                        );
+                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                        for (axis, address) in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T]
+                            .into_iter()
+                            .zip(surface.address)
+                        {
+                            let wrap = match address {
+                                0 => glow::CLAMP_TO_EDGE,
+                                2 => glow::MIRRORED_REPEAT,
+                                _ => glow::REPEAT,
+                            };
+                            gl.tex_parameter_i32(glow::TEXTURE_2D, axis, wrap as i32);
+                        }
+                        if surface.blend && alpha { 2 } else { 1 }
+                    } else {
+                        0
+                    };
+                    gl.uniform_1_i32(Some(&self.texture_mode), mode);
+                    gl.draw_elements(
+                        glow::TRIANGLES,
+                        batch.count,
+                        glow::UNSIGNED_INT,
+                        batch.offset,
+                    );
+                }
+            }
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            gl.bind_vertex_array(None);
+            gl.disable(glow::DEPTH_TEST);
+            gl.depth_mask(false);
+        }
+    }
+
     pub fn frame(&self, key: MeshKey, rect: egui::Rect, rotation: Mat3) -> Option<(Mat4, Mat4)> {
         let triangles = self.triangles.get(&key)?;
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = Vec3::splat(f32::NEG_INFINITY);
-        for triangle in triangles {
-            for point in triangle {
-                let point = rotation * *point;
-                min = min.min(point);
-                max = max.max(point);
-            }
-        }
-        if !min.is_finite() || !max.is_finite() {
-            return None;
-        }
-        let center = (min + max) * 0.5;
-        let radius = ((max - min).length() * 0.5).max(0.1);
-        let fov = 40_f32.to_radians();
-        let distance = radius / (fov * 0.5).tan() * 1.35;
-        let eye = center + Vec3::new(0.7, 0.45, 0.9).normalize() * distance;
-        let aspect = (rect.width() / rect.height().max(1.0)).max(0.01);
-        let view_projection = rh::proj::opengl::perspective(
-            fov,
-            aspect,
-            (radius * 0.02).max(0.01),
-            distance + radius * 20.0,
-        ) * rh::view::look_to_mat4(eye, (center - eye).normalize(), Vec3::Y);
-        Some((view_projection, Mat4::from_mat3(rotation)))
+        frame_triangles(triangles, rect, rotation)
+    }
+
+    /// Computes the repeatable isolated framing for one drawable mesh.
+    pub fn frame_isolated(&self, key: MeshKey, size: u32) -> Option<(Mat4, Mat4)> {
+        let triangles = self.triangles.get(&key)?;
+        let rect =
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size as f32, size as f32));
+        frame_triangles(triangles, rect, Mat3::IDENTITY)
     }
 
     pub fn pick(
@@ -427,6 +457,428 @@ impl Preview {
                 gl.delete_texture(texture);
             }
         }
+    }
+
+    /// Renders one drawable mesh alone into a neutral square framebuffer.
+    ///
+    /// The viewport, framebuffer, texture bindings and fixed-function state are
+    /// restored before returning, including after an error.
+    pub fn render_isolated(
+        &self,
+        gl: &glow::Context,
+        key: MeshKey,
+        size: u32,
+    ) -> Result<CapturedFrame, IsolatedPreviewFailure> {
+        let unavailable = |message: String| IsolatedPreviewFailure::Unavailable(message);
+        mcp_image::checked_rgba_len(size, size)
+            .map_err(|error| unavailable(format!("{error:#}")))?;
+        if self.meshes.get(&key).is_none_or(Vec::is_empty) {
+            return Err(IsolatedPreviewFailure::Undrawable);
+        }
+        let Some((view_projection, model)) = self.frame_isolated(key, size) else {
+            return Err(IsolatedPreviewFailure::Undrawable);
+        };
+        let state = GlState::capture(gl);
+        let result = self.render_isolated_frame(gl, key, model, view_projection, size);
+        state.restore(gl);
+        result
+    }
+
+    fn render_isolated_frame(
+        &self,
+        gl: &glow::Context,
+        key: MeshKey,
+        model: Mat4,
+        view_projection: Mat4,
+        size: u32,
+    ) -> Result<CapturedFrame, IsolatedPreviewFailure> {
+        let unavailable = |message: String| IsolatedPreviewFailure::Unavailable(message);
+        let size_i32 = i32::try_from(size).map_err(|error| unavailable(error.to_string()))?;
+        let mut framebuffer = None;
+        let mut texture = None;
+        let mut renderbuffer = None;
+        let result = (|| {
+            unsafe {
+                let created = gl.create_framebuffer().map_err(|error| {
+                    unavailable(format!("Cannot create an isolated framebuffer: {error}"))
+                })?;
+                framebuffer = Some(created);
+                let created_texture = gl.create_texture().map_err(|error| {
+                    unavailable(format!("Cannot create an isolated color texture: {error}"))
+                })?;
+                texture = Some(created_texture);
+                let created_renderbuffer = gl.create_renderbuffer().map_err(|error| {
+                    unavailable(format!("Cannot create an isolated depth buffer: {error}"))
+                })?;
+                renderbuffer = Some(created_renderbuffer);
+
+                gl.bind_texture(glow::TEXTURE_2D, texture);
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    size_i32,
+                    size_i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(None),
+                );
+                for (parameter, value) in [
+                    (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                ] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
+                }
+                gl.bind_renderbuffer(glow::RENDERBUFFER, renderbuffer);
+                gl.renderbuffer_storage(
+                    glow::RENDERBUFFER,
+                    glow::DEPTH_COMPONENT24,
+                    size_i32,
+                    size_i32,
+                );
+                gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer);
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    texture,
+                    0,
+                );
+                gl.framebuffer_renderbuffer(
+                    glow::FRAMEBUFFER,
+                    glow::DEPTH_ATTACHMENT,
+                    glow::RENDERBUFFER,
+                    renderbuffer,
+                );
+                let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+                if status != glow::FRAMEBUFFER_COMPLETE {
+                    return Err(unavailable(format!(
+                        "Isolated framebuffer is incomplete (status {status:#x})"
+                    )));
+                }
+                gl.viewport(0, 0, size_i32, size_i32);
+                gl.disable(glow::SCISSOR_TEST);
+                gl.depth_mask(true);
+                gl.clear_color(0.12, 0.13, 0.14, 1.0);
+                gl.clear_depth(1.0);
+                gl.clear(glow::COLOR_BUFFER_BIT | glow::DEPTH_BUFFER_BIT);
+                self.draw_instances(
+                    gl,
+                    view_projection,
+                    &[DrawInstance::unselected(key, model)],
+                    [0.45, 0.62, 0.72],
+                );
+            }
+
+            let length = mcp_image::checked_rgba_len(size, size)
+                .map_err(|error| unavailable(format!("{error:#}")))?;
+            let mut pixels = vec![0; length];
+            let alignment = unsafe { gl.get_parameter_i32(glow::PACK_ALIGNMENT) };
+            let pack = unsafe { gl.get_parameter_i32(glow::PIXEL_PACK_BUFFER_BINDING) };
+            let read = read_pixels_checked(
+                || unsafe { gl.get_error() },
+                || unsafe {
+                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                    gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+                    gl.read_pixels(
+                        0,
+                        0,
+                        size_i32,
+                        size_i32,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(Some(&mut pixels)),
+                    );
+                    gl.pixel_store_i32(glow::PACK_ALIGNMENT, alignment);
+                    if let Some(buffer) =
+                        u32::try_from(pack).ok().and_then(std::num::NonZeroU32::new)
+                    {
+                        gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(glow::NativeBuffer(buffer)));
+                    }
+                },
+            );
+            read.map_err(|failure| match failure {
+                CaptureFailure::Unavailable(message) => {
+                    IsolatedPreviewFailure::Unavailable(message)
+                }
+                CaptureFailure::Stale => IsolatedPreviewFailure::Stale,
+                CaptureFailure::Busy(message) => IsolatedPreviewFailure::Busy(message),
+            })?;
+            Ok(CapturedFrame {
+                width: size,
+                height: size,
+                pixels,
+                row_order: mcp_image::RowOrder::BottomUp,
+            })
+        })();
+
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_renderbuffer(glow::RENDERBUFFER, None);
+            gl.bind_texture(glow::TEXTURE_2D, None);
+            if let Some(renderbuffer) = renderbuffer {
+                gl.delete_renderbuffer(renderbuffer);
+            }
+            if let Some(texture) = texture {
+                gl.delete_texture(texture);
+            }
+            if let Some(framebuffer) = framebuffer {
+                gl.delete_framebuffer(framebuffer);
+            }
+        }
+        result
+    }
+}
+
+/// Why an isolated model frame could not be produced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IsolatedPreviewFailure {
+    Stale,
+    Busy(String),
+    Undrawable,
+    Unavailable(String),
+}
+
+impl std::fmt::Display for IsolatedPreviewFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stale => formatter.write_str("The document changed before the model was framed"),
+            Self::Busy(message) => formatter.write_str(message),
+            Self::Undrawable => formatter.write_str("The mesh has no drawable triangles"),
+            Self::Unavailable(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for IsolatedPreviewFailure {}
+
+/// One state mutation used to put OpenGL back the way the isolated preview
+/// found it.
+#[derive(Clone, Debug, PartialEq)]
+enum GlStateOp {
+    BindFramebuffer {
+        target: u32,
+        framebuffer: Option<u32>,
+    },
+    Viewport([i32; 4]),
+    Scissor([i32; 4]),
+    Enable(u32),
+    Disable(u32),
+    DepthMask(bool),
+    DepthFunc(u32),
+    ClearColor([f32; 4]),
+    ClearDepth(f32),
+    UseProgram(Option<u32>),
+    BindVertexArray(Option<u32>),
+    ActiveTexture(u32),
+    BindTexture {
+        target: u32,
+        texture: Option<u32>,
+    },
+    PixelStore {
+        parameter: u32,
+        value: i32,
+    },
+    BindPixelPackBuffer(Option<u32>),
+}
+
+/// Minimal read/write surface needed to save and restore GL state. The real
+/// implementation forwards to `glow`; tests use a recording fake.
+trait GlStateBackend {
+    fn get_i32(&self, parameter: u32) -> i32;
+    fn get_i32_slice(&self, parameter: u32, values: &mut [i32]);
+    fn get_f32(&self, parameter: u32) -> f32;
+    fn get_f32_slice(&self, parameter: u32, values: &mut [f32]);
+    fn is_enabled(&self, capability: u32) -> bool;
+    fn apply(&self, operation: GlStateOp);
+}
+
+impl GlStateBackend for glow::Context {
+    fn get_i32(&self, parameter: u32) -> i32 {
+        unsafe { glow::HasContext::get_parameter_i32(self, parameter) }
+    }
+
+    fn get_i32_slice(&self, parameter: u32, values: &mut [i32]) {
+        unsafe { glow::HasContext::get_parameter_i32_slice(self, parameter, values) }
+    }
+
+    fn get_f32(&self, parameter: u32) -> f32 {
+        unsafe { glow::HasContext::get_parameter_f32(self, parameter) }
+    }
+
+    fn get_f32_slice(&self, parameter: u32, values: &mut [f32]) {
+        unsafe { glow::HasContext::get_parameter_f32_slice(self, parameter, values) }
+    }
+
+    fn is_enabled(&self, capability: u32) -> bool {
+        unsafe { glow::HasContext::is_enabled(self, capability) }
+    }
+
+    fn apply(&self, operation: GlStateOp) {
+        let native_framebuffer =
+            |value: u32| std::num::NonZeroU32::new(value).map(glow::NativeFramebuffer);
+        let native_program = |value: u32| std::num::NonZeroU32::new(value).map(glow::NativeProgram);
+        let native_vertex_array =
+            |value: u32| std::num::NonZeroU32::new(value).map(glow::NativeVertexArray);
+        let native_texture = |value: u32| std::num::NonZeroU32::new(value).map(glow::NativeTexture);
+        let native_buffer = |value: u32| std::num::NonZeroU32::new(value).map(glow::NativeBuffer);
+        unsafe {
+            match operation {
+                GlStateOp::BindFramebuffer {
+                    target,
+                    framebuffer,
+                } => {
+                    glow::HasContext::bind_framebuffer(
+                        self,
+                        target,
+                        framebuffer.and_then(native_framebuffer),
+                    );
+                }
+                GlStateOp::Viewport([x, y, width, height]) => {
+                    glow::HasContext::viewport(self, x, y, width, height);
+                }
+                GlStateOp::Scissor([x, y, width, height]) => {
+                    glow::HasContext::scissor(self, x, y, width, height);
+                }
+                GlStateOp::Enable(capability) => glow::HasContext::enable(self, capability),
+                GlStateOp::Disable(capability) => glow::HasContext::disable(self, capability),
+                GlStateOp::DepthMask(enabled) => glow::HasContext::depth_mask(self, enabled),
+                GlStateOp::DepthFunc(function) => glow::HasContext::depth_func(self, function),
+                GlStateOp::ClearColor(color) => {
+                    glow::HasContext::clear_color(self, color[0], color[1], color[2], color[3]);
+                }
+                GlStateOp::ClearDepth(depth) => {
+                    glow::HasContext::clear_depth_f64(self, f64::from(depth))
+                }
+                GlStateOp::UseProgram(program) => {
+                    glow::HasContext::use_program(self, program.and_then(native_program));
+                }
+                GlStateOp::BindVertexArray(vertex_array) => glow::HasContext::bind_vertex_array(
+                    self,
+                    vertex_array.and_then(native_vertex_array),
+                ),
+                GlStateOp::ActiveTexture(unit) => glow::HasContext::active_texture(self, unit),
+                GlStateOp::BindTexture { target, texture } => {
+                    glow::HasContext::bind_texture(self, target, texture.and_then(native_texture));
+                }
+                GlStateOp::PixelStore { parameter, value } => {
+                    glow::HasContext::pixel_store_i32(self, parameter, value);
+                }
+                GlStateOp::BindPixelPackBuffer(buffer) => {
+                    glow::HasContext::bind_buffer(
+                        self,
+                        glow::PIXEL_PACK_BUFFER,
+                        buffer.and_then(native_buffer),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Graphics and framebuffer state captured before an isolated preview.
+struct GlState {
+    draw_framebuffer: i32,
+    read_framebuffer: i32,
+    viewport: [i32; 4],
+    scissor_test: bool,
+    scissor_box: [i32; 4],
+    depth_test: bool,
+    depth_mask: bool,
+    depth_func: i32,
+    blend: bool,
+    current_program: i32,
+    vertex_array: i32,
+    active_texture: i32,
+    texture_2d: i32,
+    pack_alignment: i32,
+    pixel_pack_buffer: i32,
+    clear_color: [f32; 4],
+    clear_depth: f32,
+}
+
+impl GlState {
+    fn capture(gl: &impl GlStateBackend) -> Self {
+        let mut viewport = [0; 4];
+        gl.get_i32_slice(glow::VIEWPORT, &mut viewport);
+        let mut scissor_box = [0; 4];
+        gl.get_i32_slice(glow::SCISSOR_BOX, &mut scissor_box);
+        let mut clear_color = [0.0; 4];
+        gl.get_f32_slice(glow::COLOR_CLEAR_VALUE, &mut clear_color);
+        Self {
+            draw_framebuffer: gl.get_i32(glow::DRAW_FRAMEBUFFER_BINDING),
+            read_framebuffer: gl.get_i32(glow::READ_FRAMEBUFFER_BINDING),
+            viewport,
+            scissor_test: gl.is_enabled(glow::SCISSOR_TEST),
+            scissor_box,
+            depth_test: gl.is_enabled(glow::DEPTH_TEST),
+            depth_mask: gl.get_i32(glow::DEPTH_WRITEMASK) != 0,
+            depth_func: gl.get_i32(glow::DEPTH_FUNC),
+            blend: gl.is_enabled(glow::BLEND),
+            current_program: gl.get_i32(glow::CURRENT_PROGRAM),
+            vertex_array: gl.get_i32(glow::VERTEX_ARRAY_BINDING),
+            active_texture: gl.get_i32(glow::ACTIVE_TEXTURE),
+            texture_2d: gl.get_i32(glow::TEXTURE_BINDING_2D),
+            pack_alignment: gl.get_i32(glow::PACK_ALIGNMENT),
+            pixel_pack_buffer: gl.get_i32(glow::PIXEL_PACK_BUFFER_BINDING),
+            clear_color,
+            clear_depth: gl.get_f32(glow::DEPTH_CLEAR_VALUE),
+        }
+    }
+
+    fn restore(&self, gl: &impl GlStateBackend) {
+        gl.apply(GlStateOp::BindFramebuffer {
+            target: glow::DRAW_FRAMEBUFFER,
+            framebuffer: u32::try_from(self.draw_framebuffer).ok(),
+        });
+        gl.apply(GlStateOp::BindFramebuffer {
+            target: glow::READ_FRAMEBUFFER,
+            framebuffer: u32::try_from(self.read_framebuffer).ok(),
+        });
+        gl.apply(GlStateOp::Viewport(self.viewport));
+        gl.apply(GlStateOp::Scissor(self.scissor_box));
+        gl.apply(if self.scissor_test {
+            GlStateOp::Enable(glow::SCISSOR_TEST)
+        } else {
+            GlStateOp::Disable(glow::SCISSOR_TEST)
+        });
+        gl.apply(if self.depth_test {
+            GlStateOp::Enable(glow::DEPTH_TEST)
+        } else {
+            GlStateOp::Disable(glow::DEPTH_TEST)
+        });
+        gl.apply(GlStateOp::DepthMask(self.depth_mask));
+        gl.apply(GlStateOp::DepthFunc(
+            u32::try_from(self.depth_func).unwrap_or(glow::LESS),
+        ));
+        gl.apply(if self.blend {
+            GlStateOp::Enable(glow::BLEND)
+        } else {
+            GlStateOp::Disable(glow::BLEND)
+        });
+        gl.apply(GlStateOp::UseProgram(
+            u32::try_from(self.current_program).ok(),
+        ));
+        gl.apply(GlStateOp::BindVertexArray(
+            u32::try_from(self.vertex_array).ok(),
+        ));
+        gl.apply(GlStateOp::ActiveTexture(
+            u32::try_from(self.active_texture).unwrap_or(glow::TEXTURE0),
+        ));
+        gl.apply(GlStateOp::BindTexture {
+            target: glow::TEXTURE_2D,
+            texture: u32::try_from(self.texture_2d).ok(),
+        });
+        gl.apply(GlStateOp::PixelStore {
+            parameter: glow::PACK_ALIGNMENT,
+            value: self.pack_alignment,
+        });
+        gl.apply(GlStateOp::BindPixelPackBuffer(
+            u32::try_from(self.pixel_pack_buffer).ok(),
+        ));
+        gl.apply(GlStateOp::ClearColor(self.clear_color));
+        gl.apply(GlStateOp::ClearDepth(self.clear_depth));
     }
 }
 
@@ -1065,6 +1517,275 @@ pub fn project_unclipped(position: [f32; 3], matrix: Mat4, rect: egui::Rect) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn isolated_framing_fits_the_complete_model_and_is_repeatable() {
+        let triangles = cube_triangles();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(512.0, 512.0));
+        let (view_projection, model) =
+            frame_triangles(&triangles, rect, Mat3::IDENTITY).expect("frame");
+        assert_eq!(model, Mat4::IDENTITY);
+        assert_eq!(
+            frame_triangles(&triangles, rect, Mat3::IDENTITY),
+            Some((view_projection, model))
+        );
+
+        let mut extent: f32 = 0.0;
+        for triangle in &triangles {
+            for point in triangle {
+                let clip = view_projection * point.extend(1.0);
+                assert!(clip.w > 0.0, "vertex behind the camera");
+                let ndc = clip.truncate() / clip.w;
+                assert!(
+                    ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0,
+                    "framed vertex outside the square: {ndc:?}"
+                );
+                extent = extent.max(ndc.x.abs()).max(ndc.y.abs());
+            }
+        }
+        assert!(
+            (0.6..=0.95).contains(&extent),
+            "the model should fill most of the square, got {extent}"
+        );
+        let center = view_projection * glam::Vec3::ZERO.extend(1.0);
+        let center = center.truncate() / center.w;
+        assert!(center.x.abs() < 1e-5 && center.y.abs() < 1e-5);
+    }
+
+    #[test]
+    fn isolated_framing_rejects_empty_and_non_finite_meshes() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(128.0, 128.0));
+        assert_eq!(frame_triangles(&[], rect, Mat3::IDENTITY), None);
+        let invalid = [[Vec3::NAN, Vec3::ZERO, Vec3::ONE]];
+        assert_eq!(frame_triangles(&invalid, rect, Mat3::IDENTITY), None);
+    }
+
+    #[test]
+    fn isolated_render_restores_graphics_and_framebuffer_state() {
+        use std::cell::RefCell;
+
+        #[derive(Clone, Debug, PartialEq)]
+        struct FakeState {
+            draw_framebuffer: i32,
+            read_framebuffer: i32,
+            viewport: [i32; 4],
+            scissor_test: bool,
+            scissor_box: [i32; 4],
+            depth_test: bool,
+            depth_mask: bool,
+            depth_func: u32,
+            blend: bool,
+            current_program: i32,
+            vertex_array: i32,
+            active_texture: u32,
+            texture_2d: i32,
+            pack_alignment: i32,
+            pixel_pack_buffer: i32,
+            clear_color: [f32; 4],
+            clear_depth: f32,
+        }
+
+        struct FakeGl {
+            state: RefCell<FakeState>,
+            operations: RefCell<Vec<String>>,
+        }
+
+        impl GlStateBackend for FakeGl {
+            fn get_i32(&self, parameter: u32) -> i32 {
+                let state = self.state.borrow();
+                match parameter {
+                    glow::DRAW_FRAMEBUFFER_BINDING => state.draw_framebuffer,
+                    glow::READ_FRAMEBUFFER_BINDING => state.read_framebuffer,
+                    glow::DEPTH_WRITEMASK => i32::from(state.depth_mask),
+                    glow::DEPTH_FUNC => i32::try_from(state.depth_func).unwrap(),
+                    glow::CURRENT_PROGRAM => state.current_program,
+                    glow::VERTEX_ARRAY_BINDING => state.vertex_array,
+                    glow::ACTIVE_TEXTURE => i32::try_from(state.active_texture).unwrap(),
+                    glow::TEXTURE_BINDING_2D => state.texture_2d,
+                    glow::PACK_ALIGNMENT => state.pack_alignment,
+                    glow::PIXEL_PACK_BUFFER_BINDING => state.pixel_pack_buffer,
+                    other => panic!("unexpected parameter {other:#x}"),
+                }
+            }
+
+            fn get_i32_slice(&self, parameter: u32, values: &mut [i32]) {
+                let state = self.state.borrow();
+                let source = match parameter {
+                    glow::VIEWPORT => state.viewport,
+                    glow::SCISSOR_BOX => state.scissor_box,
+                    other => panic!("unexpected parameter {other:#x}"),
+                };
+                values.copy_from_slice(&source);
+            }
+
+            fn get_f32(&self, parameter: u32) -> f32 {
+                let state = self.state.borrow();
+                match parameter {
+                    glow::DEPTH_CLEAR_VALUE => state.clear_depth,
+                    other => panic!("unexpected parameter {other:#x}"),
+                }
+            }
+
+            fn get_f32_slice(&self, parameter: u32, values: &mut [f32]) {
+                let state = self.state.borrow();
+                match parameter {
+                    glow::COLOR_CLEAR_VALUE => values.copy_from_slice(&state.clear_color),
+                    other => panic!("unexpected parameter {other:#x}"),
+                }
+            }
+
+            fn is_enabled(&self, capability: u32) -> bool {
+                let state = self.state.borrow();
+                match capability {
+                    glow::SCISSOR_TEST => state.scissor_test,
+                    glow::DEPTH_TEST => state.depth_test,
+                    glow::BLEND => state.blend,
+                    other => panic!("unexpected capability {other:#x}"),
+                }
+            }
+
+            fn apply(&self, operation: GlStateOp) {
+                self.operations.borrow_mut().push(format!("{operation:?}"));
+                let mut state = self.state.borrow_mut();
+                match operation {
+                    GlStateOp::BindFramebuffer {
+                        target,
+                        framebuffer,
+                    } => {
+                        let value = framebuffer.map_or(0, |value| i32::try_from(value).unwrap());
+                        if target == glow::DRAW_FRAMEBUFFER {
+                            state.draw_framebuffer = value;
+                        } else {
+                            state.read_framebuffer = value;
+                        }
+                    }
+                    GlStateOp::Viewport(viewport) => state.viewport = viewport,
+                    GlStateOp::Scissor(box_) => state.scissor_box = box_,
+                    GlStateOp::Enable(capability) => match capability {
+                        glow::SCISSOR_TEST => state.scissor_test = true,
+                        glow::DEPTH_TEST => state.depth_test = true,
+                        glow::BLEND => state.blend = true,
+                        other => panic!("unexpected capability {other:#x}"),
+                    },
+                    GlStateOp::Disable(capability) => match capability {
+                        glow::SCISSOR_TEST => state.scissor_test = false,
+                        glow::DEPTH_TEST => state.depth_test = false,
+                        glow::BLEND => state.blend = false,
+                        other => panic!("unexpected capability {other:#x}"),
+                    },
+                    GlStateOp::DepthMask(enabled) => state.depth_mask = enabled,
+                    GlStateOp::DepthFunc(function) => state.depth_func = function,
+                    GlStateOp::ClearColor(color) => state.clear_color = color,
+                    GlStateOp::ClearDepth(depth) => state.clear_depth = depth,
+                    GlStateOp::UseProgram(program) => {
+                        state.current_program =
+                            program.map_or(0, |value| i32::try_from(value).unwrap());
+                    }
+                    GlStateOp::BindVertexArray(vertex_array) => {
+                        state.vertex_array =
+                            vertex_array.map_or(0, |value| i32::try_from(value).unwrap());
+                    }
+                    GlStateOp::ActiveTexture(unit) => state.active_texture = unit,
+                    GlStateOp::BindTexture { target, texture } => {
+                        assert_eq!(target, glow::TEXTURE_2D);
+                        state.texture_2d = texture.map_or(0, |value| i32::try_from(value).unwrap());
+                    }
+                    GlStateOp::PixelStore { parameter, value } => {
+                        assert_eq!(parameter, glow::PACK_ALIGNMENT);
+                        state.pack_alignment = value;
+                    }
+                    GlStateOp::BindPixelPackBuffer(buffer) => {
+                        state.pixel_pack_buffer =
+                            buffer.map_or(0, |value| i32::try_from(value).unwrap());
+                    }
+                }
+            }
+        }
+
+        let original = FakeState {
+            draw_framebuffer: 7,
+            read_framebuffer: 8,
+            viewport: [1, 2, 300, 400],
+            scissor_test: true,
+            scissor_box: [5, 6, 7, 8],
+            depth_test: true,
+            depth_mask: true,
+            depth_func: glow::LEQUAL,
+            blend: true,
+            current_program: 11,
+            vertex_array: 12,
+            active_texture: glow::TEXTURE3,
+            texture_2d: 13,
+            pack_alignment: 8,
+            pixel_pack_buffer: 14,
+            clear_color: [0.1, 0.2, 0.3, 1.0],
+            clear_depth: 0.9,
+        };
+        let fake = FakeGl {
+            state: RefCell::new(original.clone()),
+            operations: RefCell::new(Vec::new()),
+        };
+        let saved = GlState::capture(&fake);
+        {
+            let mut state = fake.state.borrow_mut();
+            state.draw_framebuffer = 0;
+            state.read_framebuffer = 0;
+            state.viewport = [0, 0, 64, 64];
+            state.scissor_test = false;
+            state.scissor_box = [0, 0, 64, 64];
+            state.depth_test = false;
+            state.depth_mask = false;
+            state.depth_func = glow::ALWAYS;
+            state.blend = false;
+            state.current_program = 0;
+            state.vertex_array = 0;
+            state.active_texture = glow::TEXTURE0;
+            state.texture_2d = 0;
+            state.pack_alignment = 1;
+            state.pixel_pack_buffer = 0;
+            state.clear_color = [0.0; 4];
+            state.clear_depth = 0.0;
+        }
+        saved.restore(&fake);
+        assert_eq!(*fake.state.borrow(), original);
+        let operations = fake.operations.borrow();
+        assert!(operations.iter().any(|op| op.contains("BindFramebuffer")));
+        assert!(operations.iter().any(|op| op.contains("Viewport")));
+        assert!(operations.iter().any(|op| op.contains("Scissor")));
+        assert!(operations.iter().any(|op| op.contains("UseProgram")));
+        assert!(operations.iter().any(|op| op.contains("BindTexture")));
+    }
+
+    fn cube_triangles() -> Vec<[Vec3; 3]> {
+        let corners = [
+            Vec3::new(-1.0, -1.0, -1.0),
+            Vec3::new(1.0, -1.0, -1.0),
+            Vec3::new(1.0, 1.0, -1.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+            Vec3::new(-1.0, -1.0, 1.0),
+            Vec3::new(1.0, -1.0, 1.0),
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(-1.0, 1.0, 1.0),
+        ];
+        let faces = [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ];
+        faces
+            .into_iter()
+            .map(|face| face.map(|index| corners[index]))
+            .collect()
+    }
 
     #[test]
     fn screen_ray_passes_through_the_view_target() {
