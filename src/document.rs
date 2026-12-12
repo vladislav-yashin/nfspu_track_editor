@@ -63,6 +63,9 @@ enum Edit {
         before: Option<Arc<TexturePixels>>,
         after: Option<Arc<TexturePixels>>,
     },
+    /// Import history. Must never be produced by a working state: working
+    /// copies intentionally hold no texture catalogue (`textures: None`), and
+    /// applying this edit requires it. Imports are outside the batch allowlist.
     Import {
         assets: Vec<Arc<Asset>>,
         first_texture: usize,
@@ -99,6 +102,12 @@ pub(crate) struct ObjectStep {
 /// touching the document, its revision, history stacks, selection or dirty
 /// state. Each prepared edit is replayed on the copy so later operations
 /// validate against the effects of earlier ones.
+///
+/// Do not use the copy to answer dirty-state or save questions:
+/// [`Document::has_unsaved_changes`] and the other save queries are invalid on
+/// a working copy because its saved baselines, texture catalogue and import
+/// records are intentionally absent. Its per-step revisions are also the
+/// starting revision, because only `Document::commit` bumps revisions.
 pub(crate) struct WorkingState {
     document: Document,
     edits: Vec<Edit>,
@@ -905,6 +914,23 @@ impl Document {
         !self.redo.is_empty()
     }
 
+    /// Undo and redo stack depths. Test support for asserting that one MCP
+    /// batch produced exactly one history entry.
+    #[cfg(test)]
+    pub(crate) fn history_lengths(&self) -> (usize, usize) {
+        (self.undo.len(), self.redo.len())
+    }
+
+    /// Number of reversible edits in the newest undo entry when it is a
+    /// compound batch. Test support for inspecting published envelopes.
+    #[cfg(test)]
+    pub(crate) fn last_undo_compound_len(&self) -> Option<usize> {
+        match self.undo.last() {
+            Some(Edit::Compound(edits)) => Some(edits.len()),
+            _ => None,
+        }
+    }
+
     pub fn undo(&mut self) {
         if let Some(edit) = self.undo.pop() {
             self.apply(&edit, false);
@@ -1059,8 +1085,52 @@ impl Document {
         }
     }
 
+    /// Whether the real document differs from its saved baselines, EDG source
+    /// or gameplay baseline. This must not be called on a working copy: save
+    /// baselines, textures and imports are intentionally absent there, so the
+    /// answer would be meaningless. Use [`WorkingState::differs_from`] before
+    /// publishing a prepared batch instead.
     pub fn has_unsaved_changes(&self) -> bool {
         self.has_in_place_changes() || self.has_edge_changes() || self.gameplay.changed()
+    }
+
+    /// Compares the state that the batch edit allowlist can change. Revision,
+    /// history, selection, textures, assets and imports are excluded.
+    fn editable_state_differs(&self, other: &Self) -> bool {
+        self.cameras.len() != other.cameras.len()
+            || self.camera_positions().ne(other.camera_positions())
+            || self.objects.len() != other.objects.len()
+            || self
+                .objects
+                .iter()
+                .zip(&other.objects)
+                .any(|(a, b)| a.deleted != b.deleted || a.transform != b.transform)
+            || Self::edges_differ(self.edges.as_ref(), other.edges.as_ref())
+            || self.gameplay_differs(other)
+    }
+
+    fn edges_differ(a: Option<&CollisionEdges>, b: Option<&CollisionEdges>) -> bool {
+        match (a, b) {
+            (None, None) => false,
+            (Some(a), Some(b)) => match (a.serialize(), b.serialize()) {
+                (Ok(a), Ok(b)) => a != b,
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+
+    fn gameplay_differs(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.gameplay, &other.gameplay) {
+            return false;
+        }
+        match (
+            self.gameplay_geometry_bytes(),
+            other.gameplay_geometry_bytes(),
+        ) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => true,
+        }
     }
 
     pub fn has_edge_changes(&self) -> bool {
@@ -1842,6 +1912,13 @@ impl WorkingState {
 
     pub(crate) fn finish(self) -> PreparedBatch {
         PreparedBatch { edits: self.edits }
+    }
+
+    /// True when publishing the prepared edits would change any field the
+    /// batch allowlist can touch. A false answer means the batch's net effect
+    /// is zero, so it must not create a revision or history entry.
+    pub(crate) fn differs_from(&self, initial: &Document) -> bool {
+        self.document.editable_state_differs(initial)
     }
 
     fn apply(&mut self, edit: Edit) {

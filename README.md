@@ -189,6 +189,58 @@ Call `list_track_assets` to get the active `document_id`, `revision`, `can_creat
 
 The response returns the resulting revision and created object with its new ID. Creation appears as one Undo step. A stale revision returns `conflict`; an unavailable asset or invalid transform returns `invalid_object_creation`. Use **Save changes** in the editor to append the GEOM records to the forward scene.
 
+### Batch several edits atomically
+
+Call `batch_edit` with the current `document_id`, `expected_revision`, and 1–256 ordered `operations`. Each operation has a `tool` and an `arguments` object that omits the common target fields. The allowlist is closed:
+
+| `tool` | `arguments` |
+| --- | --- |
+| `move_camera` | `camera_id`, `position` |
+| `move_object` | `object_id`, `position` |
+| `rotate_object` | `object_id`, `rotation_degrees` |
+| `delete_object` | `object_id` |
+| `replace_collision_edges` | `replacements`, shaped like the `replace_collision_edges` argument |
+| `assign_surfaces` | `sections` and `primitives`, shaped like the `assign_surfaces` arguments |
+
+The envelope is validated before the document is touched. Steps then run in order against an isolated working copy, so later steps see earlier moves, rotations, deletions, linked-group effects, edge changes and surface assignments. Nested batches, file operations, imports, texture uploads, history traversal, selection changes and references to newly allocated IDs are rejected. One envelope accepts at most 65,535 edge replacements and 65,535 surface assignments in total.
+
+On success the whole batch becomes one compound Undo entry and adds one revision. A failed step publishes nothing: the response keeps the revision, selection, dirty state and both history stacks, and the error carries the zero-based `index`, `tool` and a structured `cause`. A batch whose edits restore every touched field to its initial value returns `changed: false` and leaves the revision and both stacks unchanged. The result contains `document_id`, the published `revision`, `changed`, and `steps` in input order. Each step repeats its `index`, `tool` and `changed` flag plus its effect: `position`, `object`, `affected_ids` or `surfaces`.
+
+For example, this request moves the selected camera, moves and rotates one placement, changes one edge material, and assigns one route surface:
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 0,
+  "operations": [
+    {
+      "tool": "move_camera",
+      "arguments": {"camera_id": 0, "position": [10.0, 2.0, -15.0]}
+    },
+    {
+      "tool": "move_object",
+      "arguments": {"object_id": 0, "position": [20.0, 0.0, 20.0]}
+    },
+    {
+      "tool": "rotate_object",
+      "arguments": {"object_id": 0, "rotation_degrees": [0.0, 45.0, 0.0]}
+    },
+    {
+      "tool": "replace_collision_edges",
+      "arguments": {"replacements": [{"id": 0, "material": 32}]}
+    },
+    {
+      "tool": "assign_surfaces",
+      "arguments": {
+        "sections": [
+          {"first_section": 1, "end_section": 2, "surface_type": 5}
+        ]
+      }
+    }
+  ]
+}
+```
+
 ### Read track geometry
 
 Call `get_track_geometry` with the current `document_id`, `expected_revision`, a `section`, a zero-based `offset`, and a `limit` from 1 to 256. The call is read-only: it leaves the revision, history, selection, and dirty state unchanged. Read `get_editor_context` first, and fetch every page again after the revision changes.
