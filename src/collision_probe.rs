@@ -88,12 +88,10 @@ impl Collision {
             .iter()
             .filter(|(_, edge)| !EffectiveEdge::new(*edge).filtered)
             .collect();
-        if records.iter().any(|(_, edge)| {
-            edge.p1
-                .into_iter()
-                .chain(edge.p2)
-                .any(|value| !value.is_finite())
-        }) {
+        if records
+            .iter()
+            .any(|(_, edge)| !collision_edges::usable(*edge))
+        {
             return Err(GameplayError::new(
                 "invalid_collision_data",
                 "An active EDG record has non-finite endpoints",
@@ -374,7 +372,7 @@ mod tests {
     use super::*;
     use nfs_physics::collision::{PatchKind, Triangle};
 
-    fn collision(wall_x: f32) -> Collision {
+    fn grid() -> TriangleGrid {
         let a = Vec3::new(-5.0, 0.0, -5.0);
         let b = Vec3::new(-5.0, 0.0, 5.0);
         let c = Vec3::new(0.0, 0.0, -5.0);
@@ -391,18 +389,67 @@ mod tests {
                 ..Triangle::new(a, b, c, 3)
             })
             .collect();
-        let grid = TriangleGrid::build(triangles, 20.0);
+        TriangleGrid::build(triangles, 20.0)
+    }
+
+    fn edge_file(records: &[(Vec3, Vec3)]) -> Vec<u8> {
         let mut edg = 29087u32.to_le_bytes().to_vec();
-        for (p1, p2) in [
-            (c, c),
-            (Vec3::new(wall_x, 0.0, -5.0), Vec3::new(wall_x, 0.0, 5.0)),
-        ] {
+        for (p1, p2) in records {
             edg.extend(0x20u32.to_le_bytes());
             edg.extend(crate::crp_export::floats(
                 p1.to_array().into_iter().chain(p2.to_array()),
             ));
         }
-        Collision::build(grid, &CollisionEdges::parse(edg).unwrap(), &[]).unwrap()
+        edg
+    }
+
+    fn collision(wall_x: f32) -> Collision {
+        let c = Vec3::new(0.0, 0.0, -5.0);
+        Collision::build(
+            grid(),
+            &CollisionEdges::parse(edge_file(&[
+                (c, c),
+                (Vec3::new(wall_x, 0.0, -5.0), Vec3::new(wall_x, 0.0, 5.0)),
+            ]))
+            .unwrap(),
+            &[],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn probe_loads_collapsed_walls_and_rejects_non_finite_records() {
+        let collision = Collision::build(
+            grid(),
+            &CollisionEdges::parse(edge_file(&[
+                (Vec3::new(0.0, 0.0, -5.0), Vec3::new(0.0, 0.0, 5.0)),
+                // Finite, but p2 + 1 rounds back to p2, so the game's legacy
+                // collapse leaves a zero-length wall that the probe ignores.
+                (Vec3::ZERO, Vec3::new(16_777_216.0, 0.0, 0.0)),
+            ]))
+            .unwrap(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(collision.walls.len(), 1);
+        assert_eq!(collision.edges, [(0, 0x20)]);
+
+        // A non-finite Y keeps its raw XZ direction, survives the collapse
+        // filter, and must still produce the structured rejection.
+        let error = Collision::build(
+            grid(),
+            &CollisionEdges::parse(edge_file(&[(
+                Vec3::new(0.0, f32::NAN, 0.0),
+                Vec3::new(0.0, f32::NAN, 5.0),
+            )]))
+            .unwrap(),
+            &[],
+        )
+        .err()
+        .unwrap();
+        let error = error.downcast_ref::<GameplayError>().unwrap();
+        assert_eq!(error.code, "invalid_collision_data");
+        assert!(error.message.contains("non-finite"), "{error:?}");
     }
 
     #[test]
