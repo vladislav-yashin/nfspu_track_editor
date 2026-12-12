@@ -219,6 +219,13 @@ impl EdgeDraft {
             material: None,
         }
     }
+
+    /// Widget scope for the endpoint fields. `TextEdit` keeps its own text
+    /// undo history under the widget ID, so a draft rebuilt for a different
+    /// revision or edge must not inherit the previous edge's undo state.
+    fn scope(&self) -> (u64, usize) {
+        (self.revision, self.id)
+    }
 }
 
 struct ObjectDraft {
@@ -2165,9 +2172,11 @@ impl Editor {
             *draft = EdgeDraft::new(revision, id, endpoints);
         }
         ui.label(RichText::new("Endpoint 1 (XYZ)").color(palette.accent));
-        coordinate_fields(ui, "edge-first", &mut draft.fields[0]);
         ui.label(RichText::new("Endpoint 2 (XYZ)").color(palette.warning));
-        coordinate_fields(ui, "edge-second", &mut draft.fields[1]);
+        ui.push_id(draft.scope(), |ui| {
+            coordinate_fields(ui, "edge-first", &mut draft.fields[0]);
+            coordinate_fields(ui, "edge-second", &mut draft.fields[1]);
+        });
 
         let word = edge.tag as u8;
         ui.label("Wall material");
@@ -3122,13 +3131,14 @@ fn reveal_scene_row(scroll: egui::ScrollArea, ui: &egui::Ui, index: usize) -> eg
 }
 
 fn coordinate_fields(ui: &mut egui::Ui, id: &str, fields: &mut [String; 3]) {
+    let field_id = ui.make_persistent_id(id);
     egui::Grid::new(id).show(ui, |ui| {
         for (axis, field) in ["X", "Y", "Z"].into_iter().zip(fields) {
             ui.monospace(axis);
             ui.add_sized(
                 [158.0, 25.0],
                 egui::TextEdit::singleline(field)
-                    .id_salt((id, axis))
+                    .id(field_id.with(axis))
                     .font(egui::TextStyle::Monospace),
             );
             ui.end_row();
@@ -4086,6 +4096,114 @@ mod tests {
         assert_eq!(document.selected_edge, None);
         inspect(&mut editor, &mut document);
         assert!(editor.edge_draft.is_none());
+        *editor.document.lock().expect("editor state") = Some(document);
+    }
+
+    #[test]
+    fn edge_text_undo_cannot_restore_stale_coordinates_after_a_remap() {
+        let mut document = crate::textures::test_support::document(Path::new(""));
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for (tag, x) in [(0x10u32, 0.0f32), (0x20, 5.0), (0x30, 9.0)] {
+            edg.extend(tag.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        let mut editor = test_editor(document);
+        let mut document = editor
+            .document
+            .lock()
+            .expect("editor state")
+            .take()
+            .unwrap();
+        editor.select_edge(&mut document, 1);
+
+        let ctx = egui::Context::default();
+        let palette = Palette::of(ctx.theme());
+        let field_id = |context: &egui::Context, revision: u64, id: usize| {
+            let mut field = None;
+            let _ = context.run_ui(Default::default(), |ui| {
+                ui.push_id((revision, id), |ui| {
+                    field = Some(ui.make_persistent_id("edge-first").with("X"));
+                });
+            });
+            field.unwrap()
+        };
+        let inspect = |editor: &mut Editor, document: &mut Document, input: egui::RawInput| {
+            let _ = ctx.run_ui(input, |ui| editor.edge_inspector(ui, document, palette));
+        };
+
+        inspect(&mut editor, &mut document, Default::default());
+        assert_eq!(editor.edge_draft.as_ref().unwrap().fields[0][0], "5");
+
+        let typed_id = field_id(&ctx, 0, 1);
+        ctx.memory_mut(|memory| memory.request_focus(typed_id));
+        inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                events: vec![egui::Event::Text("999".into())],
+                ..Default::default()
+            },
+        );
+        assert_eq!(editor.edge_draft.as_ref().unwrap().fields[0][0], "5999");
+        // Stay stable long enough for TextEdit to record the typed text as an
+        // undo point.
+        inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                time: Some(2.0),
+                ..Default::default()
+            },
+        );
+
+        // Compacting A away remaps the selected B to ID 0 and rebuilds the
+        // draft from the survivor's coordinates.
+        document.delete_edges(&[0]).unwrap();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().get(0).unwrap().p1[0], 5.0);
+        inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                time: Some(2.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(editor.edge_draft.as_ref().unwrap().fields[0][0], "5");
+
+        // Ctrl+Z after focusing the refreshed edge must not pull the previous
+        // draft's "5999" out of the TextEdit undo history.
+        let remapped_id = field_id(&ctx, 1, 0);
+        ctx.memory_mut(|memory| memory.request_focus(remapped_id));
+        inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                time: Some(2.0),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+        );
+        let draft = editor.edge_draft.as_ref().unwrap();
+        assert_eq!(draft.fields[0][0], "5");
+        assert_ne!(draft.fields[0][0], "5999");
+        // The Apply button consumes these same fields; they address the new
+        // edge, so applying them is a no-op rather than a stale coordinate.
+        let endpoints = [
+            parse_fields(&draft.fields[0]).unwrap(),
+            parse_fields(&draft.fields[1]).unwrap(),
+        ];
+        let revision = document.revision();
+        assert!(!document.edit_edge(0, endpoints, draft.material).unwrap());
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.edges.as_ref().unwrap().get(0).unwrap().p1[0], 5.0);
         *editor.document.lock().expect("editor state") = Some(document);
     }
 

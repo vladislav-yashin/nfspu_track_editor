@@ -3791,10 +3791,12 @@ pub(crate) mod tests {
                 .unwrap(),
             [0]
         );
-        assert_eq!(
-            document.edges.as_ref().unwrap().get(0).unwrap().tag,
-            0x4000_0040
-        );
+        let replaced: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].0, 0);
+        assert_eq!(replaced[0].1.tag, 0x4000_0040);
+        assert_eq!(replaced[0].1.p1, [2.0, -0.0, 0.0]);
+        assert_eq!(replaced[0].1.p2, [2.0, 0.0, 5.0]);
 
         document.undo();
         document.undo();
@@ -3822,7 +3824,26 @@ pub(crate) mod tests {
         );
         assert!(document.can_redo());
 
-        // A new edit after the redo clears the pending replacement redo.
+        // Redo the replacement against the twice-compacted survivor ID and
+        // check its whole effective sequence and the retained selection.
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            replaced
+        );
+        assert!(!document.can_redo());
+
+        // Undo it again so the new edit has a real pending redo to clear.
+        document.undo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            twice
+        );
+        assert!(document.can_redo());
+
+        // A new edit after the redos clears the pending replacement redo.
         assert_eq!(
             document
                 .add_edges(&[EdgeAddition {

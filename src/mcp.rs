@@ -3437,6 +3437,10 @@ mod tests {
         assert_eq!(document.history_lengths(), (1, 0));
         assert_eq!(document.last_undo_compound_len(), Some(2));
         assert_eq!(document.selected_edge, None);
+        // The appended record is owned, but the effective EDG bytes are
+        // identical, so the document is neither dirty nor staging an edge edit.
+        assert!(!document.has_edge_changes());
+        assert!(!document.has_unsaved_changes());
 
         document.undo();
         assert_eq!(document.selected_edge, Some(2));
@@ -3444,8 +3448,26 @@ mod tests {
             document.edges.as_ref().unwrap().serialize().unwrap(),
             original
         );
+        assert!(!document.has_edge_changes());
+        assert!(!document.has_unsaved_changes());
         document.redo();
         assert_eq!(document.selected_edge, None);
+        assert!(!document.has_edge_changes());
+        assert!(!document.has_unsaved_changes());
+
+        // Genuine field edits still mark the EDG and the document dirty.
+        document
+            .replace_edges(&[crate::collision_edges::EdgeReplacement {
+                id: 0,
+                endpoints: None,
+                material: Some(0x40),
+            }])
+            .unwrap();
+        assert!(document.has_edge_changes());
+        assert!(document.has_unsaved_changes());
+        document.undo();
+        assert!(!document.has_edge_changes());
+        assert!(!document.has_unsaved_changes());
     }
 
     #[test]

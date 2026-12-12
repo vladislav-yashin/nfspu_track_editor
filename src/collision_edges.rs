@@ -54,10 +54,15 @@ impl EffectiveEdge {
 }
 
 /// Whether the collision probe can load this record as a wall: every coordinate
-/// is finite and the XZ segment has a direction. The probe rejects a surviving
-/// non-finite record, so a topology guard must not count one as usable.
+/// is finite and the loaded XZ segment has a direction. The probe builds walls
+/// from [`EdgeSegment::loaded`] endpoints, so the legacy collapse of a record
+/// whose raw extent exceeds 100 decides usability. A finite record can still
+/// collapse to `p2 -> p2 + 1` and lose its direction when the addition rounds
+/// back to `p2` in `f32`. The probe also rejects a surviving non-finite record,
+/// so a topology guard must not count one as usable.
 pub fn usable(edge: EdgeSegment) -> bool {
-    coords(edge).all(f32::is_finite) && has_direction(edge.p1, edge.p2)
+    let (p1, p2, _) = edge.loaded();
+    coords(edge).all(f32::is_finite) && has_direction(p1, p2)
 }
 
 /// Ordered EDG records. Every entry either references one original 28-byte
@@ -198,12 +203,13 @@ impl CollisionEdges {
     }
 
     pub fn changed(&self) -> bool {
-        self.records.len() != self.source.segments.len()
-            || self.records.iter().any(|record| {
-                record
-                    .origin
-                    .is_none_or(|index| !record_eq(record.current, self.source.segments[index]))
-            })
+        // Effective bytes, not record provenance: a delete followed by an
+        // append can reproduce the source file exactly. A serialization
+        // failure is a change for safety.
+        match self.serialize() {
+            Ok(bytes) => bytes != self.bytes,
+            Err(_) => true,
+        }
     }
 
     /// Standalone replacement is bounded only by distinct existing IDs; the
@@ -740,6 +746,113 @@ mod tests {
         assert!(edges.prepare_deletions(&[0], None).is_err());
         assert_eq!(edges.serialize().unwrap(), before);
         assert!(edges.prepare_deletions(&[1, 2], None).is_ok());
+    }
+
+    #[test]
+    fn loaded_endpoints_decide_delete_usability() {
+        let base = fixture(&[
+            // The only wall the probe actually loads.
+            (0x10, [0.0, 0.0, 0.0], [4.0, 0.0, 0.0]),
+            // Finite, but legacy collapse rewrites the record as p2 -> p2 + 1,
+            // and 16777216 + 1 rounds back to 16777216 in f32.
+            (0x20, [0.0, 0.0, 0.0], [16_777_216.0, 0.0, 0.0]),
+            (0x30, [2.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+            (0x40, [3.0, f32::NAN, 0.0], [4.0, f32::NAN, 0.0]),
+            (0x50, [f32::INFINITY, 0.0, 0.0], [4.0, 0.0, 0.0]),
+        ]);
+        let edges = CollisionEdges::parse(base).unwrap();
+        let magnitude = edges.get(1).unwrap();
+        assert_eq!(
+            magnitude.loaded(),
+            ([16_777_216.0, 0.0, 0.0], [16_777_216.0, 0.0, 0.0], 0x20)
+        );
+        let effective = EffectiveEdge::new(magnitude);
+        assert!(effective.collapsed);
+        assert!(effective.filtered);
+        assert!(!usable(magnitude));
+
+        assert!(usable(edges.get(0).unwrap()));
+        for id in 1..5 {
+            assert!(!usable(edges.get(id).unwrap()), "record {id} is not a wall");
+        }
+
+        // Deleting the only really probe-usable wall fails without touching the
+        // effective bytes, even though the magnitude record looks directional
+        // in raw XZ.
+        let before = edges.serialize().unwrap();
+        let error = edges.prepare_deletions(&[0], None).err().unwrap();
+        assert!(
+            error.to_string().contains("last usable collision edge"),
+            "{error}"
+        );
+        assert_eq!(edges.serialize().unwrap(), before);
+        assert!(edges.prepare_deletions(&[1, 2, 3, 4], None).is_ok());
+    }
+
+    #[test]
+    fn changed_compares_effective_bytes_instead_of_record_provenance() {
+        let base = fixture(&[
+            (0x10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            (0x20, [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]),
+        ]);
+        let mut edges = CollisionEdges::parse(base.clone()).unwrap();
+        assert!(!edges.changed());
+
+        let edge = edges.get(1).unwrap();
+        let delete = edges.prepare_deletions(&[1], None).unwrap();
+        edges.apply(&delete.edit, true);
+        assert!(edges.changed());
+        let add = edges
+            .prepare_additions(
+                &[EdgeAddition {
+                    endpoints: [edge.p1, edge.p2],
+                    material: edge.tag as u8,
+                }],
+                None,
+            )
+            .unwrap();
+        edges.apply(&add.edit, true);
+        assert_eq!(edges.serialize().unwrap(), base);
+        assert!(
+            !edges.changed(),
+            "a re-appended record that reproduces the source bytes is not dirty"
+        );
+
+        let replace = edges
+            .prepare_replacements(&[EdgeReplacement {
+                id: 1,
+                endpoints: None,
+                material: Some(0x40),
+            }])
+            .unwrap();
+        edges.apply(&replace.edit, true);
+        assert!(edges.changed());
+        edges.apply(&replace.edit, false);
+        assert!(!edges.changed());
+
+        let delete = edges.prepare_deletions(&[1], None).unwrap();
+        edges.apply(&delete.edit, true);
+        assert!(edges.changed());
+        edges.apply(&delete.edit, false);
+        let add = edges
+            .prepare_additions(
+                &[EdgeAddition {
+                    endpoints: [[5.0, 0.0, 0.0], [6.0, 0.0, 0.0]],
+                    material: 0x30,
+                }],
+                None,
+            )
+            .unwrap();
+        edges.apply(&add.edit, true);
+        assert!(edges.changed());
+    }
+
+    #[test]
+    fn changed_fails_safe_when_the_edg_cannot_be_serialized() {
+        let mut edges =
+            CollisionEdges::parse(fixture(&[(0x10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0])])).unwrap();
+        edges.source.header = 0;
+        assert!(edges.changed());
     }
 
     #[test]
