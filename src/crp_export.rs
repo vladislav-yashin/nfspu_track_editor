@@ -843,7 +843,7 @@ pub(crate) fn surface_materials(
 }
 
 impl NewPart {
-    fn copy(crp: &Crp, source: &[u8], entry: &CrpEntry) -> Result<Self> {
+    pub(crate) fn copy(crp: &Crp, source: &[u8], entry: &CrpEntry) -> Result<Self> {
         let offset = table_offset(entry);
         Ok(Self {
             tag: source[offset..offset + 4].try_into()?,
@@ -1261,6 +1261,120 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
     Ok(output)
 }
 
+/// Builds one private library article from edited mesh geometry.
+///
+/// The article reuses the source material slots, so appending it needs no
+/// material or texture rows. Its Base record mirrors an imported visual:
+/// library flag, imported-base flags, the allocated tag, drawable bounds and
+/// one LOD. The caller owns tag uniqueness and the article-count budget.
+pub(crate) fn private_article_parts(
+    tag: u32,
+    name: &str,
+    geometry: &ArticleGeometry,
+) -> Result<Vec<NewPart>> {
+    ensure!(
+        !geometry.primitives.is_empty(),
+        "A private mesh article needs at least one primitive"
+    );
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for position in geometry
+        .primitives
+        .iter()
+        .flat_map(|primitive| &primitive.positions)
+    {
+        let point = Vec3::from_array(*position);
+        ensure!(point.is_finite(), "Private mesh has a non-finite position");
+        min = min.min(point);
+        max = max.max(point);
+    }
+    let centre = (min + max) * 0.5;
+    let mut base = vec![0; 112];
+    write_u32(&mut base, 0, IMPORTED_BASE_FLAGS);
+    write_u32(&mut base, 12, 1);
+    write_u32(&mut base, 16, 1);
+    write_floats(&mut base, 20, min.to_array())?;
+    write_floats(&mut base, 32, max.to_array())?;
+    write_floats(&mut base, 44, centre.to_array())?;
+    write_floats(&mut base, 56, [1.0, max.distance(centre), 1.0])?;
+    write_u32(&mut base, 68, tag);
+    write_u32(&mut base, 100, 1);
+    base[106..108].copy_from_slice(&0x0fffu16.to_le_bytes());
+    base[110..112].copy_from_slice(&u16::MAX.to_le_bytes());
+
+    let name = name.trim_end_matches('\0');
+    let mut name = name.as_bytes().to_vec();
+    name.push(0);
+    let mut parts = vec![
+        NewPart::level(tags::BASE, base),
+        NewPart::level(tags::NAME, name),
+        NewPart::part(tags::TR, 0, 1, floats(Mat4::IDENTITY.to_cols_array())),
+    ];
+    parts.extend(primitive_parts(&geometry.primitives)?);
+    sort_parts(&mut parts[2..]);
+    Ok(parts)
+}
+
+pub(crate) fn append_articles(original: &[u8], articles: Vec<Vec<NewPart>>) -> Result<Vec<u8>> {
+    if articles.is_empty() {
+        return Ok(original.to_vec());
+    }
+    let source = maybe_decompress(original)?;
+    let crp = Crp::parse(&source)?;
+    let existing = crp.articles(&source)?;
+    ensure!(
+        existing.len() + articles.len() <= usize::from(u16::MAX),
+        "Track CRP exceeds 65,535 articles"
+    );
+    let level_growth = articles.len() * 16;
+    let part_growth = articles.iter().map(Vec::len).sum::<usize>() * 16;
+    let (mut output, _, table_end) =
+        grow_tables(&source, &crp, &existing, level_growth, 0, part_growth)?;
+    let count = crp
+        .header_a
+        .checked_add(
+            u32::try_from(articles.len())?
+                .checked_mul(32)
+                .context("Too many CRP articles")?,
+        )
+        .context("Too many CRP articles")?;
+    write_u32(&mut output, 4, count);
+    let mut run = table_end + level_growth;
+    for (index, parts) in articles.into_iter().enumerate() {
+        let offset = 16 + crp.level.len() * 16 + index * 16;
+        output[offset..offset + 4].copy_from_slice(b"itrA");
+        write_u32(&mut output, offset + 4, 26);
+        write_u32(&mut output, offset + 8, u32::try_from(parts.len())?);
+        write_u32(
+            &mut output,
+            offset + 12,
+            u32::try_from((run - offset) / 16)?,
+        );
+        for part in parts {
+            part.write(&mut output, run)?;
+            run += 16;
+        }
+    }
+    let staged = Crp::parse(&output).context("Cannot reparse appended CRP articles")?;
+    let staged_articles = staged.articles(&output)?;
+    ensure!(
+        staged_articles.len() == existing.len() + level_growth / 16,
+        "Appended CRP articles did not round-trip"
+    );
+    for article in &staged_articles[existing.len()..] {
+        let geometry = staged.article_geometry(&output, article)?;
+        ensure!(
+            geometry
+                .base
+                .as_ref()
+                .is_some_and(|base| base.is_library() && base.tag_u32() != 0)
+                && !geometry.primitives.is_empty(),
+            "An appended CRP article lost its library identity"
+        );
+    }
+    Ok(output)
+}
+
 fn build_parts(asset: &Asset, material_index: impl Fn(usize) -> u16) -> Result<Vec<NewPart>> {
     let geometry = asset.geometry(material_index);
     let min = Vec3::from(asset.bounds.min);
@@ -1393,4 +1507,61 @@ fn primitive_bytes(primitive: &Primitive, offsets: [usize; 4]) -> Result<Vec<u8>
     data.extend_from_slice(&primitive.vertex_indices);
     data.extend_from_slice(&primitive.uv_indices);
     Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn private_article(tag: &[u8; 4]) -> Vec<NewPart> {
+        let geometry = ArticleGeometry {
+            name: "Cap fixture".into(),
+            base: None,
+            transform: Some(Mat4::IDENTITY.to_cols_array()),
+            transforms: Vec::new(),
+            primitives: vec![Primitive {
+                lod: 0,
+                prim_type: prim_type::LIST,
+                flags: 0x0202,
+                material: 0,
+                key_hi: 0x8000,
+                sphere: [0.5, 0.0, 0.5, 1.0],
+                positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+                normals: Vec::new(),
+                uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                colors: vec![u32::MAX; 3],
+                vertex_indices: vec![0, 1, 2],
+                uv_indices: vec![0, 1, 2],
+                vt_first: 0,
+            }],
+        };
+        private_article_parts(u32::from_le_bytes(*tag), &geometry.name, &geometry).unwrap()
+    }
+
+    #[test]
+    fn append_cap_accepts_the_last_article_and_rejects_the_next() {
+        const MAX_ARTICLES: usize = u16::MAX as usize;
+        let fixture = write_circuit(vec![Vec::new(); MAX_ARTICLES - 1], Vec::new()).unwrap();
+        // `Crp::parse` ties `header_a` to the parsed article table, so the
+        // `checked_add` guard cannot overflow once this cap holds: the cap is
+        // the reachable boundary.
+        let appended = append_articles(&fixture, vec![private_article(b"i900")]).unwrap();
+        let crp = Crp::parse(&appended).unwrap();
+        assert_eq!(crp.articles(&appended).unwrap().len(), MAX_ARTICLES);
+        assert_eq!(crp.header_a >> 5, MAX_ARTICLES as u32);
+
+        let error = append_articles(&appended, vec![private_article(b"i901")]).unwrap_err();
+        assert!(error.to_string().contains("65,535 articles"), "{error}");
+        assert_eq!(
+            Crp::parse(&appended).unwrap().header_a >> 5,
+            MAX_ARTICLES as u32
+        );
+
+        // `Crp::parse` rejects a `header_a` that disagrees with the article
+        // table, so a count large enough to overflow `checked_add` cannot
+        // reach `append_articles` through a parsed track.
+        let mut tampered = fixture;
+        tampered[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(Crp::parse(&tampered).is_err());
+    }
 }

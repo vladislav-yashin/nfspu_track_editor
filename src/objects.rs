@@ -174,6 +174,7 @@ pub struct Object {
 struct ScnRecord {
     element: usize,
     bytes: Range<usize>,
+    tag: Range<usize>,
     position: [Range<usize>; 3],
     orientation: [Range<usize>; 9],
     scale: Vec<Range<usize>>,
@@ -435,6 +436,10 @@ pub fn read_scn(source: &[u8], objects: &mut Vec<Object>) -> Result<()> {
         let original = Transform::new(record.position);
         let scale = scene_scale(record);
         let params = tokens(header + 3);
+        let tag_token = params
+            .get(1)
+            .cloned()
+            .context("Missing GEOM object tag token")?;
         let scale_tokens = if record
             .params
             .first()
@@ -467,6 +472,7 @@ pub fn read_scn(source: &[u8], objects: &mut Vec<Object>) -> Result<()> {
             record: Some(ScnRecord {
                 element,
                 bytes,
+                tag: tag_token,
                 position: tokens(header + 1)
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("Invalid GEOM position"))?,
@@ -591,6 +597,30 @@ pub fn write_scn_without<'a>(
                 write!(output, "{value}")?;
                 cursor = token.end;
             }
+        }
+        // Retargeting a placement writes only its own GEOM tag. An unchanged
+        // record keeps its original token bytes, so undoing a retarget restores
+        // the source scene byte for byte. The tag token stays before the scale
+        // tokens, so it must be emitted while the cursor is still ascending.
+        let MeshKey::Scn(tag) = object.source else {
+            anyhow::bail!("An SCN record is not an SCN placement");
+        };
+        if std::str::from_utf8(&source[record.tag.clone()])?.parse::<u32>()? != tag {
+            output.extend_from_slice(&source[cursor..record.tag.start]);
+            write!(output, "{tag}")?;
+            cursor = record.tag.end;
+            *element
+                .params
+                .first_mut()
+                .context("Missing GEOM parameters")?
+                .get_mut(1)
+                .context("Missing GEOM object tag parameter")? = tag as f32;
+            *element
+                .params_text
+                .first_mut()
+                .context("Missing GEOM parameter tokens")?
+                .get_mut(1)
+                .context("Missing GEOM object tag token")? = tag.to_string();
         }
         let scale_values = if object.scale != object.original.scale {
             record.scale_values(object.scale)?
@@ -830,6 +860,38 @@ mod tests {
         let parsed = Scene::parse(std::str::from_utf8(&saved).unwrap()).unwrap();
         assert_eq!(parsed.elements[0].params[0].len(), 8);
         assert_eq!(parsed.elements[0].params[0][7], 200.0);
+    }
+
+    #[test]
+    fn retargeting_one_scn_record_writes_only_that_placements_tag() {
+        let original = u32::from_le_bytes(*b"MESH");
+        let private = u32::from_le_bytes(*b"i001");
+        let first = format!(
+            "GEOM_ELEMENT 5\r\n1 2 3\r\n1 0 0 0 1 0 0 0 1\r\n0 {original} 0 0 -1 1 1 100 100 100\r\nLeft\r\n"
+        );
+        let second = format!(
+            "GEOM_ELEMENT 5\r\n4 5 6\r\n1 0 0 0 1 0 0 0 1\r\n0 {original} 0 0 -1 1 1 100 100 100\r\nRight\r\n"
+        );
+        let source = format!("{first}{second}");
+        let mut objects = Vec::new();
+        read_scn(source.as_bytes(), &mut objects).unwrap();
+        assert_eq!(objects.len(), 2);
+
+        objects[0].source = MeshKey::Scn(private);
+        let saved = write_scn(source.as_bytes(), &objects).unwrap();
+        let text = std::str::from_utf8(&saved).unwrap();
+        assert!(text.contains(&second), "the sibling record must not change");
+        let parsed = Scene::parse(text).unwrap();
+        assert_eq!(Scene::param_u32(&parsed.elements[0], 0, 1), Some(private));
+        assert_eq!(Scene::param_u32(&parsed.elements[1], 0, 1), Some(original));
+
+        // Restoring the binding restores the source bytes exactly, including
+        // the original tag token spelling.
+        objects[0].source = MeshKey::Scn(original);
+        assert_eq!(
+            write_scn(source.as_bytes(), &objects).unwrap(),
+            source.as_bytes()
+        );
     }
 
     #[test]
