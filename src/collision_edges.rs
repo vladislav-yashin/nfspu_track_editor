@@ -36,6 +36,27 @@ pub fn material_name(word: u8) -> &'static str {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static EFFECTIVE_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_effective_computation() {
+    EFFECTIVE_COMPUTATIONS.with(|count| count.set(count.get() + 1));
+}
+
+/// Number of effective serialization/reparse passes on this test thread.
+#[cfg(test)]
+pub(crate) fn effective_computation_count() -> usize {
+    EFFECTIVE_COMPUTATIONS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn reset_effective_computation_count() {
+    EFFECTIVE_COMPUTATIONS.with(|count| count.set(0));
+}
+
 pub struct EffectiveEdge {
     pub endpoints: [Position; 2],
     pub collapsed: bool,
@@ -74,6 +95,22 @@ pub struct CollisionEdges {
     bytes: Vec<u8>,
     source: EdgeFile,
     records: Vec<EdgeRecord>,
+    /// Effective serialization of `records`, refreshed once whenever a
+    /// mutation is applied. Render-time dirty checks and staging reads must
+    /// not walk and reparse the whole EDG.
+    effective: EffectiveEdg,
+}
+
+/// Cached serialization state of the current records.
+#[derive(Clone)]
+enum EffectiveEdg {
+    /// Serializing the records reproduces the loaded source bytes exactly.
+    Unchanged,
+    /// The records carry edits that serialize to these bytes.
+    Changed(Vec<u8>),
+    /// Serialization failed. The document stays dirty for safety and staging
+    /// surfaces the captured error instead of losing it.
+    Failed(String),
 }
 
 #[derive(Clone)]
@@ -184,6 +221,9 @@ impl CollisionEdges {
             bytes,
             source,
             records,
+            // The source bytes already are the effective serialization when
+            // nothing has been edited.
+            effective: EffectiveEdg::Unchanged,
         })
     }
 
@@ -205,11 +245,9 @@ impl CollisionEdges {
     pub fn changed(&self) -> bool {
         // Effective bytes, not record provenance: a delete followed by an
         // append can reproduce the source file exactly. A serialization
-        // failure is a change for safety.
-        match self.serialize() {
-            Ok(bytes) => bytes != self.bytes,
-            Err(_) => true,
-        }
+        // failure is a change for safety. Both answers are cached at the last
+        // mutation boundary, so an edge-list render never serializes the EDG.
+        !matches!(&self.effective, EffectiveEdg::Unchanged)
     }
 
     /// Standalone replacement is bounded only by distinct existing IDs; the
@@ -426,63 +464,88 @@ impl CollisionEdges {
                 }
             }
         }
+        self.recompute_effective();
     }
 
     fn set(&mut self, id: usize, edge: EdgeSegment) {
         self.records[id].current = edge;
     }
 
+    /// Refresh the cached effective bytes once at a mutation boundary. Undo
+    /// and redo pass through [`Self::apply`], so their snapshots keep the same
+    /// guarantee.
+    fn recompute_effective(&mut self) {
+        #[cfg(test)]
+        record_effective_computation();
+        self.effective = match serialized_edg(&self.bytes, &self.source, &self.records) {
+            Ok(bytes) if bytes == self.bytes => EffectiveEdg::Unchanged,
+            Ok(bytes) => EffectiveEdg::Changed(bytes),
+            Err(error) => EffectiveEdg::Failed(format!("{error:#}")),
+        };
+    }
+
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        let mut bytes = Vec::with_capacity(HEADER_SIZE + self.len() * RECORD_SIZE);
-        bytes.extend_from_slice(&self.bytes[..HEADER_SIZE]);
-        for record in &self.records {
-            match record.origin {
-                Some(index) => {
-                    let start = HEADER_SIZE + index * RECORD_SIZE;
-                    let raw = &self.bytes[start..start + RECORD_SIZE];
-                    let source = self.source.segments[index];
-                    if record_eq(record.current, source) {
-                        bytes.extend_from_slice(raw);
-                    } else {
-                        // Patch only explicit field edits so every other source
-                        // byte survives unchanged.
-                        let mut patched = [0u8; RECORD_SIZE];
-                        patched.copy_from_slice(raw);
-                        if record.current.tag != source.tag {
-                            patched[..4].copy_from_slice(&record.current.tag.to_le_bytes());
-                        }
-                        for (axis, (new, old)) in
-                            coords(record.current).zip(coords(source)).enumerate()
-                        {
-                            if new.to_bits() != old.to_bits() {
-                                let offset = 4 + axis * 4;
-                                patched[offset..offset + 4].copy_from_slice(&new.to_le_bytes());
-                            }
-                        }
-                        bytes.extend_from_slice(&patched);
+        match &self.effective {
+            EffectiveEdg::Unchanged => Ok(self.bytes.clone()),
+            EffectiveEdg::Changed(bytes) => Ok(bytes.clone()),
+            EffectiveEdg::Failed(message) => Err(anyhow::anyhow!("{message}")),
+        }
+    }
+}
+
+fn serialized_edg(
+    source_bytes: &[u8],
+    source_file: &EdgeFile,
+    records: &[EdgeRecord],
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(HEADER_SIZE + records.len() * RECORD_SIZE);
+    bytes.extend_from_slice(&source_bytes[..HEADER_SIZE]);
+    for record in records {
+        match record.origin {
+            Some(index) => {
+                let start = HEADER_SIZE + index * RECORD_SIZE;
+                let raw = &source_bytes[start..start + RECORD_SIZE];
+                let source = source_file.segments[index];
+                if record_eq(record.current, source) {
+                    bytes.extend_from_slice(raw);
+                } else {
+                    // Patch only explicit field edits so every other source
+                    // byte survives unchanged.
+                    let mut patched = [0u8; RECORD_SIZE];
+                    patched.copy_from_slice(raw);
+                    if record.current.tag != source.tag {
+                        patched[..4].copy_from_slice(&record.current.tag.to_le_bytes());
                     }
+                    for (axis, (new, old)) in coords(record.current).zip(coords(source)).enumerate()
+                    {
+                        if new.to_bits() != old.to_bits() {
+                            let offset = 4 + axis * 4;
+                            patched[offset..offset + 4].copy_from_slice(&new.to_le_bytes());
+                        }
+                    }
+                    bytes.extend_from_slice(&patched);
                 }
-                None => {
-                    bytes.extend_from_slice(&record.current.tag.to_le_bytes());
-                    for value in coords(record.current) {
-                        bytes.extend_from_slice(&value.to_le_bytes());
-                    }
+            }
+            None => {
+                bytes.extend_from_slice(&record.current.tag.to_le_bytes());
+                for value in coords(record.current) {
+                    bytes.extend_from_slice(&value.to_le_bytes());
                 }
             }
         }
-        let parsed = EdgeFile::parse(&bytes).context("Cannot reparse staged EDG")?;
-        ensure!(
-            parsed.header == self.source.header
-                && parsed.segments.len() == self.len()
-                && parsed
-                    .segments
-                    .into_iter()
-                    .zip(self.iter())
-                    .all(|(parsed, (_, current))| record_eq(parsed, current)),
-            "EDG records did not round-trip"
-        );
-        Ok(bytes)
     }
+    let parsed = EdgeFile::parse(&bytes).context("Cannot reparse staged EDG")?;
+    ensure!(
+        parsed.header == source_file.header
+            && parsed.segments.len() == records.len()
+            && parsed
+                .segments
+                .into_iter()
+                .zip(records)
+                .all(|(parsed, record)| record_eq(parsed, record.current)),
+        "EDG records did not round-trip"
+    );
+    Ok(bytes)
 }
 
 fn edited_edge(
@@ -852,7 +915,48 @@ mod tests {
         let mut edges =
             CollisionEdges::parse(fixture(&[(0x10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0])])).unwrap();
         edges.source.header = 0;
+        edges.recompute_effective();
         assert!(edges.changed());
+        assert!(edges.serialize().is_err());
+        // The failure is cached: repeat reads stay cheap and keep the
+        // document dirty instead of pretending the bytes round-trip.
+        assert!(edges.changed());
+        assert!(edges.serialize().is_err());
+    }
+
+    #[test]
+    fn effective_bytes_are_cached_at_mutation_boundaries() {
+        reset_effective_computation_count();
+        let base = fixture(&[
+            (0x10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            (0x20, [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]),
+        ]);
+        let mut edges = CollisionEdges::parse(base.clone()).unwrap();
+        assert_eq!(effective_computation_count(), 0, "parse reuses its bytes");
+        assert!(!edges.changed());
+        assert_eq!(edges.serialize().unwrap(), base);
+        assert_eq!(
+            effective_computation_count(),
+            0,
+            "changed and serialize must not reserialize or reparse"
+        );
+
+        let delete = edges.prepare_deletions(&[1], None).unwrap();
+        edges.apply(&delete.edit, true);
+        assert_eq!(
+            effective_computation_count(),
+            1,
+            "one mutation boundary computes the effective bytes once"
+        );
+        for _ in 0..4 {
+            assert!(edges.changed());
+            assert_eq!(edges.serialize().unwrap().len(), base.len() - RECORD_SIZE);
+        }
+        assert_eq!(
+            effective_computation_count(),
+            1,
+            "render-time reads reuse the cached effective bytes"
+        );
     }
 
     #[test]
