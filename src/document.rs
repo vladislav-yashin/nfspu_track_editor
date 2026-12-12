@@ -69,10 +69,19 @@ enum Edit {
         first_placement: usize,
     },
     GroupTransform {
-        ids: Vec<usize>,
-        before: ObjectTransform,
-        after: ObjectTransform,
+        members: Vec<GroupMemberEdit>,
     },
+    #[cfg(test)]
+    Clone {
+        placements: Vec<(usize, ObjectTransform)>,
+    },
+}
+
+#[derive(Debug)]
+struct GroupMemberEdit {
+    id: usize,
+    before: ObjectTransform,
+    after: ObjectTransform,
 }
 
 pub enum ObjectEdit {
@@ -85,6 +94,14 @@ pub enum ObjectEdit {
 pub struct ObjectEditResult<'a> {
     pub revision: u64,
     pub object: Option<&'a Object>,
+    pub changed: bool,
+}
+
+#[cfg(test)]
+#[derive(Debug, Serialize)]
+pub struct CloneResult {
+    pub revision: u64,
+    pub object_ids: Vec<usize>,
     pub changed: bool,
 }
 
@@ -636,37 +653,24 @@ impl Document {
     ) -> Result<ObjectEditResult<'_>> {
         let object = self.object(id).context("Object does not exist")?;
         let before = object.placement();
+        let group = object.model_group;
         let changed = Some(before) != after;
         if changed {
-            let group = object.model_group;
-            if let Some(after) = after
-                && after.scale != before.scale
-            {
-                let version = self.forward_scene_version();
-                if let Some(group) = group {
-                    for member in self
-                        .objects
-                        .iter()
-                        .filter(|member| member.model_group == Some(group) && !member.deleted)
+            let edit = match (group, after) {
+                (Some(group), Some(after)) => Edit::GroupTransform {
+                    members: self.prepare_group_transform(group, before, after)?,
+                },
+                _ => {
+                    if let Some(after) = after
+                        && after.scale != before.scale
                     {
-                        member.check_scale(after.scale, version)?;
+                        self.objects[id].check_scale(after.scale, self.forward_scene_version())?;
                     }
-                } else {
-                    object.check_scale(after.scale, version)?;
-                }
-            }
-            let edit = if let (Some(group), Some(after)) = (group, after) {
-                let ids = self
-                    .objects()
-                    .filter(|member| member.model_group == Some(group))
-                    .map(|member| member.id)
-                    .collect();
-                Edit::GroupTransform { ids, before, after }
-            } else {
-                Edit::Object {
-                    id,
-                    before: Some(before),
-                    after,
+                    Edit::Object {
+                        id,
+                        before: Some(before),
+                        after,
+                    }
                 }
             };
             self.commit(edit);
@@ -675,6 +679,106 @@ impl Document {
             revision: self.revision,
             object: self.object(id),
             changed,
+        })
+    }
+
+    /// Captures every live group member under the same transform change.
+    ///
+    /// Members keep their own scale unless the edit changes the group scale, so
+    /// undo and redo restore heterogeneous groups exactly.
+    fn prepare_group_transform(
+        &self,
+        group: usize,
+        target_before: ObjectTransform,
+        target_after: ObjectTransform,
+    ) -> Result<Vec<GroupMemberEdit>> {
+        let scale_changed = target_after.scale != target_before.scale;
+        let version = scale_changed.then(|| self.forward_scene_version());
+        let mut members = Vec::new();
+        for object in self
+            .objects
+            .iter()
+            .filter(|object| object.model_group == Some(group) && !object.deleted)
+        {
+            let before = object.placement();
+            let after = ObjectTransform {
+                transform: target_after.transform,
+                scale: if scale_changed {
+                    target_after.scale
+                } else {
+                    before.scale
+                },
+            };
+            if let Some(version) = version {
+                object.check_scale(after.scale, version)?;
+            }
+            members.push(GroupMemberEdit {
+                id: object.id,
+                before,
+                after,
+            });
+        }
+        Ok(members)
+    }
+
+    /// Duplicates one live placement and its live model group as one edit.
+    #[cfg(test)]
+    pub fn duplicate_object(&mut self, id: usize, offset: Position) -> Result<CloneResult> {
+        ensure!(
+            offset.iter().all(|axis| axis.is_finite()),
+            "Object coordinates must be finite numbers"
+        );
+        ensure!(
+            self.files.object_scene.is_some() && self.object_scene.is_some(),
+            "This track has no editable forward scene"
+        );
+        let object = self.object(id).context("Object does not exist")?;
+        ensure!(
+            matches!(object.source, MeshKey::Scn(_)),
+            "Only forward scene placements can be duplicated"
+        );
+        let group = object.model_group;
+        let members: Vec<usize> = match group {
+            Some(group) => self
+                .objects
+                .iter()
+                .filter(|member| member.model_group == Some(group) && !member.deleted)
+                .map(|member| member.id)
+                .collect(),
+            None => vec![id],
+        };
+        let version = self.forward_scene_version();
+        let first_id = self.objects.len();
+        let clone_group = group.map(|_| first_id);
+        let mut clones = Vec::with_capacity(members.len());
+        for member in members {
+            let source = self.object(member).context("Object does not exist")?;
+            ensure!(
+                matches!(source.source, MeshKey::Scn(_)),
+                "Only forward scene placements can be duplicated"
+            );
+            let clone = source.duplicate_placement(first_id + clones.len(), offset);
+            ensure!(
+                clone.transform.position.iter().all(|axis| axis.is_finite()),
+                "Object coordinates must be finite numbers"
+            );
+            clone.check_scale(clone.placement().scale, version)?;
+            clones.push(clone);
+        }
+        for clone in &mut clones {
+            clone.model_group = clone_group;
+        }
+        let object_ids = clones.iter().map(|clone| clone.id).collect();
+        let placements = clones
+            .iter()
+            .map(|clone| (clone.id, clone.placement()))
+            .collect();
+        self.objects.extend(clones);
+        self.commit(Edit::Clone { placements });
+        Ok(CloneResult {
+            revision: self.revision,
+            object_ids,
+            changed: true,
         })
     }
 
@@ -918,13 +1022,23 @@ impl Document {
                     self.replacements.remove(&index);
                 }
             }
-            Edit::GroupTransform {
-                ref ids,
-                before,
-                after,
-            } => {
-                for &id in ids {
-                    self.objects[id].set_placement(if forward { after } else { before });
+            Edit::GroupTransform { ref members } => {
+                for member in members {
+                    self.objects[member.id].set_placement(if forward {
+                        member.after
+                    } else {
+                        member.before
+                    });
+                }
+            }
+            #[cfg(test)]
+            Edit::Clone { ref placements } => {
+                for &(id, placement) in placements {
+                    let object = &mut self.objects[id];
+                    object.deleted = !forward;
+                    if forward {
+                        object.set_placement(placement);
+                    }
                 }
             }
             Edit::Import {
@@ -3012,6 +3126,282 @@ pub(crate) mod tests {
         assert_eq!(
             document.objects[1].placement().scale.multiplier(),
             glam::Vec3::splat(2.0)
+        );
+    }
+
+    #[test]
+    fn cloned_group_shares_assets_keeps_transforms_and_replays_identically() {
+        const FIRST: &str = "GEOM_ELEMENT 5\r\n1 2 3\r\n0 1 0 -1 0 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 61.5 61.5 61.5\r\nFirst\r\n";
+        const SECOND: &str = "GEOM_ELEMENT 5\r\n1 2 3\r\n0 1 0 -1 0 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100 50 25\r\nSecond\r\n";
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let original = format!("{SOURCE}\r\n\r\n{FIRST}{SECOND}").into_bytes();
+        let scene = write_resource(
+            &document.installation,
+            document.files.object_scene.as_deref().unwrap(),
+            &original,
+        );
+        let mut objects = Vec::new();
+        crate::objects::read_scn(&original, &mut objects).unwrap();
+        document.load_objects(objects, Some(original.clone()), Vec::new());
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+        document.selected_object_id = Some(0);
+        let originals: Vec<_> = (0..2)
+            .map(|id| {
+                let object = document.object(id).unwrap();
+                (
+                    object.id,
+                    object.source,
+                    object.placement(),
+                    object.model_group,
+                )
+            })
+            .collect();
+        let asset_count = document.assets().len();
+        let import_count = document.imports().len();
+        assert!(!document.has_unsaved_changes());
+
+        let clone = document.duplicate_object(0, [5.0, 0.0, -2.0]).unwrap();
+        assert!(clone.changed);
+        assert_eq!(clone.revision, 1);
+        assert_eq!(clone.object_ids, [2, 3]);
+        assert_eq!(document.assets().len(), asset_count);
+        assert_eq!(document.imports().len(), import_count);
+        assert_eq!(document.selected_object_id, Some(0));
+        for (index, (_, source, placement, _)) in originals.iter().enumerate() {
+            let object = document.object(clone.object_ids[index]).unwrap();
+            assert_eq!(object.source, *source);
+            assert_eq!(object.model_group, Some(2));
+            assert_eq!(
+                object.transform.position,
+                [
+                    placement.transform.position[0] + 5.0,
+                    placement.transform.position[1],
+                    placement.transform.position[2] - 2.0,
+                ]
+            );
+            assert_eq!(
+                object.transform.rotation_degrees,
+                placement.transform.rotation_degrees
+            );
+            assert_eq!(object.placement().scale, placement.scale);
+        }
+        for (id, source, placement, group) in &originals {
+            let object = document.object(*id).unwrap();
+            assert_eq!(object.source, *source);
+            assert_eq!(object.placement(), *placement);
+            assert_eq!(object.model_group, *group);
+        }
+        assert!(document.has_unsaved_changes());
+
+        assert_eq!(document.save_changes().saved, [scene.as_path()]);
+        let cloned_bytes = fs::read(&scene).unwrap();
+        let parsed = Scene::parse(std::str::from_utf8(&cloned_bytes).unwrap()).unwrap();
+        let geoms: Vec<_> = parsed
+            .elements
+            .iter()
+            .filter(|element| element.kind == ElementKind::Geom)
+            .collect();
+        assert_eq!(geoms.len(), 4);
+        for index in 0..2 {
+            assert_eq!(
+                geoms[index + 2].position,
+                [
+                    geoms[index].position[0] + 5.0,
+                    geoms[index].position[1],
+                    geoms[index].position[2] - 2.0,
+                ]
+            );
+            assert_eq!(geoms[index + 2].orientation, geoms[index].orientation);
+            assert_eq!(geoms[index + 2].params[0][7..], geoms[index].params[0][7..]);
+        }
+
+        document
+            .edit_object(2, ObjectEdit::Rotate([0.0, 90.0, 0.0]))
+            .unwrap();
+        assert_eq!(
+            document.object(2).unwrap().transform.rotation_degrees,
+            [0.0, 90.0, 0.0]
+        );
+        assert_eq!(
+            document.object(3).unwrap().transform.rotation_degrees,
+            [0.0, 90.0, 0.0]
+        );
+        assert_eq!(
+            document.object(0).unwrap().transform.rotation_degrees,
+            [0.0; 3]
+        );
+        assert_eq!(
+            document.object(3).unwrap().placement().scale,
+            originals[1].2.scale
+        );
+        document.undo();
+
+        let cloned_placements: Vec<_> = clone
+            .object_ids
+            .iter()
+            .map(|&id| document.object(id).unwrap().placement())
+            .collect();
+        document.undo();
+        assert!(document.object(2).is_none());
+        for (id, _, placement, _) in &originals {
+            assert_eq!(document.object(*id).unwrap().placement(), *placement);
+        }
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.save_changes().saved, [scene.as_path()]);
+        assert_eq!(fs::read(&scene).unwrap(), original);
+        assert!(!document.has_unsaved_changes());
+
+        document.redo();
+        for (index, &id) in clone.object_ids.iter().enumerate() {
+            let object = document.object(id).unwrap();
+            assert_eq!(object.id, id);
+            assert_eq!(object.placement(), cloned_placements[index]);
+            assert_eq!(object.model_group, Some(2));
+        }
+        for (id, _, placement, _) in &originals {
+            assert_eq!(document.object(*id).unwrap().placement(), *placement);
+        }
+        assert_eq!(document.save_changes().saved, [scene.as_path()]);
+        assert_eq!(fs::read(&scene).unwrap(), cloned_bytes);
+    }
+
+    #[test]
+    fn group_history_restores_each_members_scale_and_transform() {
+        const FIRST: &str = "GEOM_ELEMENT 5\r\n1 2 3\r\n0 1 0 -1 0 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 61.5 61.5 61.5\r\nFirst\r\n";
+        const SECOND: &str = "GEOM_ELEMENT 5\r\n1 2 3\r\n0 1 0 -1 0 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100 50 25\r\nSecond\r\n";
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let original = format!("{SOURCE}\r\n\r\n{FIRST}{SECOND}").into_bytes();
+        let mut objects = Vec::new();
+        crate::objects::read_scn(&original, &mut objects).unwrap();
+        document.load_objects(objects, Some(original), Vec::new());
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+        let originals: Vec<_> = (0..2)
+            .map(|id| document.object(id).unwrap().placement())
+            .collect();
+        assert_eq!(originals[0].scale.multiplier(), glam::Vec3::splat(0.615));
+        assert_eq!(
+            originals[1].scale.multiplier(),
+            glam::Vec3::new(1.0, 0.5, 0.25)
+        );
+
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 2.0, 3.0]))
+            .unwrap();
+        for (id, original) in originals.iter().enumerate() {
+            assert_eq!(
+                document.object(id).unwrap().transform.position,
+                [4.0, 2.0, 3.0]
+            );
+            assert_eq!(
+                document.object(id).unwrap().placement().scale,
+                original.scale
+            );
+        }
+        document.undo();
+        for (id, original) in originals.iter().enumerate() {
+            assert_eq!(document.object(id).unwrap().placement(), *original);
+        }
+        document.redo();
+        for (id, original) in originals.iter().enumerate() {
+            assert_eq!(
+                document.object(id).unwrap().transform.position,
+                [4.0, 2.0, 3.0]
+            );
+            assert_eq!(
+                document.object(id).unwrap().placement().scale,
+                original.scale
+            );
+        }
+
+        document.scale_object(0, [2.0, 2.0, 2.0]).unwrap();
+        for id in 0..originals.len() {
+            assert_eq!(
+                document.object(id).unwrap().placement().scale.multiplier(),
+                glam::Vec3::splat(2.0)
+            );
+        }
+        document.undo();
+        for (id, original) in originals.iter().enumerate() {
+            assert_eq!(
+                document.object(id).unwrap().placement().scale,
+                original.scale
+            );
+        }
+        document.redo();
+        for id in 0..originals.len() {
+            assert_eq!(
+                document.object(id).unwrap().placement().scale.multiplier(),
+                glam::Vec3::splat(2.0)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_group_clone_leaves_document_history_selection_and_dirty_state_untouched() {
+        use crate::objects::ScaleError;
+
+        const FIRST: &str = "GEOM_ELEMENT 4\r\n1 2 3\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nFirst\r\n";
+        const SECOND: &str = "GEOM_ELEMENT 4\r\n1 2 3\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nSecond\r\n";
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let original = format!("{SOURCE}\r\n\r\n{FIRST}{SECOND}").into_bytes();
+        let mut objects = Vec::new();
+        crate::objects::read_scn(&original, &mut objects).unwrap();
+        document.load_objects(objects, Some(original), Vec::new());
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+        document.selected_object_id = Some(1);
+        let scene_before = document.scene_bytes().unwrap();
+        assert!(!document.has_unsaved_changes());
+
+        for offset in [
+            [f32::NAN, 0.0, 0.0],
+            [0.0, f32::INFINITY, 0.0],
+            [0.0, 0.0, f32::NEG_INFINITY],
+        ] {
+            assert!(document.duplicate_object(0, offset).is_err());
+            assert_eq!(document.revision(), 0);
+            assert!(!document.can_undo());
+            assert!(!document.can_redo());
+            assert_eq!(document.selected_object_id, Some(1));
+            assert!(!document.has_unsaved_changes());
+            assert_eq!(document.objects.len(), 2);
+            assert_eq!(document.scene_bytes().unwrap(), scene_before);
+        }
+
+        let placement = document.objects[1].placement();
+        document.objects[1].set_placement(ObjectTransform {
+            scale: ObjectScale::from_multiplier(glam::Vec3::new(2.0, 1.0, 0.5)).unwrap(),
+            ..placement
+        });
+        let dirty = document.has_unsaved_changes();
+        let placements: Vec<_> = document
+            .objects
+            .iter()
+            .map(|object| (object.id, object.deleted, object.placement()))
+            .collect();
+        let error = document.duplicate_object(0, [0.0; 3]).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ScaleError>(),
+            Some(&ScaleError::AnisotropicUniform)
+        );
+        assert_eq!(document.revision(), 0);
+        assert!(!document.can_undo());
+        assert!(!document.can_redo());
+        assert_eq!(document.selected_object_id, Some(1));
+        assert_eq!(document.has_unsaved_changes(), dirty);
+        assert_eq!(document.objects.len(), 2);
+        assert_eq!(
+            document
+                .objects
+                .iter()
+                .map(|object| (object.id, object.deleted, object.placement()))
+                .collect::<Vec<_>>(),
+            placements
         );
     }
 

@@ -280,6 +280,49 @@ impl Object {
         self.scale = placement.scale;
     }
 
+    /// Copies this placement under a new ID with the same shared asset.
+    ///
+    /// The copy is written as a new SCN record, so it keeps the source basis
+    /// and scale without retaining or duplicating the original record bytes.
+    #[cfg(test)]
+    pub(crate) fn duplicate_placement(&self, id: usize, offset: Position) -> Self {
+        let transform = Transform {
+            position: [
+                self.transform.position[0] + offset[0],
+                self.transform.position[1] + offset[1],
+                self.transform.position[2] + offset[2],
+            ],
+            rotation_degrees: self.transform.rotation_degrees,
+        };
+        let record_name = self.created_name.clone().unwrap_or_else(|| {
+            let MeshKey::Scn(tag) = self.source else {
+                return self.name.clone();
+            };
+            let suffix = format!(" ({})", String::from_utf8_lossy(&tag.to_le_bytes()));
+            self.name
+                .strip_suffix(&suffix)
+                .unwrap_or(&self.name)
+                .to_owned()
+        });
+        Self {
+            id,
+            name: self.name.clone(),
+            source: self.source,
+            model_group: None,
+            transform,
+            deleted: false,
+            created: true,
+            created_name: Some(record_name),
+            original: ObjectTransform {
+                transform,
+                scale: self.scale,
+            },
+            basis: self.basis,
+            scale: self.scale,
+            record: None,
+        }
+    }
+
     pub(crate) fn check_scale(
         &self,
         scale: ObjectScale,
