@@ -935,6 +935,32 @@ impl Document {
         self.has_in_place_changes() || self.has_edge_changes() || self.gameplay.changed()
     }
 
+    pub(crate) fn racing_line(
+        &self,
+        direction: crate::circuit_gameplay::Direction,
+    ) -> Result<crate::circuit_gameplay::EffectiveRacingLine> {
+        use crate::circuit_gameplay::{self, EffectiveRacingLine};
+
+        if let Some(route) = self.generated_circuit()? {
+            return circuit_gameplay::read_generated_racing_line(&route, direction)
+                .map(EffectiveRacingLine::Generated);
+        }
+        circuit_gameplay::read_native_racing_line(
+            &self.installation,
+            &self.files,
+            direction,
+            self.native_slice_count(),
+        )
+        .map(EffectiveRacingLine::Native)
+    }
+
+    fn native_slice_count(&self) -> Option<usize> {
+        let bytes = nfs_formats::refpack::maybe_decompress(&self.track_geometry).ok()?;
+        let crp = nfs_formats::crp::Crp::parse(&bytes).ok()?;
+        let entry = crp.level.iter().find(|entry| entry.is_level(b"SimD"))?;
+        usize::try_from(entry.b()).ok()
+    }
+
     pub fn has_edge_changes(&self) -> bool {
         self.edges.as_ref().is_some_and(CollisionEdges::changed)
     }
