@@ -10,7 +10,7 @@ Use Rust 1.95 or later, a working Windows Rust linker toolchain, and a graphics 
 cargo run --locked
 ```
 
-Choose **Track… → Open installation…** and select the game folder containing `GameData`. The track list includes stock tracks and schema 1 packages from `CustomTracks`. The editor opens the first track in sorted order. Use **Track…** to switch tracks. **Save changes** writes camera, object, and texture edits to the opened track's own files. Use **Stage track…** for collision edge edits and verify staged exports on a separate copy.
+Choose **Track… → Open installation…** and select the game folder containing `GameData`. The track list includes stock tracks and schema 1 packages from `CustomTracks`. The editor opens the first track in sorted order. Use **Track…** to switch tracks. **Save changes** writes camera, eligible object, and texture edits to the opened track's own files. Use **Stage track…** for collision edge edits and pending object scale, duplicate, or ground snap edits, and verify staged exports on a separate copy. While any of those object edits are pending, **Save changes** rejects the entire save without writing any files.
 
 List track IDs or inspect a particular track from a terminal.
 
@@ -78,7 +78,9 @@ An edit starts when you grab a visible handle. Move at least four pixels to acti
 - **Apply rotation** sets the offset from the imported orientation, in degrees around the world X, Y, and Z axes in that order. Enter zero for all three axes to restore the imported orientation.
 - **Delete object…** removes the placement or drawable track article after confirmation. **Undo** and **Redo** apply to UI and MCP edits.
 
-The same **Save changes** button saves edits to the forward scene (`<track-id>_fstart.scn`) and track geometry (`<track-id>.crp`) along with camera edits and texture changes. New placements are appended as GEOM records in the forward scene; Undo followed by **Save changes** removes the added record. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid. A save is all-or-nothing across every changed file.
+**Save changes** can write moves, rotations, deletions, and placements created with **Add object…** to the forward scene (`<track-id>_fstart.scn`) or track geometry (`<track-id>.crp`), as applicable, along with camera and texture edits. A placement created with **Add object…** is appended as a GEOM record in the forward scene; Undo followed by **Save changes** removes the added record. Edited CRP files use the unpacked format and retain their article slots so existing indices stay valid.
+
+Use **Stage track…** when object scale, duplicate, or ground snap edits are pending. **Save changes** rejects the entire save in that case, even if other edits could otherwise be saved in place. A save is all-or-nothing across every changed file.
 
 ### Import static scenery
 
@@ -343,7 +345,7 @@ Ground snapping supports absolute Y coordinates of 256 metres or less (|Y| ≤ 2
 | `invalid_object` | `object_id` does not name a live placement. |
 | `unsupported_target` | The target is a CRP world article or a record that cannot store the requested transform. |
 | `invalid_scale` | A scale value is nonfinite or nonpositive, or the target record cannot express that anisotropy. |
-| `invalid_object_edit` | A duplicate offset or a resulting clone coordinate is not finite. |
+| `invalid_object_edit` | A position coordinate or rotation angle validated for a move, rotation, or deletion is not finite, a duplicate offset is not finite, or the offset overflows a resulting clone coordinate. |
 | `no_surface` | No collision patch lies at or below the target pivot. |
 | `no_bounds` | The affected group has no drawable bounds. |
 | `unsupported_numerical_configuration` | The request exceeds the 256 m absolute Y range or the ±100,000 m horizontal query range, or fails the stable rigid `f32` contact checks. |
