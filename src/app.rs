@@ -1,11 +1,12 @@
 use crate::{
+    asset_preview::PreviewSnapshot,
     circuit::{self, Circuit},
     collision_edges::{CollisionEdges, EffectiveEdge, MATERIALS, material_name},
     document::{Document, HistoryAction, ObjectEdit, Position},
     import::{Installation, LoadPolicy, SurfaceMaterial, SurfaceTexture, drawable_articles},
     mcp::{
-        BoundViewport, Endpoint, OpenTrackCommand, OpenTrackTarget, SharedDocument, UiCommand,
-        UiCommandKind, UiFailure, ViewportRequest,
+        AssetPreviewCommand, BoundAssetPreview, BoundViewport, Endpoint, OpenTrackCommand,
+        OpenTrackTarget, SharedDocument, UiCommand, UiCommandKind, UiFailure, ViewportRequest,
     },
     object_import::{self, Asset},
     objects::{MeshKey, Transform},
@@ -433,6 +434,7 @@ struct Editor {
     texture_previews: TexturePreviews,
     mcp: Option<Endpoint>,
     pending_viewport: Option<BoundViewport>,
+    pending_asset_preview: Option<BoundAssetPreview>,
     mcp_port: String,
     settings: Settings,
     status: String,
@@ -782,6 +784,7 @@ impl Editor {
             texture_previews: TexturePreviews::default(),
             mcp: None,
             pending_viewport: None,
+            pending_asset_preview: None,
             mcp_port,
             settings,
             status: String::new(),
@@ -883,6 +886,7 @@ impl Editor {
 
     fn open_track(&mut self, id: &str, gl: Option<&glow::Context>, confirmed: bool) {
         self.fail_pending_viewport("The track is changing");
+        self.fail_pending_asset_preview("The track is changing");
         if self.installation.is_none() {
             return;
         }
@@ -972,6 +976,61 @@ impl Editor {
     fn fail_pending_viewport(&mut self, message: &str) {
         if let Some(bound) = self.pending_viewport.take() {
             bound.deliver_failure(CaptureFailure::Unavailable(message.to_owned()));
+        }
+    }
+
+    fn queue_asset_preview(&mut self, request: AssetPreviewCommand) {
+        if self.pending_asset_preview.is_some() {
+            request.fail_busy("Another asset preview is already pending");
+            return;
+        }
+        if self.preview.is_none() {
+            request.fail_unavailable("The viewport renderer is unavailable");
+            return;
+        }
+        if let Some(bound) = request.bind(&self.document) {
+            self.pending_asset_preview = Some(bound);
+        }
+    }
+
+    fn fail_pending_asset_preview(&mut self, message: &str) {
+        if let Some(bound) = self.pending_asset_preview.take() {
+            bound.deliver_failure(viewport::IsolatedPreviewFailure::Unavailable(
+                message.to_owned(),
+            ));
+        }
+    }
+
+    fn render_asset_preview(&mut self, gl: Option<&glow::Context>) {
+        let Some(bound) = self.pending_asset_preview.take() else {
+            return;
+        };
+        if bound.is_closed() {
+            return;
+        }
+        let Some(gl) = gl else {
+            bound.deliver_failure(viewport::IsolatedPreviewFailure::Unavailable(
+                "The viewport renderer is unavailable".to_owned(),
+            ));
+            return;
+        };
+        let Some(preview) = self.preview.clone() else {
+            bound.deliver_failure(viewport::IsolatedPreviewFailure::Unavailable(
+                "The viewport renderer is unavailable".to_owned(),
+            ));
+            return;
+        };
+        let PreviewSnapshot::LibraryModel { mesh, .. } = &bound.snapshot().target else {
+            bound.deliver_failure(viewport::IsolatedPreviewFailure::Unavailable(
+                "The resolved target is not a model".to_owned(),
+            ));
+            return;
+        };
+        let mesh = *mesh;
+        let size = bound.max_dimension();
+        match preview.render_isolated(gl, mesh, size) {
+            Ok(frame) => bound.deliver_frame(frame),
+            Err(failure) => bound.deliver_failure(failure),
         }
     }
 
@@ -3573,10 +3632,20 @@ impl eframe::App for Editor {
             self.queue_viewport(request);
             ctx.request_repaint();
         }
+        if let Some(request) = self
+            .mcp
+            .as_ref()
+            .and_then(Endpoint::take_asset_preview_request)
+            && !request.is_cancelled()
+        {
+            self.queue_asset_preview(request);
+            ctx.request_repaint();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.refresh_import_meshes(frame.gl().map(Arc::as_ref));
+        self.render_asset_preview(frame.gl().map(Arc::as_ref));
         let palette = Palette::of(ui.ctx().theme());
         let compact = ui.available_width() < COMPACT_WIDTH;
         if !compact {
@@ -3629,6 +3698,7 @@ impl eframe::App for Editor {
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
         self.pending_viewport = None;
+        self.fail_pending_asset_preview("The editor is closing");
         if let (Some(preview), Some(gl)) = (&self.preview, gl) {
             preview.destroy(gl);
         }
@@ -3682,6 +3752,7 @@ mod tests {
             texture_previews: TexturePreviews::default(),
             mcp: None,
             pending_viewport: None,
+            pending_asset_preview: None,
             mcp_port: String::new(),
             settings: Settings::default(),
             status: String::new(),
