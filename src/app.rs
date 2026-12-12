@@ -204,8 +204,21 @@ struct Draft {
 }
 
 struct EdgeDraft {
+    revision: u64,
+    id: usize,
     fields: [[String; 3]; 2],
     material: Option<u8>,
+}
+
+impl EdgeDraft {
+    fn new(revision: u64, id: usize, endpoints: [Position; 2]) -> Self {
+        Self {
+            revision,
+            id,
+            fields: endpoints.map(|point| point.map(|axis| axis.to_string())),
+            material: None,
+        }
+    }
 }
 
 struct ObjectDraft {
@@ -417,7 +430,6 @@ struct Editor {
     view: View,
     draft: Option<Draft>,
     scene_tab: SceneTab,
-    selected_edge: Option<usize>,
     edge_draft: Option<EdgeDraft>,
     edge_diagnostics_only: bool,
     edge_filter: String,
@@ -615,7 +627,6 @@ impl Editor {
 
     fn reset_after_track_open(&mut self) {
         self.draft = None;
-        self.selected_edge = None;
         self.edge_draft = None;
         self.edge_diagnostics_only = false;
         self.edge_filter.clear();
@@ -767,7 +778,6 @@ impl Editor {
             view: View::near([0.0; 3]),
             draft: None,
             scene_tab: SceneTab::Objects,
-            selected_edge: None,
             edge_draft: None,
             edge_diagnostics_only: false,
             edge_filter: String::new(),
@@ -1690,14 +1700,14 @@ impl Editor {
         }
     }
 
-    fn select_edge(&mut self, id: usize) {
-        if self.selected_edge != Some(id) {
-            self.selected_edge = Some(id);
+    fn select_edge(&mut self, document: &mut Document, id: usize) {
+        if document.selected_edge != Some(id) {
+            document.selected_edge = Some(id);
             self.edge_draft = None;
         }
     }
 
-    fn edge_list(&mut self, ui: &mut egui::Ui, document: &Document, palette: Palette) {
+    fn edge_list(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
         let Some(edges) = &document.edges else {
             ui.label("Collision edges unavailable. This track has no EDG file.");
             return;
@@ -1737,13 +1747,14 @@ impl Editor {
         if std::mem::take(&mut self.reveal_selection)
             && let Some(index) = rows
                 .iter()
-                .position(|(id, _, _, _)| Some(*id) == self.selected_edge)
+                .position(|(id, _, _, _)| Some(*id) == document.selected_edge)
         {
             scroll = reveal_scene_row(scroll, ui, index);
         }
         if rows.is_empty() {
             ui.label("No matching collision edges.");
         }
+        let mut selected = None;
         scroll.show_rows(ui, SCENE_ROW_HEIGHT, rows.len(), |ui, range| {
             for (id, edge, effective, diagnostic) in &rows[range] {
                 let response = scene_row(
@@ -1751,11 +1762,11 @@ impl Editor {
                     *id,
                     &format!("Edge #{id}"),
                     diagnostic.unwrap_or_else(|| material_name(edge.tag as u8)),
-                    self.selected_edge == Some(*id),
+                    document.selected_edge == Some(*id),
                     palette,
                 );
                 if response.clicked() {
-                    self.select_edge(*id);
+                    selected = Some(*id);
                 }
                 if response.double_clicked()
                     && let Some(position) = edge_focus(effective)
@@ -1764,6 +1775,9 @@ impl Editor {
                 }
             }
         });
+        if let Some(id) = selected {
+            self.select_edge(document, id);
+        }
     }
 
     fn inspector(&mut self, ui: &mut egui::Ui, compact: bool, palette: Palette) {
@@ -2113,13 +2127,15 @@ impl Editor {
 
     fn edge_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
         let Some(edges) = &document.edges else {
+            self.edge_draft = None;
             ui.label("Collision edges unavailable.");
             return;
         };
-        let Some((id, edge)) = self
+        let Some((id, edge)) = document
             .selected_edge
             .and_then(|id| edges.get(id).map(|edge| (id, edge)))
         else {
+            self.edge_draft = None;
             ui.label("Select an edge in the list or viewport.");
             return;
         };
@@ -2141,10 +2157,13 @@ impl Editor {
         }
         let endpoints = [edge.p1, edge.p2];
         let current_fields = endpoints.map(|point| point.map(|axis| axis.to_string()));
-        let draft = self.edge_draft.get_or_insert_with(|| EdgeDraft {
-            fields: current_fields.clone(),
-            material: None,
-        });
+        let revision = document.revision();
+        let draft = self
+            .edge_draft
+            .get_or_insert_with(|| EdgeDraft::new(revision, id, endpoints));
+        if draft.revision != revision || draft.id != id {
+            *draft = EdgeDraft::new(revision, id, endpoints);
+        }
         ui.label(RichText::new("Endpoint 1 (XYZ)").color(palette.accent));
         coordinate_fields(ui, "edge-first", &mut draft.fields[0]);
         ui.label(RichText::new("Endpoint 2 (XYZ)").color(palette.warning));
@@ -2213,7 +2232,7 @@ impl Editor {
                 SceneTab::Edges => document
                     .edges
                     .as_ref()
-                    .and_then(|edges| edges.get(self.selected_edge?))
+                    .and_then(|edges| edges.get(document.selected_edge?))
                     .and_then(|edge| edge_focus(&EffectiveEdge::new(edge))),
             });
         ui.horizontal(|ui| {
@@ -2719,11 +2738,11 @@ impl Editor {
                     rect,
                     matrix,
                     edges,
-                    self.selected_edge,
+                    document.selected_edge,
                     pointer,
                     palette,
                 ) {
-                    self.select_edge(id);
+                    self.select_edge(document, id);
                     self.reveal_selection = true;
                     self.edge_diagnostics_only = false;
                     self.edge_filter.clear();
@@ -3735,7 +3754,6 @@ mod tests {
             view: View::near([0.0; 3]),
             draft: None,
             scene_tab: SceneTab::Objects,
-            selected_edge: None,
             edge_draft: None,
             edge_diagnostics_only: false,
             edge_filter: String::new(),
@@ -3871,6 +3889,8 @@ mod tests {
             fields: ["1".into(), "2".into(), "3".into()],
         });
         editor.edge_draft = Some(EdgeDraft {
+            revision: 0,
+            id: 0,
             fields: [
                 ["1".into(), "2".into(), "3".into()],
                 ["4".into(), "5".into(), "6".into()],
@@ -4016,6 +4036,57 @@ mod tests {
         assert!(!editor.apply_history(HistoryAction::Redo));
         assert!(editor.draft.is_some());
         assert_eq!(history_context(&editor), (Some(0), false, false));
+    }
+
+    #[test]
+    fn topology_remap_drives_the_ui_edge_selection_and_refreshes_inspector_drafts() {
+        let mut document = crate::textures::test_support::document(Path::new(""));
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for (tag, x) in [(0x10u32, 0.0f32), (0x20, 1.0), (0x30, 2.0)] {
+            edg.extend(tag.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        let mut editor = test_editor(document);
+        let mut document = editor
+            .document
+            .lock()
+            .expect("editor state")
+            .take()
+            .unwrap();
+
+        editor.select_edge(&mut document, 1);
+        assert_eq!(document.selected_edge, Some(1));
+        let ctx = egui::Context::default();
+        let palette = Palette::of(ctx.theme());
+        let inspect = |editor: &mut Editor, document: &mut Document| {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                editor.edge_inspector(ui, document, palette);
+            });
+        };
+        inspect(&mut editor, &mut document);
+        let draft = editor.edge_draft.as_mut().unwrap();
+        assert_eq!(draft.id, 1);
+        draft.fields[0][0] = "999".into();
+
+        // Deleting A remaps the selected B to ID 0. The list, viewport and
+        // inspector all read that authoritative document selection, and the
+        // stale draft is rebuilt for the remapped record.
+        document.delete_edges(&[0]).unwrap();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().get(0).unwrap().p1[0], 1.0);
+        inspect(&mut editor, &mut document);
+        let draft = editor.edge_draft.as_ref().unwrap();
+        assert_eq!(draft.id, 0);
+        assert_eq!(draft.fields[0][0], "1");
+
+        // Deleting the selected edge clears the same UI-facing selection and
+        // discards its draft.
+        document.delete_edges(&[0]).unwrap();
+        assert_eq!(document.selected_edge, None);
+        inspect(&mut editor, &mut document);
+        assert!(editor.edge_draft.is_none());
+        *editor.document.lock().expect("editor state") = Some(document);
     }
 
     #[test]
@@ -4651,7 +4722,13 @@ mod tests {
         editor.preview = Some(previous_preview.clone());
         editor.view = View::near([9.0, 8.0, 7.0]);
         fill_history_drafts(&mut editor);
-        editor.selected_edge = Some(1);
+        editor
+            .document
+            .lock()
+            .expect("editor state")
+            .as_mut()
+            .unwrap()
+            .selected_edge = Some(1);
         editor.edge_diagnostics_only = true;
         editor.edge_filter = "edge".to_owned();
         editor.texture_previews.select(Some(0));
@@ -4733,7 +4810,16 @@ mod tests {
 
         // Every editor-only draft and panel selection was reset.
         assert_history_drafts_cleared(&editor);
-        assert_eq!(editor.selected_edge, None);
+        assert_eq!(
+            editor
+                .document
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .selected_edge,
+            None
+        );
         assert!(!editor.edge_diagnostics_only);
         assert!(editor.edge_filter.is_empty());
         assert_eq!(editor.texture_previews.object, None);

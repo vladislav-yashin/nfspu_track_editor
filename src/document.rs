@@ -948,7 +948,7 @@ impl Document {
             .edges
             .as_ref()
             .context("The active track has no EDG collision records")?
-            .prepare_additions(additions)?;
+            .prepare_additions(additions, self.selected_edge)?;
         Ok(PreparedEdges {
             edit: mutation.edit,
             affected: mutation.affected,
@@ -1158,7 +1158,9 @@ impl Document {
     }
 
     /// Compares the state that the batch edit allowlist can change. Revision,
-    /// history, selection, textures, assets and imports are excluded.
+    /// history, textures, assets and imports are excluded. The dense edge
+    /// selection is included: a topology edit can change it even when the
+    /// serialized EDG bytes return to their initial value.
     fn editable_state_differs(&self, other: &Self) -> bool {
         self.cameras.len() != other.cameras.len()
             || self.camera_positions().ne(other.camera_positions())
@@ -1169,6 +1171,7 @@ impl Document {
                 .zip(&other.objects)
                 .any(|(a, b)| a.deleted != b.deleted || a.transform != b.transform)
             || Self::edges_differ(self.edges.as_ref(), other.edges.as_ref())
+            || self.selected_edge != other.selected_edge
             || self.gameplay_differs(other)
     }
 
@@ -3580,6 +3583,46 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn topology_history_restores_exact_selection_for_additions_and_deletions() {
+        use crate::collision_edges::EdgeAddition;
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        document.selected_edge = Some(0);
+
+        document
+            .add_edges(&[EdgeAddition {
+                endpoints: [[10.0, 0.0, 0.0], [11.0, 0.0, 0.0]],
+                material: 0x20,
+            }])
+            .unwrap();
+        assert_eq!(document.selected_edge, Some(0));
+        document.selected_edge = Some(3);
+        document.undo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().len(), 3);
+        document.selected_edge = Some(1);
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().len(), 4);
+
+        // Deleting B does not change A's numeric ID, but undo must still
+        // restore the selection captured by that topology edit.
+        document.selected_edge = Some(0);
+        let b = document.edges.as_ref().unwrap().get(1).unwrap();
+        document.delete_edges(&[1]).unwrap();
+        assert_eq!(document.selected_edge, Some(0));
+        document.selected_edge = Some(1);
+        document.undo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().get(1).unwrap(), b);
+        document.selected_edge = Some(1);
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().get(1).unwrap().p1[0], 2.0);
+    }
+
+    #[test]
     fn invalid_collision_topology_preserves_state_selection_and_history() {
         use crate::collision_edges::EdgeAddition;
 
@@ -3700,9 +3743,98 @@ pub(crate) mod tests {
 
         document.redo();
         assert_eq!(document.selected_edge, Some(0));
-        assert_eq!(document.edges.as_ref().unwrap().len(), 3);
+        let redone: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        assert_eq!(redone, records);
         assert_eq!(document.revision(), 3);
         assert_eq!(document.history_lengths(), (1, 0));
+    }
+
+    #[test]
+    fn collision_topology_redoes_a_second_compaction_and_clears_redo() {
+        use crate::collision_edges::{EdgeAddition, EdgeReplacement};
+        use nfs_formats::edg::EdgeSegment;
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        let initial: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        document.selected_edge = Some(1);
+
+        let mut working = document.working_state();
+        assert_eq!(working.delete_edges(&[0]).unwrap(), [0]);
+        working.finish().commit(&mut document);
+        assert_eq!(document.selected_edge, Some(0));
+        let once: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        assert_eq!(once.len(), 2);
+        assert_eq!(once[0].1.p1[0], 1.0);
+
+        // Select the survivor before the second deletion so the compound edit
+        // records a remap from ID 1 to its twice-compacted ID 0.
+        document.selected_edge = Some(1);
+        let mut working = document.working_state();
+        assert_eq!(working.delete_edges(&[0]).unwrap(), [0]);
+        working.finish().commit(&mut document);
+        assert_eq!(document.selected_edge, Some(0));
+        let twice: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        assert_eq!(twice.len(), 1);
+        assert_eq!(twice[0].0, 0);
+        assert_eq!(twice[0].1.p1[0], 2.0);
+
+        // The survivor is reachable and replaceable through the twice-compacted ID.
+        assert_eq!(document.edges.as_ref().unwrap().get(0).unwrap(), twice[0].1);
+        assert_eq!(
+            document
+                .replace_edges(&[EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x40),
+                }])
+                .unwrap(),
+            [0]
+        );
+        assert_eq!(
+            document.edges.as_ref().unwrap().get(0).unwrap().tag,
+            0x4000_0040
+        );
+
+        document.undo();
+        document.undo();
+        assert_eq!(document.selected_edge, Some(1));
+        assert_eq!(document.edges.as_ref().unwrap().get(1).unwrap().p1[0], 2.0);
+        document.undo();
+        assert_eq!(document.selected_edge, Some(1));
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            initial
+        );
+        assert_eq!(document.history_lengths(), (0, 3));
+
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            once
+        );
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            twice
+        );
+        assert!(document.can_redo());
+
+        // A new edit after the redo clears the pending replacement redo.
+        assert_eq!(
+            document
+                .add_edges(&[EdgeAddition {
+                    endpoints: [[20.0, 0.0, 0.0], [21.0, 0.0, 0.0]],
+                    material: 0x20,
+                }])
+                .unwrap(),
+            [1]
+        );
+        assert!(!document.can_redo());
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().len(), 2);
     }
 
     #[test]

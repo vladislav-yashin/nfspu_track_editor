@@ -9,8 +9,10 @@ use crate::document::Position;
 const HEADER_SIZE: usize = 4;
 const RECORD_SIZE: usize = 28;
 
-/// Matches the aggregate replacement budget and keeps dense IDs addressable by
-/// the editor's 16-bit edge references.
+/// Matches the MCP batch envelope's aggregate budget and keeps dense IDs
+/// addressable by the editor's 16-bit edge references. Used by the topology
+/// entry points that task 2.1 registers.
+#[cfg(test)]
 pub const MAX_RECORDS: usize = 65_535;
 
 pub const MATERIALS: [(u8, &str); 6] = [
@@ -49,6 +51,13 @@ impl EffectiveEdge {
             filtered: !has_direction(p1, p2),
         }
     }
+}
+
+/// Whether the collision probe can load this record as a wall: every coordinate
+/// is finite and the XZ segment has a direction. The probe rejects a surviving
+/// non-finite record, so a topology guard must not count one as usable.
+pub fn usable(edge: EdgeSegment) -> bool {
+    coords(edge).all(f32::is_finite) && has_direction(edge.p1, edge.p2)
 }
 
 /// Ordered EDG records. Every entry either references one original 28-byte
@@ -108,8 +117,9 @@ pub struct EdgeChange {
     after: EdgeSegment,
 }
 
-/// One reversible edge operation. Deletion edits also carry the transient
-/// selection before and after compaction so history replays both together.
+/// One reversible edge operation. Topology edits always carry the transient
+/// selection before and after the edit, even when the numeric IDs are
+/// unchanged, so history can replay the exact selection.
 pub struct EdgeEdit {
     changes: Vec<EdgeChange>,
     added: Vec<EdgeSegment>,
@@ -118,7 +128,8 @@ pub struct EdgeEdit {
 }
 
 impl EdgeEdit {
-    /// `None` means this edit did not change the selection.
+    /// `None` means this edit does not replay the selection. Topology edits
+    /// always return `Some`.
     pub fn selection(&self, forward: bool) -> Option<Option<usize>> {
         self.selection.as_ref().map(|selection| {
             if forward {
@@ -195,14 +206,9 @@ impl CollisionEdges {
             })
     }
 
+    /// Standalone replacement is bounded only by distinct existing IDs; the
+    /// MCP batch envelope enforces its own aggregate budget.
     pub fn prepare_replacements(&self, replacements: &[EdgeReplacement]) -> Result<EdgeMutation> {
-        ensure!(
-            replacements.len() <= MAX_RECORDS,
-            EdgeEditError {
-                edge_id: 0,
-                message: format!("At most {MAX_RECORDS} edge replacements are accepted"),
-            }
-        );
         let mut changes = Vec::new();
         let mut seen = BTreeSet::new();
         for replacement in replacements {
@@ -244,7 +250,11 @@ impl CollisionEdges {
 
     /// Becomes a production entry point once task 2.1 registers a caller.
     #[cfg(test)]
-    pub fn prepare_additions(&self, additions: &[EdgeAddition]) -> Result<EdgeMutation> {
+    pub fn prepare_additions(
+        &self,
+        additions: &[EdgeAddition],
+        selection: Option<usize>,
+    ) -> Result<EdgeMutation> {
         ensure!(
             !additions.is_empty(),
             EdgeEditError {
@@ -298,7 +308,10 @@ impl CollisionEdges {
                 changes: Vec::new(),
                 added: records,
                 deleted: Vec::new(),
-                selection: None,
+                selection: Some(EdgeSelection {
+                    before: selection,
+                    after: selection,
+                }),
             },
             affected,
             changed: true,
@@ -344,9 +357,10 @@ impl CollisionEdges {
             );
         }
         ensure!(
-            self.records.iter().enumerate().any(|(id, record)| {
-                !removed_ids.contains(&id) && !EffectiveEdge::new(record.current).filtered
-            }),
+            self.records
+                .iter()
+                .enumerate()
+                .any(|(id, record)| !removed_ids.contains(&id) && usable(record.current)),
             EdgeEditError {
                 edge_id: ids[0],
                 message: "Deleting these records would remove the last usable collision edge"
@@ -358,10 +372,6 @@ impl CollisionEdges {
             Some(id) => Some(id - removed_ids.range(..id).count()),
             None => None,
         };
-        let selection_change = (selection_after != selection).then_some(EdgeSelection {
-            before: selection,
-            after: selection_after,
-        });
         let removed = removed_ids
             .iter()
             .map(|&id| (id, self.records[id].clone()))
@@ -371,7 +381,10 @@ impl CollisionEdges {
                 changes: Vec::new(),
                 added: Vec::new(),
                 deleted: removed,
-                selection: selection_change,
+                selection: Some(EdgeSelection {
+                    before: selection,
+                    after: selection_after,
+                }),
             },
             affected: ids.to_vec(),
             changed: true,
@@ -578,10 +591,11 @@ mod tests {
         ]);
         let mut edges = CollisionEdges::parse(base).unwrap();
 
-        let add = edges.prepare_additions(&additions()).unwrap();
+        let add = edges.prepare_additions(&additions(), Some(3)).unwrap();
         assert_eq!(add.affected, [4, 5]);
         assert!(add.changed);
-        assert_eq!(add.edit.selection(true), None);
+        assert_eq!(add.edit.selection(true), Some(Some(3)));
+        assert_eq!(add.edit.selection(false), Some(Some(3)));
         edges.apply(&add.edit, true);
         assert_eq!(edges.len(), 6);
         assert_eq!(edges.get(4).unwrap().tag, 0x20);
@@ -657,10 +671,10 @@ mod tests {
 
         let mut invalid = additions();
         invalid[1].endpoints[1] = invalid[1].endpoints[0];
-        assert!(edges.prepare_additions(&invalid).is_err());
+        assert!(edges.prepare_additions(&invalid, None).is_err());
         let mut invalid = additions();
         invalid[1].material = 0x70;
-        assert!(edges.prepare_additions(&invalid).is_err());
+        assert!(edges.prepare_additions(&invalid, None).is_err());
         assert_eq!(snapshot(&edges), before);
 
         assert!(edges.prepare_deletions(&[], Some(0)).is_err());
@@ -679,7 +693,7 @@ mod tests {
     fn empty_edge_batches_and_missing_replacements_are_rejected() {
         let base = fixture(&[(0x10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0])]);
         let edges = CollisionEdges::parse(base).unwrap();
-        assert!(edges.prepare_additions(&[]).is_err());
+        assert!(edges.prepare_additions(&[], None).is_err());
         assert!(edges.prepare_deletions(&[], None).is_err());
         assert!(
             edges
@@ -702,5 +716,77 @@ mod tests {
         assert!(edges.prepare_deletions(&[0], None).is_err());
         assert!(edges.prepare_deletions(&[1], None).is_ok());
         assert!(edges.prepare_deletions(&[0, 1], None).is_err());
+    }
+
+    #[test]
+    fn non_finite_legacy_records_do_not_keep_an_edg_deletable() {
+        let base = fixture(&[
+            (0x10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            (0x20, [2.0, f32::NAN, 0.0], [3.0, f32::NAN, 0.0]),
+            (0x30, [f32::INFINITY, 0.0, 0.0], [4.0, 0.0, 0.0]),
+        ]);
+        let edges = CollisionEdges::parse(base).unwrap();
+        let finite = edges.get(0).unwrap();
+        assert!(usable(finite));
+        assert!(!usable(edges.get(1).unwrap()));
+        assert!(!usable(edges.get(2).unwrap()));
+        assert!(!usable(EdgeSegment {
+            tag: 0x10,
+            p1: [0.0, 0.0, 0.0],
+            p2: [0.0, 1.0, 0.0],
+        }));
+
+        let before = edges.serialize().unwrap();
+        assert!(edges.prepare_deletions(&[0], None).is_err());
+        assert_eq!(edges.serialize().unwrap(), before);
+        assert!(edges.prepare_deletions(&[1, 2], None).is_ok());
+    }
+
+    #[test]
+    fn standalone_replacements_are_not_limited_to_the_batch_budget() {
+        // One replacement per source record, above the aggregate batch budget.
+        // Standalone replacement historically accepted any number of unique,
+        // existing IDs, and only the MCP batch envelope enforces its own cap.
+        let count = MAX_RECORDS + 1;
+        let mut bytes = 29087u32.to_le_bytes().to_vec();
+        for index in 0..count {
+            bytes.extend(0x10u32.to_le_bytes());
+            let x = index as f32;
+            for value in [x, 0.0, 0.0, x + 1.0, 0.0, 0.0] {
+                bytes.extend(value.to_le_bytes());
+            }
+        }
+        let edges = CollisionEdges::parse(bytes).unwrap();
+        let replacements: Vec<_> = (0..count)
+            .map(|id| EdgeReplacement {
+                id,
+                endpoints: None,
+                material: Some(0x20),
+            })
+            .collect();
+        let mutation = edges.prepare_replacements(&replacements).unwrap();
+        assert!(mutation.changed);
+        assert_eq!(mutation.affected.len(), count);
+    }
+
+    #[test]
+    fn topology_edits_always_record_their_selection() {
+        let base = fixture(&[
+            (0x10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            (0x20, [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]),
+            (0x30, [4.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+        ]);
+        let edges = CollisionEdges::parse(base).unwrap();
+
+        let add = edges.prepare_additions(&additions(), Some(1)).unwrap();
+        assert_eq!(add.edit.selection(true), Some(Some(1)));
+        assert_eq!(add.edit.selection(false), Some(Some(1)));
+
+        let delete = edges.prepare_deletions(&[2], Some(1)).unwrap();
+        assert_eq!(delete.edit.selection(true), Some(Some(1)));
+        assert_eq!(delete.edit.selection(false), Some(Some(1)));
+        let delete = edges.prepare_deletions(&[0], Some(1)).unwrap();
+        assert_eq!(delete.edit.selection(true), Some(Some(0)));
+        assert_eq!(delete.edit.selection(false), Some(Some(1)));
     }
 }

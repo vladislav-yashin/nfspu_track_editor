@@ -88,12 +88,10 @@ impl Collision {
             .iter()
             .filter(|(_, edge)| !EffectiveEdge::new(*edge).filtered)
             .collect();
-        if records.iter().any(|(_, edge)| {
-            edge.p1
-                .into_iter()
-                .chain(edge.p2)
-                .any(|value| !value.is_finite())
-        }) {
+        if records
+            .iter()
+            .any(|(_, edge)| !collision_edges::usable(*edge))
+        {
             return Err(GameplayError::new(
                 "invalid_collision_data",
                 "An active EDG record has non-finite endpoints",

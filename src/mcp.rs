@@ -3396,6 +3396,59 @@ mod tests {
     }
 
     #[test]
+    fn batch_publication_guard_keeps_a_selection_only_topology_change() {
+        use crate::collision_edges::{CollisionEdges, EdgeAddition};
+
+        // The public batch envelope registers topology tools in task 2.1, so
+        // this drives the same WorkingState and `differs_from` publication
+        // guard used by `batch_edit` directly.
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for (tag, x) in [(0x10u32, 0.0f32), (0x20, 1.0), (0x30, 2.0)] {
+            edg.extend(tag.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        let original = edg.clone();
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        document.selected_edge = Some(2);
+        let survivor = document.edges.as_ref().unwrap().get(2).unwrap();
+
+        let mut working = document.working_state();
+        assert_eq!(working.delete_edges(&[2]).unwrap(), [2]);
+        assert_eq!(
+            working
+                .add_edges(&[EdgeAddition {
+                    endpoints: [survivor.p1, survivor.p2],
+                    material: survivor.tag as u8,
+                }])
+                .unwrap(),
+            [2]
+        );
+        assert!(
+            working.differs_from(&document),
+            "a cleared selection is a real batch effect even when the EDG bytes cancel"
+        );
+        working.finish().commit(&mut document);
+
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            original
+        );
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(2));
+        assert_eq!(document.selected_edge, None);
+
+        document.undo();
+        assert_eq!(document.selected_edge, Some(2));
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            original
+        );
+        document.redo();
+        assert_eq!(document.selected_edge, None);
+    }
+
+    #[test]
     fn staging_reports_large_textures_without_blocking_publication() {
         use crate::textures::test_support::{document, encode_png};
 
