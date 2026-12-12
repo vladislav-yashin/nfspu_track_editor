@@ -8,7 +8,8 @@ use nfs_assets::{
     texture::TextureImage,
     track::{ArticleMeshes, TrackAssets, TrackGeometry, render_states},
 };
-use nfs_formats::{crp::Material, scn::Scene};
+use nfs_formats::{career::parse_track_table, crp::Material, scn::Scene};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
@@ -77,9 +78,98 @@ pub fn package_track_path(id: &str, suffix: &str) -> PathBuf {
     Path::new("GameData/Track").join(format!("{id}{suffix}"))
 }
 
+/// Where an editable track comes from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackOrigin {
+    Stock,
+    TrackLoader,
+}
+
+/// One sorted track in an installation's catalogue snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct CatalogueEntry {
+    pub id: String,
+    pub name: String,
+    pub origin: TrackOrigin,
+}
+
+/// An opaque identity for one catalogue snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct CatalogueToken(String);
+
+impl CatalogueToken {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for CatalogueToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// The selected installation's editable tracks captured for one request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TrackCatalogue {
+    pub token: CatalogueToken,
+    pub entries: Vec<CatalogueEntry>,
+}
+
+impl TrackCatalogue {
+    fn build(root: &Path, tracks: &[TrackFiles]) -> Self {
+        let declared = stock_display_names(root);
+        let entries = tracks
+            .iter()
+            .map(|files| {
+                let (origin, name) = match &files.package {
+                    Some(package) => (TrackOrigin::TrackLoader, package.manifest.metadata().name),
+                    None => (
+                        TrackOrigin::Stock,
+                        declared
+                            .get(&files.id.to_ascii_lowercase())
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                crate::circuit_registration::display_name(&files.id)
+                            }),
+                    ),
+                };
+                CatalogueEntry {
+                    id: files.id.clone(),
+                    name,
+                    origin,
+                }
+            })
+            .collect::<Vec<_>>();
+        Self {
+            token: catalogue_token(root, tracks, &entries),
+            entries,
+        }
+    }
+}
+
+/// Controls whether loading a track may restore an interrupted save.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LoadPolicy {
+    recover: bool,
+}
+
+impl LoadPolicy {
+    /// Builds a policy. `recover` selects desktop save restoration; `false`
+    /// selects the read-only mode that reports a pending journal and writes nothing.
+    #[must_use]
+    pub const fn new(recover: bool) -> Self {
+        Self { recover }
+    }
+}
+
 pub struct Installation {
     pub root: PathBuf,
     pub tracks: Vec<TrackFiles>,
+    catalogue: TrackCatalogue,
 }
 
 impl Installation {
@@ -146,17 +236,115 @@ impl Installation {
             root.join(crate::enhanced_export::PACKAGE_ROOT).display()
         );
         tracks.sort_by_cached_key(|track| track.id.to_ascii_lowercase());
-        Ok(Self { root, tracks })
+        let catalogue = TrackCatalogue::build(&root, &tracks);
+        let installation = Self {
+            root,
+            tracks,
+            catalogue,
+        };
+        debug_assert!(!installation.catalogue().token.as_str().is_empty());
+        debug_assert!(
+            installation
+                .catalogue()
+                .entries
+                .iter()
+                .zip(&installation.tracks)
+                .all(|(entry, track)| {
+                    !entry.id.is_empty()
+                        && !entry.name.is_empty()
+                        && (entry.origin == TrackOrigin::TrackLoader) == track.package.is_some()
+                })
+        );
+        Ok(installation)
     }
 
     pub fn load(&self, id: &str) -> Result<Track> {
+        self.load_with(id, LoadPolicy::new(true))
+    }
+
+    /// Loads a track under the requested recovery policy.
+    pub fn load_with(&self, id: &str, policy: LoadPolicy) -> Result<Track> {
         let files = self
-            .tracks
+            .track(id)
+            .with_context(|| format!("Track {id:?} is not available in {}", self.root.display()))?;
+        Track::load(&self.root, files, policy)
+    }
+
+    /// Finds an editable track without regard to ASCII case.
+    #[must_use]
+    pub fn track(&self, id: &str) -> Option<&TrackFiles> {
+        self.tracks
             .iter()
             .find(|track| track.id.eq_ignore_ascii_case(id))
-            .with_context(|| format!("Track {id:?} is not available in {}", self.root.display()))?;
-        Track::load(&self.root, files)
     }
+
+    /// Sorted IDs, declared names and origins captured during discovery.
+    #[must_use]
+    pub fn catalogue(&self) -> &TrackCatalogue {
+        &self.catalogue
+    }
+}
+
+fn stock_display_names(root: &Path) -> HashMap<String, String> {
+    let Ok(bytes) = fs::read(root.join(crate::circuit_registration::CATALOGUE)) else {
+        return HashMap::new();
+    };
+    let Ok(records) = parse_track_table(&bytes) else {
+        return HashMap::new();
+    };
+    records
+        .into_iter()
+        .filter_map(|record| {
+            let name = record.display_name.trim();
+            (!name.is_empty()).then(|| (record.file.to_ascii_lowercase(), name.to_owned()))
+        })
+        .collect()
+}
+
+fn catalogue_token(
+    root: &Path,
+    tracks: &[TrackFiles],
+    entries: &[CatalogueEntry],
+) -> CatalogueToken {
+    fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+        for byte in bytes {
+            *hash ^= u64::from(*byte);
+            *hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    fn hash_path(hash: &mut u64, path: Option<&Path>) {
+        if let Some(path) = path {
+            hash_bytes(hash, path.to_string_lossy().as_bytes());
+        }
+        hash_bytes(hash, &[0]);
+    }
+
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    hash_bytes(&mut hash, root.to_string_lossy().as_bytes());
+    hash_bytes(&mut hash, &[0]);
+    for (track, entry) in tracks.iter().zip(entries) {
+        hash_bytes(&mut hash, entry.id.as_bytes());
+        hash_bytes(&mut hash, &[0]);
+        hash_bytes(&mut hash, entry.name.as_bytes());
+        hash_bytes(&mut hash, &[0]);
+        hash_bytes(
+            &mut hash,
+            match entry.origin {
+                TrackOrigin::Stock => b"stock",
+                TrackOrigin::TrackLoader => b"track_loader",
+            },
+        );
+        hash_bytes(&mut hash, &[0]);
+        hash_path(&mut hash, track.camera_scene.as_deref());
+        hash_path(&mut hash, track.object_scene.as_deref());
+        hash_path(&mut hash, Some(&track.geometry));
+        hash_path(&mut hash, Some(&track.fsh));
+        hash_path(&mut hash, track.edg.as_deref());
+        if let Some(package) = &track.package {
+            hash_path(&mut hash, Some(&package.directory));
+        }
+    }
+    CatalogueToken(format!("{hash:016x}"))
 }
 
 pub struct Track {
@@ -228,13 +416,20 @@ pub fn drawable_articles(track: &TrackGeometry) -> impl Iterator<Item = (MeshKey
 }
 
 impl Track {
-    fn load(root: &Path, files: &TrackFiles) -> Result<Self> {
+    fn load(root: &Path, files: &TrackFiles, policy: LoadPolicy) -> Result<Self> {
         let track_dir = root
             .join(&files.geometry)
             .parent()
             .map(Path::to_owned)
             .context("Invalid track resource path")?;
-        let recovered = crate::file_transaction::recover(root, &track_dir)?;
+        let recovered = if policy.recover {
+            crate::file_transaction::recover(root, &track_dir)?
+        } else {
+            if let Some(pending) = crate::file_transaction::pending_recovery(&track_dir)? {
+                return Err(pending.into());
+            }
+            false
+        };
         let geometry_name = files.geometry.display();
         let (camera_bytes, scene) = if let Some(relative) = &files.camera_scene {
             let path = root.join(relative);
@@ -341,6 +536,69 @@ impl Track {
 mod tests {
     use super::*;
 
+    fn stock_track(root: &Path, id: &str) {
+        let dir = root.join("GameData/Track");
+        fs::create_dir_all(&dir).unwrap();
+        for suffix in [".CRP", ".fsh", ".ENV", ".map", "_Cameras.SCN"] {
+            fs::write(dir.join(format!("{id}{suffix}")), []).unwrap();
+        }
+    }
+
+    fn package_track(root: &Path, id: &str, name: &str) {
+        let dir = root.join("CustomTracks").join(id);
+        fs::create_dir_all(&dir).unwrap();
+        let resource = |suffix| format!("{id}{suffix}");
+        let manifest = serde_json::json!({
+            "schema": 1,
+            "id": id,
+            "name": name,
+            "resources": {
+                "geometry": resource(".crp"),
+                "textures": resource(".fsh"),
+                "edges": resource(".edg"),
+                "environment": resource(".env"),
+                "map": resource(".map"),
+                "start_forward": resource("_fstart.scn"),
+                "start_backward": resource("_bstart.scn"),
+                "racing_line_forward": resource("0.lsp"),
+                "racing_line_backward": resource("1.lsp"),
+            },
+        });
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        for suffix in [
+            ".crp",
+            ".fsh",
+            ".edg",
+            ".env",
+            ".map",
+            "_fstart.scn",
+            "_bstart.scn",
+            "0.lsp",
+            "1.lsp",
+        ] {
+            fs::write(dir.join(resource(suffix)), []).unwrap();
+        }
+    }
+
+    fn stock_catalogue(root: &Path, records: &[(&str, &str)]) {
+        let mut bytes = Vec::new();
+        for (file, name) in records {
+            let mut record = vec![0; nfs_formats::career::TRACK_RECORD_SIZE];
+            record[0..4].copy_from_slice(&1u32.to_le_bytes());
+            record[8..8 + file.len()].copy_from_slice(file.as_bytes());
+            assert!(name.len() < 20);
+            record[0x30..0x30 + name.len()].copy_from_slice(name.as_bytes());
+            bytes.extend(record);
+        }
+        let path = root.join(crate::circuit_registration::CATALOGUE);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
     #[test]
     fn discovers_complete_tracks_and_preserves_resource_case() {
         let root = tempfile::tempdir().unwrap();
@@ -396,5 +654,125 @@ mod tests {
             coastal.object_scene.as_ref().unwrap().file_name().unwrap(),
             "Coastal_FStart.SCN"
         );
+    }
+
+    #[test]
+    fn catalogue_sorts_mixed_case_stock_tracks_and_uses_declared_names() {
+        let root = tempfile::tempdir().unwrap();
+        stock_track(root.path(), "Coastal");
+        stock_track(root.path(), "Castle");
+        stock_catalogue(
+            root.path(),
+            &[("castle", "Castle Keep"), ("Coastal", "Coastal Run")],
+        );
+        package_track(root.path(), "harbor", "Harbor Loop");
+
+        let installation = Installation::discover(root.path()).unwrap();
+        let catalogue = installation.catalogue();
+        assert_eq!(catalogue.token, installation.catalogue().token);
+
+        let ids: Vec<_> = catalogue
+            .entries
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(ids, ["castle", "coastal", "harbor"]);
+        assert_eq!(catalogue.entries[0].name, "Castle Keep");
+        assert_eq!(catalogue.entries[0].origin, TrackOrigin::Stock);
+        assert_eq!(catalogue.entries[1].name, "Coastal Run");
+        assert_eq!(catalogue.entries[2].name, "Harbor Loop");
+        assert_eq!(catalogue.entries[2].origin, TrackOrigin::TrackLoader);
+        assert_eq!(installation.track("CoAsTaL").unwrap().id, "coastal");
+    }
+
+    #[test]
+    fn catalogue_keeps_stock_when_a_package_conflicts_and_skips_malformed_packages() {
+        let root = tempfile::tempdir().unwrap();
+        stock_track(root.path(), "Coastal");
+        package_track(root.path(), "Coastal", "Shadow Coastal");
+        package_track(root.path(), "harbor", "Harbor Loop");
+        let broken = root.path().join("CustomTracks/broken");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join("manifest.json"), b"{").unwrap();
+
+        let installation = Installation::discover(root.path()).unwrap();
+        let catalogue = installation.catalogue();
+        assert_eq!(catalogue.entries.len(), 2);
+        assert_eq!(catalogue.entries[0].id, "coastal");
+        assert_eq!(catalogue.entries[0].origin, TrackOrigin::Stock);
+        assert_eq!(catalogue.entries[0].name, "Coastal");
+        assert_eq!(catalogue.entries[1].id, "harbor");
+        assert_eq!(catalogue.entries[1].origin, TrackOrigin::TrackLoader);
+    }
+
+    #[test]
+    fn catalogue_token_changes_when_the_snapshot_changes() {
+        let root = tempfile::tempdir().unwrap();
+        stock_track(root.path(), "Coastal");
+        let before = Installation::discover(root.path()).unwrap();
+        let before = before.catalogue().token.clone();
+        package_track(root.path(), "harbor", "Harbor Loop");
+        let after = Installation::discover(root.path()).unwrap();
+        let after = after.catalogue().token.clone();
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn discovery_requires_an_installation_with_editable_tracks() {
+        let root = tempfile::tempdir().unwrap();
+        let error = match Installation::discover(root.path()) {
+            Ok(_) => panic!("an empty folder must not produce an installation"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("No editable tracks"));
+    }
+
+    #[test]
+    fn read_only_load_preserves_a_pending_recovery_journal() {
+        let root = tempfile::tempdir().unwrap();
+        stock_track(root.path(), "Coastal");
+        let track_dir = root.path().join("GameData/Track");
+        let geometry = track_dir.join("Coastal.CRP");
+        fs::write(&geometry, b"partial publish").unwrap();
+        let staging = track_dir.join(".track-editor-save-test");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("backup-0"), b"previous complete").unwrap();
+        fs::write(
+            staging.join("journal.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "entries": [{
+                    "target": "GameData/Track/Coastal.CRP",
+                    "backup": "backup-0",
+                }],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let abandoned = track_dir.join(".track-editor-save-abandoned");
+        fs::create_dir_all(&abandoned).unwrap();
+
+        let installation = Installation::discover(root.path()).unwrap();
+        let error = match installation.load_with("CoAsTaL", LoadPolicy::new(false)) {
+            Ok(_) => panic!("a pending journal must refuse a read-only load"),
+            Err(error) => error,
+        };
+        let pending = error
+            .downcast_ref::<crate::file_transaction::RecoveryPending>()
+            .expect("read-only loading reports pending recovery");
+        assert!(
+            pending
+                .journal
+                .ends_with("GameData/Track/.track-editor-save-test/journal.json")
+        );
+        assert_eq!(fs::read(&geometry).unwrap(), b"partial publish");
+        assert!(staging.join("journal.json").is_file());
+        assert!(staging.join("backup-0").is_file());
+        assert!(abandoned.is_dir());
+
+        assert!(installation.load("coastal").is_err());
+        assert_eq!(fs::read(&geometry).unwrap(), b"previous complete");
+        assert!(!staging.exists());
+        assert!(!abandoned.exists());
     }
 }

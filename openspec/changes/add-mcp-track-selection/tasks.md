@@ -2,7 +2,7 @@
 
 ## 1. Implementation and focused checks
 
-- [ ] 1.1 Expose a catalogue snapshot and a read-only load policy. Test mixed-case stock IDs, declared names, conflicts, no installation and a pending recovery journal against temporary fixtures.
+- [x] 1.1 Expose a catalogue snapshot and a read-only load policy. Test mixed-case stock IDs, declared names, conflicts, no installation and a pending recovery journal against temporary fixtures.
 - [ ] 1.2 Wire both schemas to the UI command bridge and share desktop preview commit and reset logic. Test stale requests, dirty edits, busy sessions, cancellation and failed GL preparation.
 - [ ] 1.3 Document the request sequence and automate context, history, stale ID and source hash checks.
 
