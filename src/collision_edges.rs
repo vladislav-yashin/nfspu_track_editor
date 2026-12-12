@@ -2,16 +2,16 @@ use anyhow::{Context, Result, ensure};
 use glam::Vec2;
 use nfs_formats::edg::{EdgeFile, EdgeSegment};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt, fs,
-    path::Path,
-};
+use std::{collections::BTreeSet, fmt, fs, path::Path};
 
 use crate::document::Position;
 
 const HEADER_SIZE: usize = 4;
 const RECORD_SIZE: usize = 28;
+
+/// Matches the aggregate replacement budget and keeps dense IDs addressable by
+/// the editor's 16-bit edge references.
+pub const MAX_RECORDS: usize = 65_535;
 
 pub const MATERIALS: [(u8, &str); 6] = [
     (0x10, "Metal"),
@@ -51,11 +51,22 @@ impl EffectiveEdge {
     }
 }
 
+/// Ordered EDG records. Every entry either references one original 28-byte
+/// record or owns an appended record, and the entry's current value carries
+/// replacement edits. IDs are dense positions and are only valid for the
+/// current document revision.
 #[derive(Clone)]
 pub struct CollisionEdges {
     bytes: Vec<u8>,
     source: EdgeFile,
-    edits: BTreeMap<usize, EdgeSegment>,
+    records: Vec<EdgeRecord>,
+}
+
+#[derive(Clone)]
+struct EdgeRecord {
+    /// Index of the original 28-byte record, or `None` for an appended record.
+    origin: Option<usize>,
+    current: EdgeSegment,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -65,6 +76,16 @@ pub struct EdgeReplacement {
     pub id: usize,
     pub endpoints: Option<[Position; 2]>,
     pub material: Option<u8>,
+}
+
+/// Appended records become available once task 2.1 registers a caller.
+#[cfg(test)]
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+pub struct EdgeAddition {
+    pub endpoints: [Position; 2],
+    pub material: u8,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,6 +108,41 @@ pub struct EdgeChange {
     after: EdgeSegment,
 }
 
+/// One reversible edge operation. Deletion edits also carry the transient
+/// selection before and after compaction so history replays both together.
+pub struct EdgeEdit {
+    changes: Vec<EdgeChange>,
+    added: Vec<EdgeSegment>,
+    deleted: Vec<(usize, EdgeRecord)>,
+    selection: Option<EdgeSelection>,
+}
+
+impl EdgeEdit {
+    /// `None` means this edit did not change the selection.
+    pub fn selection(&self, forward: bool) -> Option<Option<usize>> {
+        self.selection.as_ref().map(|selection| {
+            if forward {
+                selection.after
+            } else {
+                selection.before
+            }
+        })
+    }
+}
+
+struct EdgeSelection {
+    before: Option<usize>,
+    after: Option<usize>,
+}
+
+/// A validated edge edit and the IDs affected in the snapshot it was prepared
+/// against. Nothing has been mutated yet.
+pub struct EdgeMutation {
+    pub(crate) edit: EdgeEdit,
+    pub affected: Vec<usize>,
+    pub changed: bool,
+}
+
 impl CollisionEdges {
     pub fn load(root: &Path, relative: Option<&Path>) -> Result<Option<Self>> {
         relative
@@ -99,45 +155,54 @@ impl CollisionEdges {
 
     pub fn parse(bytes: Vec<u8>) -> Result<Self> {
         let source = EdgeFile::parse(&bytes)?;
+        let records = source
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(index, edge)| EdgeRecord {
+                origin: Some(index),
+                current: *edge,
+            })
+            .collect();
         Ok(Self {
             bytes,
             source,
-            edits: BTreeMap::new(),
+            records,
         })
     }
 
     pub fn get(&self, id: usize) -> Option<EdgeSegment> {
-        self.edits
-            .get(&id)
-            .or_else(|| self.source.segments.get(id))
-            .copied()
+        self.records.get(id).map(|record| record.current)
     }
 
     pub fn len(&self) -> usize {
-        self.source.segments.len()
+        self.records.len()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (usize, EdgeSegment)> + '_ {
-        self.source
-            .segments
+        self.records
             .iter()
             .enumerate()
-            .map(|(id, source)| (id, self.edits.get(&id).copied().unwrap_or(*source)))
+            .map(|(id, record)| (id, record.current))
     }
 
     pub fn changed(&self) -> bool {
-        !self.edits.is_empty()
+        self.records.len() != self.source.segments.len()
+            || self.records.iter().any(|record| {
+                record
+                    .origin
+                    .is_none_or(|index| !record_eq(record.current, self.source.segments[index]))
+            })
     }
 
-    fn set(&mut self, id: usize, edge: EdgeSegment) {
-        if record_eq(edge, self.source.segments[id]) {
-            self.edits.remove(&id);
-        } else {
-            self.edits.insert(id, edge);
-        }
-    }
-
-    pub fn prepare_many(&self, replacements: &[EdgeReplacement]) -> Result<Vec<EdgeChange>> {
+    pub fn prepare_replacements(&self, replacements: &[EdgeReplacement]) -> Result<EdgeMutation> {
+        ensure!(
+            replacements.len() <= MAX_RECORDS,
+            EdgeEditError {
+                edge_id: 0,
+                message: format!("At most {MAX_RECORDS} edge replacements are accepted"),
+            }
+        );
         let mut changes = Vec::new();
         let mut seen = BTreeSet::new();
         for replacement in replacements {
@@ -163,28 +228,226 @@ impl CollisionEdges {
                 changes.push(EdgeChange { id, before, after });
             }
         }
-        Ok(changes)
+        let affected = changes.iter().map(|change| change.id).collect();
+        let changed = !changes.is_empty();
+        Ok(EdgeMutation {
+            edit: EdgeEdit {
+                changes,
+                added: Vec::new(),
+                deleted: Vec::new(),
+                selection: None,
+            },
+            affected,
+            changed,
+        })
     }
 
-    pub fn set_many(&mut self, changes: &[EdgeChange], forward: bool) {
-        for change in changes {
+    /// Becomes a production entry point once task 2.1 registers a caller.
+    #[cfg(test)]
+    pub fn prepare_additions(&self, additions: &[EdgeAddition]) -> Result<EdgeMutation> {
+        ensure!(
+            !additions.is_empty(),
+            EdgeEditError {
+                edge_id: 0,
+                message: "At least one edge is required".into(),
+            }
+        );
+        ensure!(
+            additions.len() <= MAX_RECORDS,
+            EdgeEditError {
+                edge_id: 0,
+                message: format!("At most {MAX_RECORDS} edges are accepted"),
+            }
+        );
+        ensure!(
+            self.records.len().saturating_add(additions.len()) <= MAX_RECORDS,
+            EdgeEditError {
+                edge_id: 0,
+                message: format!("An EDG cannot exceed {MAX_RECORDS} records"),
+            }
+        );
+        let base = self.records.len();
+        let mut records = Vec::with_capacity(additions.len());
+        for (offset, addition) in additions.iter().enumerate() {
+            let id = base + offset;
+            validate_endpoints(addition.endpoints[0], addition.endpoints[1]).map_err(|error| {
+                EdgeEditError {
+                    edge_id: id,
+                    message: error.to_string(),
+                }
+            })?;
+            ensure!(
+                MATERIALS
+                    .iter()
+                    .any(|&(value, _)| value == addition.material),
+                EdgeEditError {
+                    edge_id: id,
+                    message: "Unknown wall material".into(),
+                }
+            );
+            // New records use only the material dword; upper bytes stay zero.
+            records.push(EdgeSegment {
+                tag: u32::from(addition.material),
+                p1: addition.endpoints[0],
+                p2: addition.endpoints[1],
+            });
+        }
+        let affected = (base..base + records.len()).collect();
+        Ok(EdgeMutation {
+            edit: EdgeEdit {
+                changes: Vec::new(),
+                added: records,
+                deleted: Vec::new(),
+                selection: None,
+            },
+            affected,
+            changed: true,
+        })
+    }
+
+    /// Becomes a production entry point once task 2.1 registers a caller.
+    #[cfg(test)]
+    pub fn prepare_deletions(
+        &self,
+        ids: &[usize],
+        selection: Option<usize>,
+    ) -> Result<EdgeMutation> {
+        ensure!(
+            !ids.is_empty(),
+            EdgeEditError {
+                edge_id: 0,
+                message: "At least one edge ID is required".into(),
+            }
+        );
+        ensure!(
+            ids.len() <= MAX_RECORDS,
+            EdgeEditError {
+                edge_id: 0,
+                message: format!("At most {MAX_RECORDS} edge IDs are accepted"),
+            }
+        );
+        let mut removed_ids = BTreeSet::new();
+        for &id in ids {
+            ensure!(
+                removed_ids.insert(id),
+                EdgeEditError {
+                    edge_id: id,
+                    message: "Duplicate deletion ID".into(),
+                }
+            );
+            ensure!(
+                id < self.records.len(),
+                EdgeEditError {
+                    edge_id: id,
+                    message: "Edge does not exist".into(),
+                }
+            );
+        }
+        ensure!(
+            self.records.iter().enumerate().any(|(id, record)| {
+                !removed_ids.contains(&id) && !EffectiveEdge::new(record.current).filtered
+            }),
+            EdgeEditError {
+                edge_id: ids[0],
+                message: "Deleting these records would remove the last usable collision edge"
+                    .into(),
+            }
+        );
+        let selection_after = match selection {
+            Some(id) if id >= self.records.len() || removed_ids.contains(&id) => None,
+            Some(id) => Some(id - removed_ids.range(..id).count()),
+            None => None,
+        };
+        let selection_change = (selection_after != selection).then_some(EdgeSelection {
+            before: selection,
+            after: selection_after,
+        });
+        let removed = removed_ids
+            .iter()
+            .map(|&id| (id, self.records[id].clone()))
+            .collect();
+        Ok(EdgeMutation {
+            edit: EdgeEdit {
+                changes: Vec::new(),
+                added: Vec::new(),
+                deleted: removed,
+                selection: selection_change,
+            },
+            affected: ids.to_vec(),
+            changed: true,
+        })
+    }
+
+    pub fn apply(&mut self, edit: &EdgeEdit, forward: bool) {
+        for change in &edit.changes {
             self.set(
                 change.id,
                 if forward { change.after } else { change.before },
             );
         }
+        if !edit.added.is_empty() {
+            if forward {
+                self.records
+                    .extend(edit.added.iter().map(|edge| EdgeRecord {
+                        origin: None,
+                        current: *edge,
+                    }));
+            } else {
+                self.records.truncate(self.records.len() - edit.added.len());
+            }
+        }
+        if !edit.deleted.is_empty() {
+            if forward {
+                for (index, _) in edit.deleted.iter().rev() {
+                    self.records.remove(*index);
+                }
+            } else {
+                for (index, record) in &edit.deleted {
+                    self.records.insert(*index, record.clone());
+                }
+            }
+        }
+    }
+
+    fn set(&mut self, id: usize, edge: EdgeSegment) {
+        self.records[id].current = edge;
     }
 
     pub fn serialize(&self) -> Result<Vec<u8>> {
-        let mut bytes = self.bytes.clone();
-        for (&id, edge) in &self.edits {
-            let source = self.source.segments[id];
-            let offset = HEADER_SIZE + id * RECORD_SIZE;
-            bytes[offset] = edge.tag as u8;
-            for (axis, (new, old)) in coords(*edge).zip(coords(source)).enumerate() {
-                if new.to_bits() != old.to_bits() {
-                    let start = offset + 4 + axis * 4;
-                    bytes[start..start + 4].copy_from_slice(&new.to_le_bytes());
+        let mut bytes = Vec::with_capacity(HEADER_SIZE + self.len() * RECORD_SIZE);
+        bytes.extend_from_slice(&self.bytes[..HEADER_SIZE]);
+        for record in &self.records {
+            match record.origin {
+                Some(index) => {
+                    let start = HEADER_SIZE + index * RECORD_SIZE;
+                    let raw = &self.bytes[start..start + RECORD_SIZE];
+                    let source = self.source.segments[index];
+                    if record_eq(record.current, source) {
+                        bytes.extend_from_slice(raw);
+                    } else {
+                        // Patch only explicit field edits so every other source
+                        // byte survives unchanged.
+                        let mut patched = [0u8; RECORD_SIZE];
+                        patched.copy_from_slice(raw);
+                        if record.current.tag != source.tag {
+                            patched[..4].copy_from_slice(&record.current.tag.to_le_bytes());
+                        }
+                        for (axis, (new, old)) in
+                            coords(record.current).zip(coords(source)).enumerate()
+                        {
+                            if new.to_bits() != old.to_bits() {
+                                let offset = 4 + axis * 4;
+                                patched[offset..offset + 4].copy_from_slice(&new.to_le_bytes());
+                            }
+                        }
+                        bytes.extend_from_slice(&patched);
+                    }
+                }
+                None => {
+                    bytes.extend_from_slice(&record.current.tag.to_le_bytes());
+                    for value in coords(record.current) {
+                        bytes.extend_from_slice(&value.to_le_bytes());
+                    }
                 }
             }
         }
@@ -271,4 +534,173 @@ fn exceeds_extent(p1: Position, p2: Position) -> bool {
 fn has_direction(p1: Position, p2: Position) -> bool {
     // WallSet::build in the pinned OpenUnleashed revision.
     xz_delta(p1, p2).length_squared() > 1e-6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(records: &[(u32, [f32; 3], [f32; 3])]) -> Vec<u8> {
+        let mut bytes = 29087u32.to_le_bytes().to_vec();
+        for &(tag, p1, p2) in records {
+            bytes.extend(tag.to_le_bytes());
+            for value in p1.into_iter().chain(p2) {
+                bytes.extend(value.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    fn additions() -> Vec<EdgeAddition> {
+        vec![
+            EdgeAddition {
+                endpoints: [[10.0, 0.0, 0.0], [11.0, 0.0, 0.0]],
+                material: 0x20,
+            },
+            EdgeAddition {
+                endpoints: [[12.0, 0.0, 0.0], [13.0, 0.0, 0.0]],
+                material: 0x30,
+            },
+        ]
+    }
+
+    fn snapshot(edges: &CollisionEdges) -> Vec<(usize, EdgeSegment)> {
+        edges.iter().collect()
+    }
+
+    #[test]
+    fn ordered_records_support_add_replace_delete_and_remapped_selection() {
+        let base = fixture(&[
+            (0x4000_0010, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            (0x4000_0010, [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]),
+            (0x4000_0010, [4.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+            (0x4000_0010, [6.0, 0.0, 0.0], [7.0, 0.0, 0.0]),
+        ]);
+        let mut edges = CollisionEdges::parse(base).unwrap();
+
+        let add = edges.prepare_additions(&additions()).unwrap();
+        assert_eq!(add.affected, [4, 5]);
+        assert!(add.changed);
+        assert_eq!(add.edit.selection(true), None);
+        edges.apply(&add.edit, true);
+        assert_eq!(edges.len(), 6);
+        assert_eq!(edges.get(4).unwrap().tag, 0x20);
+        assert_eq!(edges.get(5).unwrap().tag, 0x30);
+        assert_eq!(edges.get(4).unwrap().p1, [10.0, 0.0, 0.0]);
+
+        let replace = edges
+            .prepare_replacements(&[EdgeReplacement {
+                id: 4,
+                endpoints: None,
+                material: Some(0x40),
+            }])
+            .unwrap();
+        assert_eq!(replace.affected, [4]);
+        assert!(replace.changed);
+        assert_eq!(replace.edit.selection(true), None);
+        edges.apply(&replace.edit, true);
+        assert_eq!(edges.get(4).unwrap().tag, 0x40);
+
+        let delete = edges.prepare_deletions(&[0, 2], Some(3)).unwrap();
+        assert_eq!(delete.affected, [0, 2]);
+        assert!(delete.changed);
+        assert_eq!(delete.edit.selection(true), Some(Some(1)));
+        edges.apply(&delete.edit, true);
+        let compacted = snapshot(&edges);
+        assert_eq!(
+            compacted.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(compacted[0].1.p1, [2.0, 0.0, 0.0]);
+        assert_eq!(compacted[1].1.p1, [6.0, 0.0, 0.0]);
+        // The replaced appended record keeps its value and moves to the new ID.
+        assert_eq!(compacted[2].1.tag, 0x40);
+        assert_eq!(compacted[2].1.p1, [10.0, 0.0, 0.0]);
+
+        edges.apply(&delete.edit, false);
+        assert_eq!(snapshot(&edges).len(), 6);
+        assert_eq!(delete.edit.selection(false), Some(Some(3)));
+        edges.apply(&replace.edit, false);
+        assert_eq!(edges.get(4).unwrap().tag, 0x20);
+        edges.apply(&add.edit, false);
+        assert_eq!(snapshot(&edges).len(), 4);
+        assert!(!edges.changed());
+    }
+
+    #[test]
+    fn deleting_the_selected_edge_clears_and_restores_it() {
+        let base = fixture(&[
+            (0x10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            (0x20, [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]),
+            (0x30, [4.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+        ]);
+        let mut edges = CollisionEdges::parse(base).unwrap();
+        let delete = edges.prepare_deletions(&[1], Some(1)).unwrap();
+        assert_eq!(delete.edit.selection(true), Some(None));
+        edges.apply(&delete.edit, true);
+        assert_eq!(edges.len(), 2);
+        edges.apply(&delete.edit, false);
+        assert_eq!(delete.edit.selection(false), Some(Some(1)));
+        assert_eq!(edges.len(), 3);
+        assert_eq!(edges.get(1).unwrap().tag, 0x20);
+    }
+
+    #[test]
+    fn invalid_topology_batches_leave_records_unchanged() {
+        let base = fixture(&[
+            (0x10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            (0x20, [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]),
+            (0x30, [4.0, 0.0, 0.0], [4.0, 0.0, 0.0]),
+        ]);
+        let edges = CollisionEdges::parse(base).unwrap();
+        let before = snapshot(&edges);
+
+        let mut invalid = additions();
+        invalid[1].endpoints[1] = invalid[1].endpoints[0];
+        assert!(edges.prepare_additions(&invalid).is_err());
+        let mut invalid = additions();
+        invalid[1].material = 0x70;
+        assert!(edges.prepare_additions(&invalid).is_err());
+        assert_eq!(snapshot(&edges), before);
+
+        assert!(edges.prepare_deletions(&[], Some(0)).is_err());
+        assert!(edges.prepare_deletions(&[0, 99], Some(0)).is_err());
+        assert!(edges.prepare_deletions(&[0, 0], Some(0)).is_err());
+        assert_eq!(snapshot(&edges), before);
+
+        // Only two records are usable; deleting both would leave none.
+        assert!(edges.prepare_deletions(&[0, 1], Some(0)).is_err());
+        // The filtered record can be deleted while a usable record remains.
+        assert!(edges.prepare_deletions(&[2], Some(2)).is_ok());
+        assert_eq!(snapshot(&edges), before);
+    }
+
+    #[test]
+    fn empty_edge_batches_and_missing_replacements_are_rejected() {
+        let base = fixture(&[(0x10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0])]);
+        let edges = CollisionEdges::parse(base).unwrap();
+        assert!(edges.prepare_additions(&[]).is_err());
+        assert!(edges.prepare_deletions(&[], None).is_err());
+        assert!(
+            edges
+                .prepare_replacements(&[EdgeReplacement {
+                    id: 1,
+                    endpoints: None,
+                    material: Some(0x20),
+                }])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn only_usable_records_keep_an_edg_deletable() {
+        let base = fixture(&[
+            (0x10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            (0x20, [2.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+        ]);
+        let edges = CollisionEdges::parse(base).unwrap();
+        assert!(edges.prepare_deletions(&[0], None).is_err());
+        assert!(edges.prepare_deletions(&[1], None).is_ok());
+        assert!(edges.prepare_deletions(&[0, 1], None).is_err());
+    }
 }

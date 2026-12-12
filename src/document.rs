@@ -47,7 +47,7 @@ struct Move {
 
 enum Edit {
     Camera(Move),
-    Edges(Vec<collision_edges::EdgeChange>),
+    Edges(collision_edges::EdgeEdit),
     Compound(Vec<Edit>),
     Gameplay {
         before: Arc<gameplay::GameplayEdits>,
@@ -131,8 +131,9 @@ struct PreparedObjectEdit {
 }
 
 struct PreparedEdges {
-    changes: Vec<collision_edges::EdgeChange>,
+    edit: collision_edges::EdgeEdit,
     affected: Vec<usize>,
+    changed: bool,
 }
 
 #[derive(Serialize)]
@@ -147,6 +148,10 @@ pub struct Document {
     revision: u64,
     pub selected: Option<usize>,
     pub selected_object_id: Option<usize>,
+    /// Dense edge selection. It is transient editor state, but topology edits
+    /// record its before and after values so undo and redo remap it together
+    /// with the records.
+    pub selected_edge: Option<usize>,
     objects_mode: bool,
     pub cameras: Vec<Camera>,
     undo: Vec<Edit>,
@@ -311,6 +316,7 @@ impl Document {
             revision: 0,
             selected: None,
             selected_object_id: None,
+            selected_edge: None,
             objects_mode: true,
             cameras,
             undo: Vec::new(),
@@ -373,6 +379,7 @@ impl Document {
                 revision: self.revision,
                 selected: self.selected,
                 selected_object_id: self.selected_object_id,
+                selected_edge: self.selected_edge,
                 objects_mode: self.objects_mode,
                 cameras: self.cameras.clone(),
                 undo: Vec::new(),
@@ -892,9 +899,27 @@ impl Document {
     ) -> Result<Vec<usize>> {
         let prepared = self.prepare_edge_replacements(replacements)?;
         let affected = prepared.affected;
-        if !prepared.changes.is_empty() {
-            self.commit(Edit::Edges(prepared.changes));
+        if prepared.changed {
+            self.commit(Edit::Edges(prepared.edit));
         }
+        Ok(affected)
+    }
+
+    /// Becomes a production entry point once task 2.1 registers a caller.
+    #[cfg(test)]
+    pub fn add_edges(&mut self, additions: &[collision_edges::EdgeAddition]) -> Result<Vec<usize>> {
+        let prepared = self.prepare_edge_additions(additions)?;
+        let affected = prepared.affected;
+        self.commit(Edit::Edges(prepared.edit));
+        Ok(affected)
+    }
+
+    /// Becomes a production entry point once task 2.1 registers a caller.
+    #[cfg(test)]
+    pub fn delete_edges(&mut self, ids: &[usize]) -> Result<Vec<usize>> {
+        let prepared = self.prepare_edge_deletions(ids)?;
+        let affected = prepared.affected;
+        self.commit(Edit::Edges(prepared.edit));
         Ok(affected)
     }
 
@@ -902,13 +927,47 @@ impl Document {
         &self,
         replacements: &[collision_edges::EdgeReplacement],
     ) -> Result<PreparedEdges> {
-        let changes = self
+        let mutation = self
             .edges
             .as_ref()
             .context("The active track has no EDG collision records")?
-            .prepare_many(replacements)?;
-        let affected = changes.iter().map(|change| change.id).collect();
-        Ok(PreparedEdges { changes, affected })
+            .prepare_replacements(replacements)?;
+        Ok(PreparedEdges {
+            edit: mutation.edit,
+            affected: mutation.affected,
+            changed: mutation.changed,
+        })
+    }
+
+    #[cfg(test)]
+    fn prepare_edge_additions(
+        &self,
+        additions: &[collision_edges::EdgeAddition],
+    ) -> Result<PreparedEdges> {
+        let mutation = self
+            .edges
+            .as_ref()
+            .context("The active track has no EDG collision records")?
+            .prepare_additions(additions)?;
+        Ok(PreparedEdges {
+            edit: mutation.edit,
+            affected: mutation.affected,
+            changed: mutation.changed,
+        })
+    }
+
+    #[cfg(test)]
+    fn prepare_edge_deletions(&self, ids: &[usize]) -> Result<PreparedEdges> {
+        let mutation = self
+            .edges
+            .as_ref()
+            .context("The active track has no EDG collision records")?
+            .prepare_deletions(ids, self.selected_edge)?;
+        Ok(PreparedEdges {
+            edit: mutation.edit,
+            affected: mutation.affected,
+            changed: mutation.changed,
+        })
     }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
@@ -967,11 +1026,15 @@ impl Document {
                     }
                 }
             }
-            Edit::Edges(ref changes) => {
+            Edit::Edges(ref edit) => {
+                let selection = edit.selection(forward);
                 self.edges
                     .as_mut()
                     .expect("Edge history has an EDG")
-                    .set_many(changes, forward);
+                    .apply(edit, forward);
+                if let Some(selection) = selection {
+                    self.selected_edge = selection;
+                }
             }
             Edit::Gameplay {
                 ref before,
@@ -1922,9 +1985,30 @@ impl WorkingState {
     ) -> Result<Vec<usize>> {
         let prepared = self.document.prepare_edge_replacements(replacements)?;
         let affected = prepared.affected;
-        if !prepared.changes.is_empty() {
-            self.apply(Edit::Edges(prepared.changes));
+        if prepared.changed {
+            self.apply(Edit::Edges(prepared.edit));
         }
+        Ok(affected)
+    }
+
+    /// Becomes a production entry point once task 2.1 registers a caller.
+    #[cfg(test)]
+    pub(crate) fn add_edges(
+        &mut self,
+        additions: &[collision_edges::EdgeAddition],
+    ) -> Result<Vec<usize>> {
+        let prepared = self.document.prepare_edge_additions(additions)?;
+        let affected = prepared.affected;
+        self.apply(Edit::Edges(prepared.edit));
+        Ok(affected)
+    }
+
+    /// Becomes a production entry point once task 2.1 registers a caller.
+    #[cfg(test)]
+    pub(crate) fn delete_edges(&mut self, ids: &[usize]) -> Result<Vec<usize>> {
+        let prepared = self.document.prepare_edge_deletions(ids)?;
+        let affected = prepared.affected;
+        self.apply(Edit::Edges(prepared.edit));
         Ok(affected)
     }
 
@@ -3165,6 +3249,7 @@ pub(crate) mod tests {
         route: Option<serde_json::Value>,
         dirty: bool,
         selected: Option<usize>,
+        selected_edge: Option<usize>,
     }
 
     fn state_snapshot(document: &Document) -> StateSnapshot {
@@ -3191,6 +3276,7 @@ pub(crate) mod tests {
                 .map(|route| serde_json::to_value(route).unwrap()),
             dirty: document.has_unsaved_changes(),
             selected: document.selected,
+            selected_edge: document.selected_edge,
         }
     }
 
@@ -3402,6 +3488,221 @@ pub(crate) mod tests {
         assert_eq!(state_snapshot(&batch), state_snapshot(&standalone));
         assert_eq!(batch.revision(), 3);
         assert!(batch.can_undo() && !batch.can_redo());
+    }
+
+    #[test]
+    fn collision_topology_remaps_selection_and_replays_history() {
+        use crate::collision_edges::EdgeAddition;
+        use nfs_formats::edg::EdgeSegment;
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        document.selected_edge = Some(1);
+        let initial: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        let revision = document.revision();
+
+        let added = document
+            .add_edges(&[
+                EdgeAddition {
+                    endpoints: [[10.0, 0.0, 0.0], [11.0, 0.0, 0.0]],
+                    material: 0x20,
+                },
+                EdgeAddition {
+                    endpoints: [[12.0, 0.0, 0.0], [13.0, 0.0, 0.0]],
+                    material: 0x30,
+                },
+            ])
+            .unwrap();
+        assert_eq!(added, [3, 4]);
+        assert_eq!(document.revision(), revision + 1);
+        assert_eq!(document.selected_edge, Some(1));
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.edges.as_ref().unwrap().get(3).unwrap().tag, 0x20);
+
+        let affected = document
+            .replace_edges(&[collision_edges::EdgeReplacement {
+                id: 4,
+                endpoints: None,
+                material: Some(0x40),
+            }])
+            .unwrap();
+        assert_eq!(affected, [4]);
+        assert_eq!(document.revision(), revision + 2);
+
+        let deleted = document.delete_edges(&[0, 3]).unwrap();
+        assert_eq!(deleted, [0, 3]);
+        assert_eq!(document.revision(), revision + 3);
+        assert_eq!(document.selected_edge, Some(0));
+        let compacted: Vec<(usize, EdgeSegment)> =
+            document.edges.as_ref().unwrap().iter().collect();
+        assert_eq!(
+            compacted.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(compacted[0].1.p1[0], 1.0);
+        assert_eq!(compacted[2].1.tag, 0x40);
+        assert_eq!(compacted[2].1.p1, [12.0, 0.0, 0.0]);
+
+        document.undo();
+        assert_eq!(document.selected_edge, Some(1));
+        assert_eq!(document.edges.as_ref().unwrap().len(), 5);
+        assert_eq!(document.edges.as_ref().unwrap().get(4).unwrap().tag, 0x40);
+        assert_eq!(document.edges.as_ref().unwrap().get(3).unwrap().tag, 0x20);
+        document.undo();
+        assert_eq!(document.edges.as_ref().unwrap().get(4).unwrap().tag, 0x30);
+        document.undo();
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            initial
+        );
+        assert_eq!(document.selected_edge, Some(1));
+        assert_eq!(document.revision(), revision + 6);
+        assert!(!document.has_edge_changes());
+        assert_eq!(document.history_lengths(), (0, 3));
+
+        document.redo();
+        document.redo();
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.revision(), revision + 9);
+        assert_eq!(document.edges.as_ref().unwrap().len(), 3);
+        assert_eq!(document.edges.as_ref().unwrap().get(2).unwrap().tag, 0x40);
+
+        let before_clear = document.edges.as_ref().unwrap().iter().collect::<Vec<_>>();
+        assert_eq!(document.delete_edges(&[0]).unwrap(), [0]);
+        assert_eq!(document.selected_edge, None);
+        document.undo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            before_clear
+        );
+    }
+
+    #[test]
+    fn invalid_collision_topology_preserves_state_selection_and_history() {
+        use crate::collision_edges::EdgeAddition;
+
+        fn addition() -> EdgeAddition {
+            EdgeAddition {
+                endpoints: [[10.0, 0.0, 0.0], [11.0, 0.0, 0.0]],
+                material: 0x20,
+            }
+        }
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        document.selected_edge = Some(1);
+        let initial = state_snapshot(&document);
+        let revision = document.revision();
+
+        let error = document
+            .add_edges(&[
+                addition(),
+                EdgeAddition {
+                    endpoints: [[20.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+                    material: 0x10,
+                },
+            ])
+            .unwrap_err();
+        assert!(error.to_string().contains("too close"), "{error:#}");
+        assert_eq!(state_snapshot(&document), initial);
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (0, 0));
+
+        let error = document.delete_edges(&[0, 99]).unwrap_err();
+        assert!(error.to_string().contains("does not exist"), "{error:#}");
+        assert_eq!(state_snapshot(&document), initial);
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (0, 0));
+
+        let error = document.delete_edges(&[0, 1, 2]).unwrap_err();
+        assert!(error.to_string().contains("last usable"), "{error:#}");
+        assert!(document.delete_edges(&[]).is_err());
+        assert_eq!(state_snapshot(&document), initial);
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (0, 0));
+
+        // A working batch keeps earlier prepared edits isolated when a later
+        // step is invalid, and the document still sees none of them.
+        let mut working = document.working_state();
+        assert_eq!(working.add_edges(&[addition()]).unwrap(), [3]);
+        assert_eq!(
+            working
+                .replace_edges(&[collision_edges::EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x50),
+                }])
+                .unwrap(),
+            [0]
+        );
+        assert!(working.delete_edges(&[0, 99]).is_err());
+        drop(working);
+        assert_eq!(state_snapshot(&document), initial);
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (0, 0));
+
+        document.edges = None;
+        let error = document.add_edges(&[addition()]).unwrap_err();
+        assert!(error.to_string().contains("no EDG"), "{error:#}");
+        let error = document.delete_edges(&[0]).unwrap_err();
+        assert!(error.to_string().contains("no EDG"), "{error:#}");
+    }
+
+    #[test]
+    fn working_state_commits_collision_topology_as_one_compound_history_entry() {
+        use crate::collision_edges::EdgeAddition;
+        use nfs_formats::edg::EdgeSegment;
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        document.selected_edge = Some(1);
+        let initial = state_snapshot(&document);
+
+        let mut working = document.working_state();
+        assert_eq!(
+            working
+                .add_edges(&[EdgeAddition {
+                    endpoints: [[10.0, 0.0, 0.0], [11.0, 0.0, 0.0]],
+                    material: 0x30,
+                }])
+                .unwrap(),
+            [3]
+        );
+        assert_eq!(
+            working
+                .replace_edges(&[collision_edges::EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x50),
+                }])
+                .unwrap(),
+            [0]
+        );
+        assert_eq!(working.delete_edges(&[0]).unwrap(), [0]);
+        working.finish().commit(&mut document);
+
+        assert_eq!(document.revision(), 1);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(3));
+        assert_eq!(document.selected_edge, Some(0));
+        let records: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].1.p1[0], 1.0);
+        assert_eq!(records[2].1.tag, 0x30);
+        assert!(document.has_edge_changes());
+
+        document.undo();
+        assert_eq!(state_snapshot(&document), initial);
+        assert_eq!(document.revision(), 2);
+        assert_eq!(document.history_lengths(), (0, 1));
+
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().len(), 3);
+        assert_eq!(document.revision(), 3);
+        assert_eq!(document.history_lengths(), (1, 0));
     }
 
     #[test]
