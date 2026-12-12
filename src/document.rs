@@ -3852,6 +3852,499 @@ pub(crate) mod tests {
         assert_eq!(document.edges.as_ref().unwrap().len(), 2);
     }
 
+    /// Build a synthetic generated circuit whose road, textures, start scenes
+    /// and racing lines pass the staging preflight. The source EDG keeps a
+    /// custom opaque header and legacy tag bytes so byte preservation is
+    /// observable. Sections in `gap_sections` are declared as intentional right
+    /// barrier gaps after the source EDG is generated, leaving manual records
+    /// that staging must keep.
+    fn collision_topology_staging_fixture(root: &Path, gap_sections: &[usize]) -> Document {
+        use crate::{
+            circuit::{self, Circuit},
+            collision_edges::CollisionEdges,
+            textures::test_support::archive,
+        };
+
+        const CAMERAS: &str = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nTopology camera\n";
+
+        let id = "coastal";
+        let mut document = coastal_fixture(root, &[0; nfs_formats::career::TRACK_RECORD_SIZE]);
+        let marker = root.join(circuit::marker(id));
+        let mut route: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        let slices = serde_json::from_value::<Circuit>(route.clone())
+            .unwrap()
+            .slices()
+            .unwrap();
+        route["start_position"] = serde_json::json!(slices[0].center.to_array());
+        // Prepare the source EDG before declaring gaps: the file therefore
+        // holds manual walls on sections that the route later declares open.
+        let mut route_source = route.clone();
+        route_source["right_barrier_gaps"] = serde_json::json!([]);
+        let source: Circuit = serde_json::from_value(route_source).unwrap();
+        let prepared = source.prepare_gameplay().unwrap();
+        route["right_barrier_gaps"] = serde_json::json!(
+            gap_sections
+                .iter()
+                .map(|&section| serde_json::json!({
+                    "first_section": section,
+                    "end_section": section + 1,
+                }))
+                .collect::<Vec<_>>()
+        );
+        let circuit: Circuit = serde_json::from_value(route).unwrap();
+
+        let mut edg = prepared.edges;
+        let header = 0xfeed_face_u32;
+        edg[..4].copy_from_slice(&header.to_le_bytes());
+        for index in 0..(edg.len() - 4) / 28 {
+            let start = 4 + index * 28;
+            let material = u32::from(edg[start]);
+            let high = 0x10 + (index as u32 % 0x60);
+            let tag = (high << 8) | material;
+            edg[start..start + 4].copy_from_slice(&tag.to_le_bytes());
+        }
+
+        write_resource(
+            &document.installation,
+            &document.files.geometry,
+            &document.track_geometry,
+        );
+        write_resource(&document.installation, &document.files.fsh, &archive());
+        write_resource(
+            &document.installation,
+            &document.files.geometry.with_extension("env"),
+            &archive(),
+        );
+        write_resource(
+            &document.installation,
+            document.files.camera_scene.as_deref().unwrap(),
+            CAMERAS.as_bytes(),
+        );
+        write_resource(
+            &document.installation,
+            document.files.object_scene.as_deref().unwrap(),
+            &prepared.scenes[0],
+        );
+        write_resource(
+            &document.installation,
+            &PathBuf::from(format!("GameData/Track/{id}_bstart.scn")),
+            &prepared.scenes[1],
+        );
+        for (backs, line) in [false, true].into_iter().zip(&prepared.lines) {
+            write_resource(&document.installation, &circuit::line_path(id, backs), line);
+        }
+        let edg_relative = PathBuf::from(format!("GameData/Track/{id}.edg"));
+        write_resource(&document.installation, &edg_relative, &edg);
+        write_resource(
+            &document.installation,
+            &circuit::marker(id),
+            &serde_json::to_vec(&circuit).unwrap(),
+        );
+
+        document.files.edg = Some(edg_relative);
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        document
+    }
+
+    fn tree_fingerprint(root: &Path) -> BTreeMap<PathBuf, u64> {
+        use std::hash::{Hash, Hasher};
+
+        fn visit(root: &Path, directory: &Path, hashes: &mut BTreeMap<PathBuf, u64>) {
+            let mut entries: Vec<_> = fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    visit(root, &path, hashes);
+                    continue;
+                }
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                fs::read(&path).unwrap().hash(&mut hasher);
+                hashes.insert(path.strip_prefix(root).unwrap().to_owned(), hasher.finish());
+            }
+        }
+
+        let mut hashes = BTreeMap::new();
+        visit(root, root, &mut hashes);
+        hashes
+    }
+
+    fn tree_contents(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let mut entries: Vec<_> = fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    visit(root, &path, files);
+                } else {
+                    files.insert(
+                        path.strip_prefix(root).unwrap().to_owned(),
+                        fs::read(&path).unwrap(),
+                    );
+                }
+            }
+        }
+
+        let mut files = BTreeMap::new();
+        visit(root, root, &mut files);
+        files
+    }
+
+    fn edg_record(bytes: &[u8], index: usize) -> &[u8] {
+        &bytes[4 + index * 28..4 + (index + 1) * 28]
+    }
+
+    #[test]
+    fn collision_topology_stage_and_reopen_preserve_exact_bytes_and_history() {
+        use crate::{
+            collision_edges::{EdgeAddition, EdgeReplacement},
+            import::Installation,
+        };
+
+        let source = tempfile::tempdir().unwrap();
+        let staged = tempfile::tempdir().unwrap();
+        let restaged = tempfile::tempdir().unwrap();
+        let reopened_stage = tempfile::tempdir().unwrap();
+        let mut document = collision_topology_staging_fixture(source.path(), &[10, 40]);
+        // The initial fingerprint is the source state before every operation
+        // below; each operation checks it again immediately after it returns.
+        let source_hashes = tree_fingerprint(source.path());
+        let source_bytes = document.edges.as_ref().unwrap().serialize().unwrap();
+        let source_header = u32::from_le_bytes(source_bytes[..4].try_into().unwrap());
+        let source_records: Vec<_> = document
+            .edges
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|(_, edge)| edge)
+            .collect();
+        let source_count = source_records.len();
+        assert!(source_count > 80);
+        assert!(!document.has_unsaved_changes());
+
+        document.selected_edge = Some(81);
+        let additions = [
+            EdgeAddition {
+                endpoints: [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]],
+                material: 0x20,
+            },
+            EdgeAddition {
+                endpoints: [[-10.0, 0.0, 0.0], [-10.0, 0.0, 5.0]],
+                material: 0x30,
+            },
+        ];
+        assert_eq!(
+            document.add_edges(&additions).unwrap(),
+            [source_count, source_count + 1]
+        );
+        assert!(document.has_unsaved_changes());
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        // Two nonadjacent source records are removed in one edit. Both source
+        // sections are intentional gaps, so the edit itself and the package
+        // barrier remain valid.
+        assert_eq!(document.delete_edges(&[20, 80]).unwrap(), [20, 80]);
+        assert_eq!(document.selected_edge, Some(79));
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        let edited = document.edges.as_ref().unwrap().serialize().unwrap();
+        let mut expected = source_header.to_le_bytes().to_vec();
+        for id in 0..source_count {
+            if id == 20 || id == 80 {
+                continue;
+            }
+            expected.extend_from_slice(edg_record(&source_bytes, id));
+        }
+        for addition in &additions {
+            expected.extend(u32::from(addition.material).to_le_bytes());
+            expected.extend(crate::crp_export::floats(
+                addition.endpoints.into_iter().flatten(),
+            ));
+        }
+        assert_eq!(edited, expected);
+
+        let first = document.stage_track(staged.path()).unwrap();
+        assert_eq!(
+            fs::read(first.join("GameData/Track/coastal.edg")).unwrap(),
+            edited
+        );
+        assert!(document.has_unsaved_changes());
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        // The transient edge selection is not part of the staged EDG or any
+        // other resource.
+        document.selected_edge = None;
+        let second = document.stage_track(restaged.path()).unwrap();
+        assert_eq!(
+            fs::read(second.join("GameData/Track/coastal.edg")).unwrap(),
+            edited
+        );
+        assert_eq!(tree_contents(&first), tree_contents(&second));
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        let track = Installation::discover(&first)
+            .unwrap()
+            .load("coastal")
+            .unwrap();
+        let reopened_edges = track.edges.clone().unwrap();
+        assert_eq!(reopened_edges.serialize().unwrap(), edited);
+        assert_eq!(reopened_edges.len(), source_count);
+        let reopened_header = u32::from_le_bytes(
+            fs::read(first.join("GameData/Track/coastal.edg")).unwrap()[..4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(reopened_header, source_header);
+        for (new_id, (id, record)) in reopened_edges.iter().enumerate() {
+            assert_eq!(id, new_id);
+            if new_id < source_count - 2 {
+                let old_id = match new_id {
+                    0..=19 => new_id,
+                    20..=78 => new_id + 1,
+                    _ => new_id + 2,
+                };
+                assert_eq!(record.tag, source_records[old_id].tag);
+                assert_eq!(
+                    record.p1.map(f32::to_bits),
+                    source_records[old_id].p1.map(f32::to_bits)
+                );
+                assert_eq!(
+                    record.p2.map(f32::to_bits),
+                    source_records[old_id].p2.map(f32::to_bits)
+                );
+                assert_eq!(
+                    edg_record(&edited, new_id),
+                    edg_record(&source_bytes, old_id),
+                    "survivor {old_id} must keep its exact source bytes"
+                );
+            }
+        }
+        assert_eq!(reopened_edges.len(), source_count);
+        for (index, addition) in additions.iter().enumerate() {
+            let record = reopened_edges.get(source_count - 2 + index).unwrap();
+            assert_eq!(record.tag, u32::from(addition.material));
+            assert_eq!(record.p1, addition.endpoints[0]);
+            assert_eq!(record.p2, addition.endpoints[1]);
+        }
+        let materials: Vec<u8> = reopened_edges
+            .iter()
+            .map(|(_, edge)| edge.tag as u8)
+            .collect();
+        assert!(materials.contains(&0x20) && materials.contains(&0x30));
+        assert!(materials.iter().all(|material| {
+            collision_edges::MATERIALS
+                .iter()
+                .any(|&(value, _)| value == *material)
+        }));
+
+        let mut reopened =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        reopened.load_objects(track.objects, track.object_scene, track.track_geometry);
+        reopened.load_textures(track.texture_catalog);
+        reopened.edges = track.edges;
+        assert_eq!(reopened.selected_edge, None);
+        assert!(!reopened.has_unsaved_changes());
+        assert_eq!(
+            reopened.edges.as_ref().unwrap().serialize().unwrap(),
+            edited
+        );
+        let from_reopened = reopened.stage_track(reopened_stage.path()).unwrap();
+        assert_eq!(
+            fs::read(from_reopened.join("GameData/Track/coastal.edg")).unwrap(),
+            edited
+        );
+
+        // Undo both topology edits: the staged EDG returns to the exact source
+        // bytes and the document is clean. Redo restores the same edited bytes
+        // and staging still passes the barrier checks.
+        document.undo();
+        document.undo();
+        assert_eq!(document.selected_edge, Some(81));
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            source_bytes
+        );
+        assert!(!document.has_unsaved_changes());
+        let reverted = document.stage_track(staged.path()).unwrap();
+        assert_eq!(
+            fs::read(reverted.join("GameData/Track/coastal.edg")).unwrap(),
+            source_bytes
+        );
+        let reverted_track = Installation::discover(&reverted)
+            .unwrap()
+            .load("coastal")
+            .unwrap();
+        assert_eq!(
+            reverted_track.edges.unwrap().serialize().unwrap(),
+            source_bytes
+        );
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        document.redo();
+        document.redo();
+        assert_eq!(document.selected_edge, Some(79));
+        assert!(document.has_unsaved_changes());
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            edited
+        );
+        let redone = document.stage_track(staged.path()).unwrap();
+        assert_eq!(
+            fs::read(redone.join("GameData/Track/coastal.edg")).unwrap(),
+            edited
+        );
+        let redone_track = Installation::discover(&redone)
+            .unwrap()
+            .load("coastal")
+            .unwrap();
+        assert_eq!(
+            redone_track.edges.as_ref().unwrap().serialize().unwrap(),
+            edited
+        );
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        // A replacement remains valid after reopening and survives another
+        // staging cycle with the same survivor bytes.
+        let mut reopened = Document::new(
+            redone_track.root,
+            redone_track.files,
+            redone_track.camera_bytes,
+            &redone_track.scene,
+        )
+        .unwrap();
+        reopened.load_objects(
+            redone_track.objects,
+            redone_track.object_scene,
+            redone_track.track_geometry,
+        );
+        reopened.load_textures(redone_track.texture_catalog);
+        reopened.edges = redone_track.edges;
+        assert_eq!(
+            reopened
+                .replace_edges(&[EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x40),
+                }])
+                .unwrap(),
+            [0]
+        );
+        let replaced = reopened.edges.as_ref().unwrap().serialize().unwrap();
+        let replacement_stage = reopened.stage_track(staged.path()).unwrap();
+        assert_eq!(
+            fs::read(replacement_stage.join("GameData/Track/coastal.edg")).unwrap(),
+            replaced
+        );
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+    }
+
+    #[test]
+    fn collision_topology_barrier_diagnostics_keep_manual_edits_unpublished() {
+        use crate::{import::Installation, validation::Severity};
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut document = collision_topology_staging_fixture(source.path(), &[]);
+        // Recorded before the edit and verified after every operation below.
+        let source_hashes = tree_fingerprint(source.path());
+        let source_bytes = document.edges.as_ref().unwrap().serialize().unwrap();
+        let source_count = document.edges.as_ref().unwrap().len();
+        let removed = document.edges.as_ref().unwrap().get(20).unwrap();
+        assert!(!document.has_unsaved_changes());
+
+        assert_eq!(document.delete_edges(&[20]).unwrap(), [20]);
+        let edited = document.edges.as_ref().unwrap().serialize().unwrap();
+        assert_ne!(edited, source_bytes);
+        assert!(document.has_unsaved_changes());
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        let error = document.stage_track(staging.path()).unwrap_err();
+        let failed = error
+            .downcast_ref::<crate::validation::ValidationFailed>()
+            .unwrap_or_else(|| panic!("unexpected error: {error:#}"));
+        assert!(!failed.report.publishable);
+        let errors: Vec<_> = failed
+            .report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .collect();
+        assert!(!errors.is_empty(), "{:#?}", failed.report.diagnostics);
+        assert!(
+            errors
+                .iter()
+                .all(|diagnostic| diagnostic.code.starts_with("barrier_")),
+            "geometry must remain valid: {:#?}",
+            failed.report.diagnostics
+        );
+        assert!(
+            errors.iter().any(|diagnostic| {
+                diagnostic.code == "barrier_missing"
+                    && diagnostic.sample_index == Some(10)
+                    && diagnostic.object.as_deref() == Some("right")
+            }),
+            "{:#?}",
+            failed.report.diagnostics
+        );
+        // The kept package carries the manually authored sequence. Staging
+        // must not regenerate the deleted barrier away.
+        assert_eq!(
+            fs::read(failed.package.join("GameData/Track/coastal.edg")).unwrap(),
+            edited
+        );
+        assert_eq!(document.edges.as_ref().unwrap().len(), source_count - 1);
+        assert!(
+            document
+                .edges
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|(_, edge)| edge != removed),
+            "the manual deletion is still authoritative"
+        );
+        assert!(document.has_unsaved_changes());
+        assert!(document.has_edge_changes());
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+        // Nothing was published beside the retained diagnostic package.
+        assert!(
+            fs::read_dir(staging.path())
+                .unwrap()
+                .flatten()
+                .all(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    !name.starts_with("track-") && !name.ends_with(".zip")
+                })
+        );
+
+        // Undo restores the package barrier; the same staging path publishes
+        // and the reopened file is byte-identical to the source.
+        document.undo();
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            source_bytes
+        );
+        assert!(!document.has_unsaved_changes());
+        let published = document.stage_track(staging.path()).unwrap();
+        assert_eq!(
+            fs::read(published.join("GameData/Track/coastal.edg")).unwrap(),
+            source_bytes
+        );
+        let reopened = Installation::discover(&published)
+            .unwrap()
+            .load("coastal")
+            .unwrap();
+        assert_eq!(reopened.edges.unwrap().serialize().unwrap(), source_bytes);
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+    }
+
     #[test]
     fn failed_working_preparation_preserves_document_state() {
         let source = tempfile::tempdir().unwrap();
