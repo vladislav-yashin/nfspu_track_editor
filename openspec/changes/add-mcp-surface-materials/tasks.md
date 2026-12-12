@@ -2,7 +2,7 @@
 
 ## 1. Local materials
 
-- [ ] 1.1 After `add-mcp-mesh-editing`, resolve compatible textures and partition primitive bindings. Test isolated face and whole-object assignments and alpha rejection.
+- [x] 1.1 After `add-mcp-mesh-editing`, resolve compatible textures and partition primitive bindings. Test isolated face and whole-object assignments and alpha rejection.
 - [ ] 1.2 After 1.1, implement corner UV changes and shared index separation. Test seams, repeat coordinates, duplicate corners and packing overflow.
 - [ ] 1.3 After 1.2, refresh visual bindings and object texture reads. Verify shared neighbors, FSH pixels and gameplay flags remain unchanged.
 

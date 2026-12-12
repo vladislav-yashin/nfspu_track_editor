@@ -19,6 +19,8 @@ pub mod mesh_edit;
 mod object_import;
 mod objects;
 mod settings;
+// Local texture resolution and primitive-partition layer for surface materials.
+pub mod surface_material;
 mod textures;
 mod theme;
 mod track_geometry;
