@@ -71,6 +71,8 @@ pub struct Preview {
     selection_accent: glow::UniformLocation,
     selected_instance: glow::UniformLocation,
     pub missing_textures: BTreeSet<String>,
+    #[cfg(test)]
+    destroyed: std::sync::atomic::AtomicBool,
 }
 
 impl Preview {
@@ -225,6 +227,8 @@ impl Preview {
                 selection_accent,
                 selected_instance,
                 missing_textures: geometry.missing,
+                #[cfg(test)]
+                destroyed: std::sync::atomic::AtomicBool::new(false),
             })
         }
     }
@@ -421,6 +425,44 @@ impl Preview {
                 gl.delete_texture(texture);
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl Preview {
+    /// Builds a handle-only preview for tests that commit editor state without
+    /// creating an OpenGL context.
+    pub(crate) fn stub() -> Self {
+        let handle = || std::num::NonZeroU32::new(1).expect("non-zero test handle");
+        Self {
+            program: glow::NativeProgram(handle()),
+            vao: glow::NativeVertexArray(handle()),
+            vertices: glow::NativeBuffer(handle()),
+            indices: glow::NativeBuffer(handle()),
+            meshes: HashMap::new(),
+            triangles: HashMap::new(),
+            textures: HashMap::new(),
+            replacements: Mutex::default(),
+            view_projection: glow::NativeUniformLocation(0),
+            model: glow::NativeUniformLocation(0),
+            normal_transform: glow::NativeUniformLocation(0),
+            texture_mode: glow::NativeUniformLocation(0),
+            selection_accent: glow::NativeUniformLocation(0),
+            selected_instance: glow::NativeUniformLocation(0),
+            missing_textures: BTreeSet::new(),
+            destroyed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Records replacement without touching OpenGL, so the commit path can be
+    /// checked on a machine without a rendering context.
+    pub(crate) fn mark_destroyed(&self) {
+        self.destroyed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_destroyed(&self) -> bool {
+        self.destroyed.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

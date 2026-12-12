@@ -751,24 +751,11 @@ impl EditorTools {
     }
 
     fn apply_object_edit(&self, target: ObjectTarget, edit: ObjectEdit) -> CallToolResult {
-        let mut document = self.document.lock().expect("editor state");
-        let result = (|| {
-            let document = document.as_mut().ok_or(EditConflict)?;
-            document.check_revision(&target.document_id, target.expected_revision)?;
-            document
-                .edit_object(target.object_id, edit)
-                .map(|result| json!(result))
-        })();
-        match result {
-            Ok(result) => {
-                self.ui.request_repaint();
-                CallToolResult::structured(result)
-            }
-            Err(error) => CallToolResult::structured_error(json!({
-                "code": if error.is::<EditConflict>() { "conflict" } else { "invalid_object_edit" },
-                "message": error.to_string(),
-            })),
+        let (result, accepted) = apply_object_edit_to(&self.document, target, edit);
+        if accepted {
+            self.ui.request_repaint();
         }
+        result
     }
 
     async fn request_history(
@@ -795,6 +782,55 @@ impl EditorTools {
         )
         .await
     }
+}
+
+/// Applies a revision-checked object edit to the shared document.
+///
+/// The caller owns the repaint decision so tests and the tool handler share the
+/// same validation and history path.
+fn apply_object_edit_to(
+    document: &SharedDocument,
+    target: ObjectTarget,
+    edit: ObjectEdit,
+) -> (CallToolResult, bool) {
+    let mut document = document.lock().expect("editor state");
+    let result = (|| {
+        let document = document.as_mut().ok_or(EditConflict)?;
+        document.check_revision(&target.document_id, target.expected_revision)?;
+        document
+            .edit_object(target.object_id, edit)
+            .map(|result| json!(result))
+    })();
+    match result {
+        Ok(result) => (CallToolResult::structured(result), true),
+        Err(error) => (
+            CallToolResult::structured_error(json!({
+                "code": if error.is::<EditConflict>() { "conflict" } else { "invalid_object_edit" },
+                "message": error.to_string(),
+            })),
+            false,
+        ),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn object_edit_for_test(
+    document: &SharedDocument,
+    document_id: &str,
+    expected_revision: u64,
+    object_id: usize,
+    position: Position,
+) -> CallToolResult {
+    apply_object_edit_to(
+        document,
+        ObjectTarget {
+            document_id: document_id.to_owned(),
+            expected_revision,
+            object_id,
+        },
+        ObjectEdit::Move(position),
+    )
+    .0
 }
 
 #[tool_router]

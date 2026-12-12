@@ -146,6 +146,36 @@ A successful transition returns the same `document_id`, the new `revision`, `cha
 
 Do not retry a conflicting request with the same expected revision; read `get_editor_context` again and use its current revision and flags. If a call is canceled before the editor handles it, no history change occurs. If a timeout leaves the outcome unknown, read the context before retrying because the transition may already have run.
 
+### Switch the active track
+
+Call `list_tracks` to read the selected installation's catalogue without opening a track or changing history. The response contains a `catalogue_token` for the exact snapshot, the sorted `tracks` entries with `id`, `name`, and `origin` (`stock` or `track_loader`), and the active `active_track_id`, `document_id`, and `revision`.
+
+To switch, call `open_track` with a `track_id` from that list, the same `catalogue_token`, and the active document identity: `document_id` plus `expected_revision`. Omit both identity fields only when no document is open.
+
+```json
+{
+  "track_id": "<track-id>",
+  "catalogue_token": "<catalogue-token>",
+  "document_id": "<document-id>",
+  "expected_revision": 3
+}
+```
+
+The editor must be clean and idle: no unsaved changes, pending edit, dialog, queued history change, or other MCP request. A successful open replaces the document and viewport together and does not save or stage anything. The result contains a fresh `document_id`, `revision: 0`, the new `track_id`, empty undo and redo history, and the same `catalogue_token`. The previous UUID and revision are no longer valid: history and edit calls that use them return `conflict`. Read `get_editor_context` after the open and use the fresh identity for every later call.
+
+To confirm the switch, call `list_tracks` again (or `get_editor_context`): `active_track_id` and `document_id` must match the open result and the `catalogue_token` must be unchanged.
+
+Retry rules:
+
+- `stale_catalogue`: the catalogue snapshot changed after `list_tracks`. Call `list_tracks` again and use its token; do not reuse the old one.
+- `unknown_track`: the ID is not in the selected catalogue. List the tracks again.
+- `conflict`: the active document or revision changed. Read `get_editor_context` and retry only with its values.
+- `dirty_document`: save or undo the current changes first. The editor does not discard them.
+- `editor_busy`: an edit, dialog, or another MCP change is pending. Finish or cancel it, then read the context and retry.
+- `recovery_pending`: a previous save left a recovery journal. The read-only open did not run recovery and did not change any file. The error contains the `journal` path and the current `catalogue_token`. Resolve the journal by opening the affected track in the desktop editor or by completing recovery, then retry; repeating the call without resolving it returns the same error.
+- `no_installation`: select a game installation in the editor first.
+- `cancelled`: no document was replaced. Read `get_editor_context` before retrying; if a timeout left the outcome unknown, the context shows which document is active.
+
 Call `get_editor_context` after selecting a camera. Copy its `document_id`, `revision`, and `selected_camera.id` to the following `move_camera` arguments. Replace the sample position with game-space coordinates for the intended camera.
 
 ```json

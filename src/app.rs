@@ -544,19 +544,33 @@ impl Editor {
         locked: Option<&mut Option<Document>>,
     ) -> Result<serde_json::Value> {
         let gl = gl.context("OpenGL is required for the track viewport")?;
-        if let Some(cancelled) = cancelled {
-            anyhow::ensure!(
-                !cancelled(),
-                UiFailure::new("cancelled", "The request was cancelled")
-            );
-        }
+        ensure_open_not_cancelled(cancelled)?;
+        let preview = Arc::new(prepared.render_track.preview(gl, &[], None)?);
+        self.commit_prepared_preview(prepared, preview, Some(gl), target, cancelled, locked)
+    }
+
+    /// Commits a prepared track and viewport handle, replacing the active
+    /// document and resetting editor-only state.
+    ///
+    /// `locked` carries the desktop path's already-held document guard. MCP
+    /// opens pass `None`, so the commit acquires the shared document after the
+    /// preview is built and rechecks the target under that fresh guard.
+    fn commit_prepared_preview(
+        &mut self,
+        prepared: PreparedTrack,
+        preview: Arc<Preview>,
+        gl: Option<&glow::Context>,
+        target: Option<&OpenTrackTarget>,
+        cancelled: Option<&dyn Fn() -> bool>,
+        locked: Option<&mut Option<Document>>,
+    ) -> Result<serde_json::Value> {
+        ensure_open_not_cancelled(cancelled)?;
         let PreparedTrack {
             mut document,
             render_track,
             view,
             status: _,
         } = prepared;
-        let preview = Arc::new(render_track.preview(gl, &[], None)?);
         let shared;
         let mut guard;
         let active = if let Some(locked) = locked {
@@ -567,28 +581,33 @@ impl Editor {
             &mut *guard
         };
         let checks = (|| {
-            if let Some(cancelled) = cancelled {
-                anyhow::ensure!(
-                    !cancelled(),
-                    UiFailure::new("cancelled", "The request was cancelled")
-                );
-            }
+            ensure_open_not_cancelled(cancelled)?;
             if let Some(target) = target {
                 check_mcp_open(active, target)?;
             }
             Ok(())
         })();
         if let Err(error) = checks {
-            preview.destroy(gl);
+            destroy_preview(&preview, gl);
             return Err(error);
         }
         let previous = self.preview.replace(preview);
         self.render_track = Some(render_track);
         self.rendered_import_generation = 0;
-        self.glb_import.clear_draft(gl);
+        if let Some(gl) = gl {
+            self.glb_import.clear_draft(gl);
+        }
         self.view = view;
         document.set_objects_mode(self.scene_tab == SceneTab::Objects);
         *active = Some(document);
+        self.reset_after_track_open();
+        if let Some(previous) = previous {
+            destroy_preview(&previous, gl);
+        }
+        Ok(json!(Document::context(active.as_ref())))
+    }
+
+    fn reset_after_track_open(&mut self) {
         self.draft = None;
         self.selected_edge = None;
         self.edge_draft = None;
@@ -602,10 +621,6 @@ impl Editor {
         self.enhanced_export = None;
         self.object_filter.clear();
         self.reveal_selection = false;
-        if let Some(previous) = previous {
-            previous.destroy(gl);
-        }
-        Ok(json!(Document::context(active.as_ref())))
     }
 
     fn has_pending_editor_input(&self) -> bool {
@@ -690,6 +705,17 @@ impl Editor {
             !request.is_cancelled(),
             UiFailure::new("cancelled", "The request was cancelled")
         );
+        self.finish_mcp_open(prepared, &catalogue_token, command, request, gl)
+    }
+
+    fn finish_mcp_open(
+        &mut self,
+        prepared: PreparedTrack,
+        catalogue_token: &str,
+        command: &OpenTrackCommand,
+        request: &UiCommand,
+        gl: Option<&glow::Context>,
+    ) -> Result<serde_json::Value> {
         let mut result = self.commit_prepared_track(
             prepared,
             gl,
@@ -697,9 +723,7 @@ impl Editor {
             Some(&|| request.is_cancelled()),
             None,
         )?;
-        if let Some(result) = result.as_object_mut() {
-            result.insert("catalogue_token".to_owned(), json!(catalogue_token));
-        }
+        insert_catalogue_token(&mut result, catalogue_token);
         Ok(result)
     }
 
@@ -3345,6 +3369,32 @@ fn paint_viewport_help(
     );
 }
 
+fn ensure_open_not_cancelled(cancelled: Option<&dyn Fn() -> bool>) -> Result<()> {
+    if let Some(cancelled) = cancelled {
+        anyhow::ensure!(
+            !cancelled(),
+            UiFailure::new("cancelled", "The request was cancelled")
+        );
+    }
+    Ok(())
+}
+
+fn destroy_preview(preview: &Preview, gl: Option<&glow::Context>) {
+    match gl {
+        Some(gl) => preview.destroy(gl),
+        #[cfg(test)]
+        None => preview.mark_destroyed(),
+        #[cfg(not(test))]
+        None => unreachable!("preview replacement requires OpenGL"),
+    }
+}
+
+fn insert_catalogue_token(result: &mut serde_json::Value, catalogue_token: &str) {
+    if let Some(result) = result.as_object_mut() {
+        result.insert("catalogue_token".to_owned(), json!(catalogue_token));
+    }
+}
+
 fn open_conflict(active: &Option<Document>) -> anyhow::Error {
     let context = Document::context(active.as_ref());
     UiFailure::new(
@@ -3662,6 +3712,52 @@ mod tests {
         assert!(editor.object_draft.is_none());
         assert!(editor.object_drag.is_none());
         assert!(editor.delete_request.is_none());
+    }
+
+    fn track_document(root: &Path, id: &str) -> Document {
+        use nfs_formats::scn::Scene;
+
+        let mut files = crate::document::track_fixture();
+        files.id = id.to_owned();
+        Document::new(root.to_owned(), files, Vec::new(), &Scene::default()).unwrap()
+    }
+
+    fn prepared_track(document: Document, view: [f32; 3]) -> PreparedTrack {
+        PreparedTrack {
+            document,
+            render_track: RenderTrack {
+                geometry: TrackGeometry::default(),
+                materials: Vec::new(),
+                textures: Vec::new(),
+                imported_tags: BTreeSet::new(),
+            },
+            view: View::near(view),
+            status: "replacement".to_owned(),
+        }
+    }
+
+    impl Editor {
+        /// Completes the MCP open commit with a handle-only preview. The rest of
+        /// the path is `commit_prepared_preview` in MCP mode (`locked = None`).
+        fn finish_mcp_open_with_preview(
+            &mut self,
+            prepared: PreparedTrack,
+            catalogue_token: &str,
+            command: &OpenTrackCommand,
+            request: &UiCommand,
+            preview: Arc<Preview>,
+        ) -> Result<serde_json::Value> {
+            let mut result = self.commit_prepared_preview(
+                prepared,
+                preview,
+                None,
+                Some(&command.target),
+                Some(&|| request.is_cancelled()),
+                None,
+            )?;
+            insert_catalogue_token(&mut result, catalogue_token);
+            Ok(result)
+        }
     }
 
     fn history_context(editor: &Editor) -> (Option<u64>, bool, bool) {
@@ -4109,6 +4205,194 @@ mod tests {
         assert!(editor.object_draft.is_some());
         assert!(editor.object_drag.is_some());
         assert_eq!(editor.delete_request, Some(0));
+    }
+
+    #[test]
+    fn mcp_open_commits_a_fresh_document_and_retires_the_previous_context() {
+        use crate::document::HistoryAction;
+        use crate::mcp::{history_command_for_test, object_edit_for_test};
+
+        // Catalogue scanning, stale tokens, dirty documents, busy editors,
+        // cancellation and read-only failures are covered above. This test
+        // fills the success path: the MCP commit runs with `locked = None` and
+        // a handle-only preview so the document, viewport and reset behaviour
+        // can be checked without an OpenGL context.
+
+        let source = tempfile::tempdir().unwrap();
+        let installation = catalogue_fixture(source.path());
+        let token = installation.catalogue().token.to_string();
+        assert_eq!(token.len(), 16);
+        assert!(token.chars().all(|digit| digit.is_ascii_hexdigit()));
+        assert_eq!(
+            Installation::discover(source.path())
+                .unwrap()
+                .catalogue()
+                .token
+                .to_string(),
+            token,
+            "the catalogue token is a deterministic source hash"
+        );
+        let mut old_document = crate::textures::test_support::document(source.path());
+        old_document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        old_document.undo();
+        let old_id = Document::context(Some(&old_document)).document_id.unwrap();
+        let old_revision = old_document.revision();
+        assert_eq!(old_revision, 2);
+        assert!(!old_document.has_unsaved_changes());
+        assert!(!old_document.can_undo());
+        assert!(old_document.can_redo());
+
+        let mut editor = test_editor(old_document);
+        editor.installation = Some(installation);
+        let previous_preview = Arc::new(Preview::stub());
+        editor.preview = Some(previous_preview.clone());
+        editor.view = View::near([9.0, 8.0, 7.0]);
+        fill_history_drafts(&mut editor);
+        editor.selected_edge = Some(1);
+        editor.edge_diagnostics_only = true;
+        editor.edge_filter = "edge".to_owned();
+        editor.texture_previews.select(Some(0));
+        editor.texture_previews.open = Some("preview".to_owned());
+        editor.create_object_draft = Some(CreateObjectDraft::new(Transform::new([1.0, 2.0, 3.0])));
+        editor.enhanced_export = Some(EnhancedExportDraft::new("coastal".to_owned(), None));
+        editor.object_filter = "object".to_owned();
+        editor.reveal_selection = true;
+
+        let listing = editor.catalogue().unwrap();
+        assert_eq!(listing["catalogue_token"], token);
+        assert_eq!(listing["active_track_id"], "coastal");
+        assert_eq!(listing["document_id"], json!(old_id.clone()));
+        assert_eq!(listing["revision"], old_revision);
+
+        let command = OpenTrackCommand {
+            track_id: "harbor".to_owned(),
+            catalogue_token: token.clone(),
+            target: OpenTrackTarget::Current {
+                document_id: old_id.clone(),
+                expected_revision: old_revision,
+            },
+        };
+        let (request, _receive) = crate::mcp::ui_command_for_test(
+            UiCommandKind::OpenTrack(command.clone()),
+            Arc::new(|| false),
+        );
+        let new_preview = Arc::new(Preview::stub());
+        let response = editor
+            .finish_mcp_open_with_preview(
+                prepared_track(track_document(source.path(), "harbor"), [1.0, 2.0, 3.0]),
+                &token,
+                &command,
+                &request,
+                new_preview.clone(),
+            )
+            .unwrap();
+
+        let new_id = response["document_id"].as_str().unwrap().to_owned();
+        assert_ne!(new_id, old_id);
+        assert_eq!(response["track_id"], "harbor");
+        assert_eq!(response["revision"], 0);
+        assert_eq!(response["can_undo"], json!(false));
+        assert_eq!(response["can_redo"], json!(false));
+        assert_eq!(response["selected_camera"], serde_json::Value::Null);
+        assert_eq!(response["catalogue_token"], token);
+
+        // The commit acquired the shared document itself and swapped the
+        // document, viewport and selection together.
+        {
+            let active = editor.document.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            let context = json!(Document::context(Some(document)));
+            assert_eq!(context["document_id"], response["document_id"]);
+            assert_eq!(context["track_id"], "harbor");
+            assert_eq!(context["revision"], 0);
+            assert_eq!(context["can_undo"], json!(false));
+            assert_eq!(context["can_redo"], json!(false));
+            assert_eq!(document.revision(), 0);
+            assert!(!document.has_unsaved_changes());
+            assert!(!document.can_undo());
+            assert!(!document.can_redo());
+        }
+        assert!(previous_preview.is_destroyed());
+        assert!(Arc::ptr_eq(editor.preview.as_ref().unwrap(), &new_preview));
+        assert!(
+            editor
+                .render_track
+                .as_ref()
+                .unwrap()
+                .geometry
+                .world
+                .is_empty()
+        );
+        assert_eq!(
+            editor.view.target(0.0),
+            View::near([1.0, 2.0, 3.0]).target(0.0)
+        );
+
+        // Every editor-only draft and panel selection was reset.
+        assert_history_drafts_cleared(&editor);
+        assert_eq!(editor.selected_edge, None);
+        assert!(!editor.edge_diagnostics_only);
+        assert!(editor.edge_filter.is_empty());
+        assert_eq!(editor.texture_previews.object, None);
+        assert_eq!(editor.texture_previews.open, None);
+        assert!(editor.create_object_draft.is_none());
+        assert!(editor.enhanced_export.is_none());
+        assert!(editor.object_filter.is_empty());
+        assert!(!editor.reveal_selection);
+
+        // History and object edits addressed to the previous document UUID are
+        // rejected, while the fresh context addresses an empty history.
+        let (old_undo, _old_undo_receive) = history_command_for_test(
+            HistoryAction::Undo,
+            old_id.clone(),
+            old_revision,
+            Arc::new(|| false),
+        );
+        let old_undo_error = old_undo.execute(&editor.document).unwrap_err();
+        assert!(
+            old_undo_error.is::<crate::document::EditConflict>(),
+            "{old_undo_error:#}"
+        );
+        let old_edit =
+            object_edit_for_test(&editor.document, &old_id, old_revision, 0, [4.0, 5.0, 6.0]);
+        assert_eq!(
+            old_edit.structured_content.as_ref().unwrap()["code"],
+            "conflict"
+        );
+        let (new_undo, _new_undo_receive) =
+            history_command_for_test(HistoryAction::Undo, new_id.clone(), 0, Arc::new(|| false));
+        let new_undo_result = new_undo.execute(&editor.document).unwrap();
+        assert_eq!(new_undo_result.document_id, new_id);
+        assert_eq!(new_undo_result.revision, 0);
+        assert!(!new_undo_result.changed);
+        assert!(!new_undo_result.can_undo);
+        assert!(!new_undo_result.can_redo);
+
+        // Confirming through list_tracks sees the new identity and the same
+        // catalogue hash; retrying the old target is a conflict.
+        let confirmed = editor.catalogue().unwrap();
+        assert_eq!(confirmed["catalogue_token"], token);
+        assert_eq!(confirmed["active_track_id"], "harbor");
+        assert_eq!(confirmed["document_id"], response["document_id"]);
+        assert_eq!(confirmed["revision"], 0);
+        let stale_command = OpenTrackCommand {
+            track_id: "coastal".to_owned(),
+            catalogue_token: token.clone(),
+            target: OpenTrackTarget::Current {
+                document_id: old_id,
+                expected_revision: old_revision,
+            },
+        };
+        let (stale_request, _receive) = crate::mcp::ui_command_for_test(
+            UiCommandKind::OpenTrack(stale_command),
+            Arc::new(|| false),
+        );
+        let stale_error = editor.handle_ui_request(&stale_request, None).unwrap_err();
+        assert_eq!(ui_failure_code(stale_error), "conflict");
+        let active = editor.document.lock().unwrap();
+        assert_eq!(Document::context(active.as_ref()).document_id, Some(new_id));
     }
 
     #[test]
