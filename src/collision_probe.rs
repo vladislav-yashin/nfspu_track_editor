@@ -1,5 +1,3 @@
-#[cfg(test)]
-use crate::document::SNAP_EPSILON;
 use crate::{
     circuit_gameplay::GameplayError,
     collision_edges::{self, CollisionEdges, EffectiveEdge},
@@ -298,11 +296,11 @@ impl Collision {
 /// Snap placement needs every patch under the pivot, unlike
 /// [`Collision::patch`], which picks the patch whose centre is nearest the
 /// query height. Equal heights are ordered by patch source so overlapping
-/// patches resolve deterministically. A patch within [`SNAP_EPSILON`] above
-/// the pivot is still accepted: snapping rounds the pivot by a few ULPs below
-/// the contact, and rejecting those patches would make a repeated snap miss
-/// the surface or fall through to a lower one. Non-finite patch heights are
-/// ignored so a degenerate triangle cannot outrank valid drivable geometry.
+/// patches resolve deterministically. Selection is strictly at or below the
+/// pivot: snapping assigns the exact contact height to the target pivot, so a
+/// repeated snap still selects the same patch without admitting ground that is
+/// genuinely above the object. Non-finite patch heights are ignored so a
+/// degenerate triangle cannot outrank valid drivable geometry.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub(crate) struct GroundHit {
@@ -322,7 +320,7 @@ pub(crate) fn ground_hit(grid: &TriangleGrid, pivot: Vec3) -> Option<GroundHit> 
     }
     let mut best: Option<(&Triangle, f32)> = None;
     for (triangle, height) in grid.patches_at(pivot) {
-        if !height.is_finite() || height > pivot.y + SNAP_EPSILON {
+        if !height.is_finite() || height > pivot.y {
             continue;
         }
         let replace =
@@ -564,20 +562,32 @@ mod tests {
     }
 
     #[test]
-    fn ground_hit_accepts_rounding_below_the_contact_but_not_above_pivots() {
+    fn ground_hit_requires_patches_at_or_below_the_pivot() {
         let mut triangles = patch(0.0, 0, 0, 3);
         triangles.extend(patch(2.5, 1, 4, 3));
         let grid = TriangleGrid::build(triangles, 5.0);
 
-        let rounded = Vec3::new(0.0, 2.5 - 1e-6, 0.0);
-        let hit = ground_hit(&grid, rounded).unwrap();
-        assert_eq!(hit.height, 2.5);
+        // Exact contact is at, not above, the pivot and must stay selectable.
+        let contact = Vec3::new(0.0, 2.5, 0.0);
+        assert_eq!(ground_hit(&grid, contact).unwrap().height, 2.5);
 
-        let boundary = Vec3::new(0.0, 2.5 - SNAP_EPSILON, 0.0);
-        assert_eq!(ground_hit(&grid, boundary).unwrap().height, 2.5);
-
-        let above = Vec3::new(0.0, 2.5 - 2.0 * SNAP_EPSILON, 0.0);
+        // The immediate predecessor of the patch height is below the pivot:
+        // there is no above-pivot tolerance, however close the patch is.
+        let above = Vec3::new(0.0, f32::from_bits(2.5_f32.to_bits() - 1), 0.0);
         assert_eq!(ground_hit(&grid, above).unwrap().height, 0.0);
+    }
+
+    #[test]
+    fn ground_hit_excludes_a_barely_above_patch_in_favor_of_the_lower_surface() {
+        let mut triangles = patch(2.49, 1, 4, 3);
+        triangles.extend(patch(2.50005, 2, 0, 3));
+        let grid = TriangleGrid::build(triangles, 5.0);
+
+        let hit = ground_hit(&grid, Vec3::new(0.0, 2.5, 0.0)).unwrap();
+        assert_eq!(
+            (hit.height, hit.article_id, hit.primitive_id),
+            (2.49, Some(1), Some(4))
+        );
     }
 
     #[test]

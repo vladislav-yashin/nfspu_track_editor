@@ -839,10 +839,12 @@ impl Document {
     /// Moves one live placement and its group vertically onto the highest
     /// drivable collision patch at or below the target pivot.
     ///
-    /// The offset grounds the lowest transformed vertex across the group, so a
-    /// rotated or imported prop rests on the patch instead of being buried at
-    /// its pivot. Task 2.1 supplies the active collision grid when it registers
-    /// `snap_object_to_ground`.
+    /// The translation grounds the lowest transformed vertex across the group,
+    /// so a rotated or imported prop rests on the patch instead of being buried
+    /// at its pivot. The target pivot is solved as `contact + (pivot - lowest)`
+    /// so a pivot far above the surface keeps an exact contact instead of
+    /// losing it to cancellation. Task 2.1 supplies the active collision grid
+    /// when it registers `snap_object_to_ground`.
     #[cfg(test)]
     pub fn snap_object_to_ground(&mut self, id: usize, grid: &TriangleGrid) -> Result<SnapResult> {
         let object = self.object(id).context("Object does not exist")?;
@@ -864,18 +866,32 @@ impl Document {
         let contact = collision_probe::ground_hit(grid, pivot).ok_or(SnapError::NoSurface)?;
         ensure!(contact.height.is_finite(), SnapError::NoSurface);
         let bottom = self.group_lowest_y(&member_ids)?;
-        let offset = contact.height - bottom;
+        // Grounding the lowest vertex moves the pivot by the same amount, but
+        // `pivot + (contact - bottom)` cancels catastrophically when the pivot
+        // is far above the surface. Solve the pivot-relative equation
+        // `target - contact == pivot - bottom` instead.
+        let target = contact.height + (pivot.y - bottom);
+        ensure!(target.is_finite(), SnapError::NoBounds);
+        let offset = target - pivot.y;
         ensure!(offset.is_finite(), SnapError::NoBounds);
         let changed = offset.abs() > SNAP_EPSILON;
         if changed {
             let mut members = Vec::with_capacity(member_ids.len());
             for &member_id in &member_ids {
                 let before = self.objects[member_id].placement();
+                // One rigid vertical translation for the group. The snapped
+                // target itself is pinned to the exact target Y so its pivot
+                // lands on the contact even when the common offset rounds.
+                let y = if member_id == id {
+                    target
+                } else {
+                    before.transform.position[1] + offset
+                };
                 let after = ObjectTransform {
                     transform: Transform {
                         position: [
                             before.transform.position[0],
-                            before.transform.position[1] + offset,
+                            y,
                             before.transform.position[2],
                         ],
                         rotation_degrees: before.transform.rotation_degrees,
@@ -3834,9 +3850,9 @@ pub(crate) mod tests {
     #[test]
     fn snapping_twice_with_non_exact_decimals_keeps_the_contact() {
         let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
-        // 2.49 is not binary exact, so its first snap leaves the pivot one ULP
-        // below the patch. 2.5 is the review's decimal example; both must keep
-        // the contact on the repeated snap without creating another edit.
+        // 2.49 is not binary exact; the first snap must still leave the pivot
+        // exactly on the stored patch height so the repeated snap keeps the
+        // contact without creating another edit. 2.5 is the exact control.
         for height in [2.5, 2.49] {
             let source = tempfile::tempdir().unwrap();
             let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 17.63, 0.0], "Decimal")]);
@@ -3870,8 +3886,8 @@ pub(crate) mod tests {
         let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 17.63, 0.0], "Decimal")]);
         let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
         let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
-        // The non-exact upper height puts the rounded pivot below the patch,
-        // so an exact at-or-below filter would silently pick the lower patch.
+        // The non-exact upper height must stay selected exactly, so the
+        // repeated snap does not fall through to the lower patch.
         let grid = ground_grid(&[(0.0, 0, 1, 3), (2.49, 1, 4, 3)]);
 
         let first = document.snap_object_to_ground(0, &grid).unwrap();
@@ -3889,6 +3905,89 @@ pub(crate) mod tests {
         assert_eq!(document.undo.len(), history);
         assert_eq!(document.object(0).unwrap().transform.position[1], snapped);
         assert!((snapped - 2.49).abs() < 1e-4, "{snapped}");
+    }
+
+    #[test]
+    fn snapping_skips_ground_above_the_pivot_and_reports_the_lower_surface() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 2.5, 0.0], "Rested")]);
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        // The upper patch is 5e-5 m above the pivot. Above is above however
+        // close it is, so no fixed above-pivot tolerance may select it.
+        let grid = ground_grid(&[(2.49, 1, 4, 3), (2.50005, 2, 0, 3)]);
+
+        let result = document.snap_object_to_ground(0, &grid).unwrap();
+        assert!(result.changed);
+        assert_eq!(result.revision, 1);
+        assert_eq!(result.contact_height, 2.49);
+        assert_eq!((result.article_id, result.primitive_id), (Some(1), Some(4)));
+        let position = document.object(0).unwrap().transform.position;
+        assert_eq!(position[1], 2.49);
+        assert!(position[1] < 2.5);
+    }
+
+    #[test]
+    fn resnapping_an_exact_contact_keeps_the_patch_without_an_edit() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 2.51, 0.0], "Near")]);
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        // 2.49 is not binary exact, so the first snap must land the pivot on
+        // the exact patch height for the strict at-or-below filter to include
+        // it on the repeated snap.
+        let grid = ground_grid(&[(2.49, 1, 4, 3)]);
+
+        let first = document.snap_object_to_ground(0, &grid).unwrap();
+        assert!(first.changed);
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.contact_height, 2.49);
+        let snapped = document.object(0).unwrap().transform.position[1];
+        assert_eq!(snapped, 2.49);
+        let history = document.undo.len();
+
+        let second = document.snap_object_to_ground(0, &grid).unwrap();
+        assert!(!second.changed);
+        assert_eq!(second.revision, 1);
+        assert_eq!(second.contact_height, 2.49);
+        assert_eq!(document.undo.len(), history);
+        assert_eq!(document.object(0).unwrap().transform.position[1], snapped);
+    }
+
+    #[test]
+    fn resnapping_from_a_far_pivot_reaches_and_keeps_the_exact_contact() {
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        // Forming the offset as `contact - bottom` and adding it back to a
+        // pivot 8192 m above the surface cancels and leaves the pivot below
+        // the patch. Solving the target from the pivot-relative equation must
+        // keep the contact exact, with or without ground underneath.
+        for patches in [
+            &[(2.4904, 1, 4, 3)][..],
+            &[(0.0, 0, 1, 3), (2.4904, 1, 4, 3)][..],
+        ] {
+            let source = tempfile::tempdir().unwrap();
+            let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 8192.0, 0.0], "Far")]);
+            let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+            let grid = ground_grid(patches);
+
+            let first = document.snap_object_to_ground(0, &grid).unwrap();
+            assert!(first.changed);
+            assert_eq!(first.revision, 1);
+            assert_eq!(first.contact_height, 2.4904);
+            assert_eq!((first.article_id, first.primitive_id), (Some(1), Some(4)));
+            let snapped = document.object(0).unwrap().transform.position[1];
+            assert_eq!(snapped, 2.4904);
+            let history = document.undo.len();
+
+            let second = document.snap_object_to_ground(0, &grid).unwrap();
+            assert!(!second.changed);
+            assert_eq!(second.revision, 1);
+            // Neither a fall-through to the lower patch nor NoSurface.
+            assert_eq!(second.contact_height, 2.4904);
+            assert_eq!((second.article_id, second.primitive_id), (Some(1), Some(4)));
+            assert_eq!(document.undo.len(), history);
+            assert_eq!(document.object(0).unwrap().transform.position[1], snapped);
+        }
     }
 
     #[test]
