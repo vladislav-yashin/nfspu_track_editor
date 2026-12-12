@@ -3,7 +3,7 @@
 ## 1. EDG history
 
 - [x] 1.1 Model ordered records and test add, replace, nonadjacent delete, remapped selection and undo/redo.
-- [ ] 1.2 Serialize and reparse synthetic legacy tags and headers. Verify byte identity after undo and untouched survivor bytes after deletion.
+- [x] 1.2 Serialize and reparse synthetic legacy tags and headers. Verify byte identity after undo and untouched survivor bytes after deletion.
 
 ## 2. Tools and staging
 

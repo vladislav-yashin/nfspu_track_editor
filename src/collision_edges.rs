@@ -650,6 +650,45 @@ mod tests {
         edges.iter().collect()
     }
 
+    fn raw_record(tag: u32, p1: [f32; 3], p2: [f32; 3]) -> [u8; RECORD_SIZE] {
+        let mut record = [0u8; RECORD_SIZE];
+        record[..4].copy_from_slice(&tag.to_le_bytes());
+        for (axis, value) in [p1, p2].into_iter().flatten().enumerate() {
+            let offset = 4 + axis * 4;
+            record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        record
+    }
+
+    fn raw_fixture(header: u32, records: &[[u8; RECORD_SIZE]]) -> Vec<u8> {
+        let mut bytes = header.to_le_bytes().to_vec();
+        for record in records {
+            bytes.extend_from_slice(record);
+        }
+        bytes
+    }
+
+    fn record_at(bytes: &[u8], index: usize) -> &[u8] {
+        let start = HEADER_SIZE + index * RECORD_SIZE;
+        &bytes[start..start + RECORD_SIZE]
+    }
+
+    fn assert_reparses_to(edges: &CollisionEdges, bytes: &[u8]) {
+        let parsed = EdgeFile::parse(bytes).unwrap();
+        assert_eq!(
+            parsed.header,
+            u32::from_le_bytes(bytes[..HEADER_SIZE].try_into().unwrap())
+        );
+        assert_eq!(parsed.segments.len(), edges.len());
+        assert!(
+            parsed
+                .segments
+                .into_iter()
+                .zip(edges.iter())
+                .all(|(parsed, (_, current))| record_eq(parsed, current))
+        );
+    }
+
     #[test]
     fn ordered_records_support_add_replace_delete_and_remapped_selection() {
         let base = fixture(&[
@@ -1005,5 +1044,218 @@ mod tests {
         let delete = edges.prepare_deletions(&[0], Some(1)).unwrap();
         assert_eq!(delete.edit.selection(true), Some(Some(0)));
         assert_eq!(delete.edit.selection(false), Some(Some(1)));
+    }
+
+    #[test]
+    fn synthetic_legacy_header_and_tags_survive_mixed_edits_and_history() {
+        reset_effective_computation_count();
+        let header = 0xfeed_face;
+        let originals = [
+            raw_record(0x4000_0010, [-0.0, 0.0, -0.0], [1.0, 0.0, 0.0]),
+            raw_record(0x1234_0020, [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]),
+            raw_record(0x8000_0030, [4.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+            raw_record(0x7fff_0040, [6.0, 0.0, 0.0], [7.0, 0.0, 0.0]),
+            raw_record(0x0000_0060, [8.0, 0.0, 0.0], [9.0, 0.0, 0.0]),
+            raw_record(
+                0xdead_0050,
+                [10.0, f32::from_bits(0x7fc0_1234), 0.0],
+                [11.0, f32::from_bits(0x7fc0_1234), 0.0],
+            ),
+        ];
+        let original = raw_fixture(header, &originals);
+        let mut edges = CollisionEdges::parse(original.clone()).unwrap();
+        assert_eq!(edges.serialize().unwrap(), original);
+        assert!(!edges.changed());
+        assert_eq!(effective_computation_count(), 0, "parse reuses its bytes");
+
+        let replacement_one = raw_record(0x1234_0040, [20.0, 0.0, 0.0], [21.0, 0.0, 0.0]);
+        let replacement_three = raw_record(0x7fff_0050, [6.0, 0.0, 0.0], [7.0, 0.0, 0.0]);
+        let replace = edges
+            .prepare_replacements(&[
+                EdgeReplacement {
+                    id: 1,
+                    endpoints: Some([[20.0, 0.0, 0.0], [21.0, 0.0, 0.0]]),
+                    material: Some(0x40),
+                },
+                EdgeReplacement {
+                    id: 3,
+                    endpoints: None,
+                    material: Some(0x50),
+                },
+            ])
+            .unwrap();
+        edges.apply(&replace.edit, true);
+        let after_replace = vec![
+            originals[0],
+            replacement_one,
+            originals[2],
+            replacement_three,
+            originals[4],
+            originals[5],
+        ];
+        let replaced = raw_fixture(header, &after_replace);
+        assert_eq!(edges.serialize().unwrap(), replaced);
+        assert_reparses_to(&edges, &replaced);
+        // A material edit changes only the low byte of the tag dword.
+        assert_eq!(record_at(&replaced, 3)[0], 0x50);
+        assert_eq!(&record_at(&replaced, 3)[1..], &originals[3][1..]);
+        // A coordinate edit keeps the legacy tag upper bytes.
+        assert_eq!(&record_at(&replaced, 1)[1..4], &originals[1][1..4]);
+        assert_eq!(effective_computation_count(), 1);
+        for _ in 0..3 {
+            assert!(edges.changed());
+            assert_eq!(edges.serialize().unwrap(), replaced);
+        }
+        assert_eq!(
+            effective_computation_count(),
+            1,
+            "render-time reads reuse the cached edited bytes"
+        );
+
+        let add = edges.prepare_additions(&additions(), None).unwrap();
+        edges.apply(&add.edit, true);
+        let added = [
+            raw_record(0x20, [10.0, 0.0, 0.0], [11.0, 0.0, 0.0]),
+            raw_record(0x30, [12.0, 0.0, 0.0], [13.0, 0.0, 0.0]),
+        ];
+        let mut after_add = after_replace.clone();
+        after_add.extend_from_slice(&added);
+        let appended = raw_fixture(header, &after_add);
+        assert_eq!(edges.serialize().unwrap(), appended);
+        assert_reparses_to(&edges, &appended);
+        for (index, record) in added.iter().enumerate() {
+            assert_eq!(record_at(&appended, 6 + index), record.as_slice());
+            assert!(
+                record_at(&appended, 6 + index)[1..4]
+                    .iter()
+                    .all(|&byte| byte == 0),
+                "new material tags keep zero high bytes"
+            );
+        }
+        assert_eq!(effective_computation_count(), 2);
+
+        let delete = edges.prepare_deletions(&[0, 2, 4], None).unwrap();
+        edges.apply(&delete.edit, true);
+        let survivors = vec![
+            after_add[1],
+            after_add[3],
+            after_add[5],
+            after_add[6],
+            after_add[7],
+        ];
+        let deleted = raw_fixture(header, &survivors);
+        assert_eq!(edges.serialize().unwrap(), deleted);
+        assert_reparses_to(&edges, &deleted);
+        assert_eq!(&deleted[..HEADER_SIZE], &original[..HEADER_SIZE]);
+        // Untouched survivors keep every source byte, including legacy tag
+        // upper bytes, signed zero and the NaN payload.
+        assert_eq!(record_at(&deleted, 2), originals[5].as_slice());
+        assert_eq!(record_at(&deleted, 0), after_add[1].as_slice());
+        assert_eq!(record_at(&deleted, 1), after_add[3].as_slice());
+        assert_eq!(effective_computation_count(), 3);
+
+        edges.apply(&delete.edit, false);
+        assert_eq!(edges.serialize().unwrap(), appended);
+        assert_eq!(effective_computation_count(), 4);
+        edges.apply(&add.edit, false);
+        assert_eq!(edges.serialize().unwrap(), replaced);
+        assert_eq!(effective_computation_count(), 5);
+        edges.apply(&replace.edit, false);
+        assert_eq!(edges.serialize().unwrap(), original);
+        assert!(!edges.changed());
+        assert_eq!(effective_computation_count(), 6);
+
+        edges.apply(&replace.edit, true);
+        assert_eq!(edges.serialize().unwrap(), replaced);
+        edges.apply(&add.edit, true);
+        assert_eq!(edges.serialize().unwrap(), appended);
+        edges.apply(&delete.edit, true);
+        assert_eq!(edges.serialize().unwrap(), deleted);
+        assert!(edges.changed());
+        assert_eq!(effective_computation_count(), 9);
+    }
+
+    #[test]
+    fn deleting_nonadjacent_legacy_records_preserves_survivor_bytes() {
+        let header = 0x0bad_c0de;
+        let originals = [
+            raw_record(0x4000_0010, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            raw_record(0x1234_0020, [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]),
+            raw_record(0x8000_0030, [4.0, 0.0, 0.0], [5.0, 0.0, 0.0]),
+            raw_record(0x7fff_0040, [6.0, 0.0, 0.0], [7.0, 0.0, 0.0]),
+            raw_record(0xdead_0050, [8.0, 0.0, 0.0], [9.0, 0.0, 0.0]),
+        ];
+        let original = raw_fixture(header, &originals);
+        let mut edges = CollisionEdges::parse(original.clone()).unwrap();
+        let delete = edges.prepare_deletions(&[1, 3], None).unwrap();
+        edges.apply(&delete.edit, true);
+        let expected = raw_fixture(header, &[originals[0], originals[2], originals[4]]);
+        assert_eq!(edges.serialize().unwrap(), expected);
+        assert_eq!(&expected[..HEADER_SIZE], &original[..HEADER_SIZE]);
+        for (id, source) in [(0, 0), (1, 2), (2, 4)] {
+            assert_eq!(record_at(&expected, id), originals[source].as_slice());
+        }
+        assert_reparses_to(&edges, &expected);
+        edges.apply(&delete.edit, false);
+        assert_eq!(edges.serialize().unwrap(), original);
+        assert!(!edges.changed());
+        edges.apply(&delete.edit, true);
+        assert_eq!(edges.serialize().unwrap(), expected);
+        assert!(edges.changed());
+    }
+
+    #[test]
+    fn failed_effective_bytes_stay_dirty_through_forward_and_backward_replay() {
+        let base = fixture(&[
+            (0x10, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            (0x20, [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]),
+        ]);
+        let mut edges = CollisionEdges::parse(base).unwrap();
+        // Simulate an opaque header the serializer cannot reproduce: the
+        // cached failure must survive every replay boundary.
+        edges.source.header = 0;
+        edges.recompute_effective();
+        assert!(matches!(&edges.effective, EffectiveEdg::Failed(_)));
+        assert!(edges.changed());
+        assert!(edges.serialize().is_err());
+
+        let replace = edges
+            .prepare_replacements(&[EdgeReplacement {
+                id: 0,
+                endpoints: None,
+                material: Some(0x40),
+            }])
+            .unwrap();
+        for forward in [true, false, true, false] {
+            edges.apply(&replace.edit, forward);
+            assert!(matches!(&edges.effective, EffectiveEdg::Failed(_)));
+            assert!(edges.changed());
+            assert!(edges.serialize().is_err());
+        }
+
+        let add = edges.prepare_additions(&additions(), None).unwrap();
+        for forward in [true, false] {
+            edges.apply(&add.edit, forward);
+            assert!(matches!(&edges.effective, EffectiveEdg::Failed(_)));
+            assert!(edges.changed());
+            assert!(edges.serialize().is_err());
+        }
+    }
+
+    #[test]
+    fn reparse_guard_rejects_output_that_loses_the_source_header() {
+        let bytes = raw_fixture(
+            0x1234_5678,
+            &[raw_record(0x4000_0010, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0])],
+        );
+        let parsed = EdgeFile::parse(&bytes).unwrap();
+        let records = [EdgeRecord {
+            origin: Some(0),
+            current: parsed.segments[0],
+        }];
+        let mut source = parsed;
+        source.header = source.header.wrapping_add(1);
+        let error = serialized_edg(&bytes, &source, &records).err().unwrap();
+        assert!(error.to_string().contains("did not round-trip"), "{error}");
     }
 }
