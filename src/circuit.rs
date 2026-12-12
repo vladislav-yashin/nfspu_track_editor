@@ -879,7 +879,7 @@ pub(crate) mod tests {
         assert!(serde_json::from_value::<Circuit>(json).is_err());
     }
 
-    pub(crate) fn road_template() -> Vec<u8> {
+    fn road_template() -> Vec<u8> {
         let mut bytes = vec![0; 76];
         bytes[0..4].copy_from_slice(&1_u32.to_le_bytes());
         bytes[4..8].copy_from_slice(&4_u32.to_le_bytes());
@@ -893,6 +893,14 @@ pub(crate) mod tests {
             ],
         )
         .unwrap()
+    }
+
+    pub(crate) fn raw_road_geometry(route: &Circuit) -> Vec<u8> {
+        route
+            .prepare_road()
+            .unwrap()
+            .geometry(&road_template())
+            .unwrap()
     }
 
     #[test]

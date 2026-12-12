@@ -708,7 +708,7 @@ fn strip_corners(count: usize, index_at: impl Fn(usize) -> usize) -> Vec<usize> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         circuit::{ROAD_DRAW_FLAGS, is_generated_road, road_crp},
@@ -834,7 +834,7 @@ mod tests {
         );
     }
 
-    fn decode_articles(crp: &Crp, data: &[u8]) -> (Vec<ArticleMeshes>, usize) {
+    pub(crate) fn decode_articles(crp: &Crp, data: &[u8]) -> (Vec<ArticleMeshes>, usize) {
         let articles = crp.articles(data).unwrap();
         let mut skipped = 0;
         let mut decoded = Vec::with_capacity(articles.len());

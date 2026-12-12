@@ -178,10 +178,11 @@ pub struct GameplayError {
     pub surface_type: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub article_id: Option<usize>,
+    // Keep the less common IDs out of line so the typed error stays compact.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub primitive_id: Option<usize>,
+    pub primitive_id: Option<Box<usize>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub edge_id: Option<usize>,
+    pub edge_id: Option<Box<usize>>,
 }
 
 impl GameplayError {
@@ -434,7 +435,7 @@ impl Gameplay {
 pub(crate) fn apply_surfaces(
     surfaces: &mut [u8],
     assignments: &[SurfaceAssignment],
-) -> anyhow::Result<()> {
+) -> Result<(), GameplayError> {
     for assignment in assignments {
         let SurfaceAssignment {
             first_section,
@@ -454,8 +455,7 @@ pub(crate) fn apply_surfaces(
                         "Invalid surface {surface_type} for sections {first_section}..{end_section}"
                     ),
                 )
-            }
-            .into());
+            });
         }
         surfaces[first_section..end_section].fill(surface_type as u8);
     }

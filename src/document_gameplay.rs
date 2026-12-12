@@ -471,7 +471,7 @@ fn invalid_primitive(edit: PrimitiveSurfaceAssignment) -> GameplayError {
     GameplayError {
         surface_type: Some(edit.surface_type),
         article_id: Some(edit.article_id),
-        primitive_id: Some(edit.primitive_id),
+        primitive_id: Some(Box::new(edit.primitive_id)),
         ..GameplayError::new(
             "invalid_surface",
             format!(

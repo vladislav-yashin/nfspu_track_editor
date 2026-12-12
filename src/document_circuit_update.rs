@@ -163,7 +163,7 @@ impl Document {
                 .map(|offset| offset / RECORD_SIZE);
             let record = edge_id.map_or_else(|| "header".to_owned(), |id| format!("edge {id}"));
             return Err(GameplayError {
-                edge_id,
+                edge_id: edge_id.map(Box::new),
                 ..edge_error(&format!(
                     "EDG {record} differs from the generated barriers; restore the generated EDG or express the edit as route barrier settings"
                 ))
@@ -240,20 +240,32 @@ fn preserve_indexed(
 mod tests {
     use super::*;
     use crate::{
-        circuit::tests::{oval, road_template},
+        circuit::tests::{oval, raw_road_geometry},
         circuit_gameplay::{Direction, SectionRange, SurfaceAssignment},
         collision_edges::{CollisionEdges, EdgeReplacement},
-        crp_export::{NewPart, primitive_parts, sort_parts, write_circuit},
-        document::track_fixture,
-        objects::{LibraryAsset, MeshKey},
+        crp_export::{NewPart, copy_parts, primitive_parts, sort_parts, write_circuit},
+        document::{ObjectEdit, track_fixture},
+        objects::{LibraryAsset, MeshKey, read_crp},
+        track_geometry::tests::decode_articles,
     };
+    use nfs_assets::track::TrackGeometry;
     use nfs_formats::{
         crp::{Crp, tags},
         scn::Scene,
     };
     use std::{fs, path::Path};
 
-    fn document(root: &Path, route: &Circuit, geometry: Vec<u8>) -> Document {
+    fn generated_geometry(route: &Circuit) -> Vec<u8> {
+        crp_export::static_circuit(&raw_road_geometry(route), &route.id, &[], false)
+            .unwrap()
+            .0
+    }
+
+    fn document(root: &Path, route: &Circuit) -> Document {
+        document_with_geometry(root, route, generated_geometry(route))
+    }
+
+    fn document_with_geometry(root: &Path, route: &Circuit, geometry: Vec<u8>) -> Document {
         let mut files = track_fixture();
         files.id.clone_from(&route.id);
         let marker = root.join(files.marker());
@@ -261,7 +273,15 @@ mod tests {
         fs::write(marker, serde_json::to_vec(route).unwrap()).unwrap();
         let mut document =
             Document::new(root.to_owned(), files, vec![], &Scene::parse("").unwrap()).unwrap();
-        document.load_objects(vec![], Some(vec![]), geometry);
+        let crp = Crp::parse(&geometry).unwrap();
+        let (world, _) = decode_articles(&crp, &geometry);
+        let track = TrackGeometry {
+            world,
+            ..Default::default()
+        };
+        let mut objects = Vec::new();
+        read_crp(&crp, &geometry, &track, &mut objects).unwrap();
+        document.load_objects(objects, Some(vec![]), geometry);
         document.edges =
             Some(CollisionEdges::parse(route.prepare_gameplay().unwrap().edges).unwrap());
         document
@@ -295,11 +315,10 @@ mod tests {
     fn authored_racing_lines_use_the_regenerated_corridor_and_slice_count() {
         let root = tempfile::tempdir().unwrap();
         let original = oval();
-        let road = original.prepare_road().unwrap();
-        let geometry = road.geometry(&road_template()).unwrap();
-        let mut document = document(root.path(), &original, geometry);
-        let points = road
-            .slices
+        let mut document = document(root.path(), &original);
+        let points = original
+            .slices()
+            .unwrap()
             .iter()
             .map(|slice| slice.center.to_array())
             .collect::<Vec<_>>();
@@ -342,12 +361,7 @@ mod tests {
             first_section: 7,
             end_section: 8,
         });
-        let geometry = original
-            .prepare_road()
-            .unwrap()
-            .geometry(&road_template())
-            .unwrap();
-        let mut document = document(root.path(), &original, geometry);
+        let mut document = document(root.path(), &original);
         let assignment = SurfaceAssignment {
             first_section: 3,
             end_section: 5,
@@ -416,12 +430,7 @@ mod tests {
     fn edge_replacements_and_topology_changes_name_the_conflicting_record() {
         let root = tempfile::tempdir().unwrap();
         let original = oval();
-        let geometry = original
-            .prepare_road()
-            .unwrap()
-            .geometry(&road_template())
-            .unwrap();
-        let mut document = document(root.path(), &original, geometry);
+        let mut document = document(root.path(), &original);
         let proposed = resized(&original);
         document
             .replace_edges(&[EdgeReplacement {
@@ -432,7 +441,12 @@ mod tests {
             .unwrap();
         let error = reject(&document, proposed.clone(), "circuit_edge_override");
         assert_eq!(
-            error.downcast_ref::<GameplayError>().unwrap().edge_id,
+            error
+                .downcast_ref::<GameplayError>()
+                .unwrap()
+                .edge_id
+                .as_deref()
+                .copied(),
             Some(3)
         );
         document.edges =
@@ -440,22 +454,21 @@ mod tests {
         document.delete_edges(&[7]).unwrap();
         let error = reject(&document, proposed, "circuit_edge_override");
         assert_eq!(
-            error.downcast_ref::<GameplayError>().unwrap().edge_id,
+            error
+                .downcast_ref::<GameplayError>()
+                .unwrap()
+                .edge_id
+                .as_deref()
+                .copied(),
             Some(7)
         );
     }
 
     #[test]
-    fn primitive_overrides_and_saved_mesh_changes_name_the_road_article() {
+    fn primitive_overrides_and_saved_mesh_changes_name_the_road_primitive() {
         let root = tempfile::tempdir().unwrap();
         let original = oval();
-        let template = road_template();
-        let geometry = original
-            .prepare_road()
-            .unwrap()
-            .geometry(&template)
-            .unwrap();
-        let mut document = document(root.path(), &original, geometry);
+        let mut document = document(root.path(), &original);
         std::sync::Arc::make_mut(&mut document.gameplay)
             .installed_surfaces
             .insert((0, 3), 2);
@@ -466,7 +479,10 @@ mod tests {
             "circuit_primitive_surface_override",
         );
         let error = error.downcast_ref::<GameplayError>().unwrap();
-        assert_eq!((error.article_id, error.primitive_id), (Some(0), Some(3)));
+        assert_eq!(
+            (error.article_id, error.primitive_id.as_deref().copied()),
+            (Some(0), Some(3))
+        );
         std::sync::Arc::make_mut(&mut document.gameplay)
             .installed_surfaces
             .clear();
@@ -475,11 +491,94 @@ mod tests {
         for point in &mut shifted.centerline {
             point[1] += 1.0;
         }
-        document.track_geometry = shifted.prepare_road().unwrap().geometry(&template).unwrap();
+        document.track_geometry = generated_geometry(&shifted);
         let error = reject(&document, proposed, "circuit_mesh_override");
+        assert!(error.to_string().contains("section 0, primitive 0"));
+        let error = error.downcast_ref::<GameplayError>().unwrap();
+        assert_eq!(
+            (
+                error.article_id,
+                error.section,
+                error.primitive_id.as_deref().copied()
+            ),
+            (Some(0), Some(0), Some(0))
+        );
+    }
+
+    #[test]
+    fn generated_visual_articles_follow_road_growth_and_shrinkage() {
+        let root = tempfile::tempdir().unwrap();
+        let original = oval();
+        let grown = resized(&original);
+        let [grown_count, original_count] =
+            [(&original, &grown), (&grown, &original)].map(|(current, proposed)| {
+                let document = document(root.path(), current);
+                let prepared = document
+                    .preflight_circuit_update(proposed.clone(), None)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(prepared.edges, proposed.prepare_gameplay().unwrap().edges);
+                let rebuilt = Crp::parse(&prepared.geometry).unwrap();
+                let articles = rebuilt.articles(&prepared.geometry).unwrap();
+                let expected_bytes = generated_geometry(proposed);
+                let expected = Crp::parse(&expected_bytes).unwrap();
+                let expected_articles = expected.articles(&expected_bytes).unwrap();
+                let expected_materials = expected.materials(&expected_bytes).unwrap();
+                let rebuilt_materials = rebuilt.materials(&prepared.geometry).unwrap();
+                assert_eq!(articles.len(), expected_articles.len());
+                let mut visuals = 0;
+                for (actual, expected_article) in articles.iter().zip(&expected_articles) {
+                    let actual = rebuilt
+                        .article_geometry(&prepared.geometry, actual)
+                        .unwrap();
+                    let expected = expected
+                        .article_geometry(&expected_bytes, expected_article)
+                        .unwrap();
+                    assert_eq!(actual.name, expected.name);
+                    if actual.name.starts_with("Circuit surface ") {
+                        visuals += 1;
+                        assert_eq!(actual.base.unwrap().flags, crate::circuit::VISUAL_FLAGS);
+                        assert_eq!(actual.primitives.len(), expected.primitives.len());
+                        for (actual, expected) in actual.primitives.iter().zip(&expected.primitives)
+                        {
+                            assert_eq!(actual.positions, expected.positions);
+                            assert_eq!(actual.vertex_indices, expected.vertex_indices);
+                            let actual_material = &rebuilt_materials[usize::from(actual.material)];
+                            let expected_material =
+                                &expected_materials[usize::from(expected.material)];
+                            assert_eq!(actual_material.texture, expected_material.texture);
+                            assert_eq!(actual_material.flags, expected_material.flags);
+                        }
+                    }
+                }
+                assert!(visuals > 0);
+                articles.len()
+            });
+        assert!(grown_count > original_count);
+    }
+
+    #[test]
+    fn moved_generated_visual_object_blocks_preflight() {
+        let root = tempfile::tempdir().unwrap();
+        let original = oval();
+        let mut document = document(root.path(), &original);
+        let object = document
+            .objects()
+            .find(|object| object.name.starts_with("Circuit surface "))
+            .unwrap();
+        let MeshKey::Crp(article_id) = object.source else {
+            panic!("generated visual must come from the CRP");
+        };
+        let mut position = object.transform.position;
+        position[1] += 1.0;
+        document
+            .edit_object(object.id, ObjectEdit::Move(position))
+            .unwrap();
+        let error = reject(&document, resized(&original), "circuit_mesh_override");
+        assert!(error.to_string().contains("has a direct road mesh edit"));
         assert_eq!(
             error.downcast_ref::<GameplayError>().unwrap().article_id,
-            Some(0)
+            Some(article_id)
         );
     }
 
@@ -488,10 +587,9 @@ mod tests {
     fn visual_fixture(road: &[u8]) -> (Vec<u8>, Vec<LibraryAsset>) {
         let crp = Crp::parse(road).unwrap();
         let articles = crp.articles(road).unwrap();
-        let copy = |entry| NewPart::copy(&crp, road, entry).unwrap();
         let mut runs: Vec<_> = articles
             .iter()
-            .map(|article| article.parts.iter().map(copy).collect())
+            .map(|article| copy_parts(&crp, road, &article.parts).unwrap())
             .collect();
         let mut assets = Vec::new();
         for (index, article) in articles.iter().enumerate() {
@@ -524,7 +622,7 @@ mod tests {
             .filter(|entry| !entry.is_level(tags::ARTI))
             .chain(&crp.material_entries);
         (
-            write_circuit(runs, levels.map(copy).collect()).unwrap(),
+            write_circuit(runs, copy_parts(&crp, road, levels).unwrap()).unwrap(),
             assets,
         )
     }
@@ -534,10 +632,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut original = oval();
         original.use_imported_road = true;
-        let road = original.prepare_road().unwrap();
-        let raw = road.geometry(&road_template()).unwrap();
+        let raw = raw_road_geometry(&original);
         let (geometry, assets) = visual_fixture(&raw);
-        let mut document = document(root.path(), &original, geometry.clone());
+        let mut document = document_with_geometry(root.path(), &original, geometry.clone());
         document.assets = assets.clone();
         for asset in &assets {
             document

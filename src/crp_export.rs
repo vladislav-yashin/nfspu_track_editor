@@ -1,13 +1,15 @@
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
+#[cfg(test)]
+use nfs_formats::crp::ArticleGeometry;
 use nfs_formats::{
-    crp::{ArticleGeometry, Base, Crp, CrpEntry, Material, Primitive, prim_type, tags},
+    crp::{Base, Crp, CrpEntry, Material, Primitive, prim_type, tags},
     refpack::maybe_decompress,
 };
 
+#[cfg(test)]
+use crate::{circuit::Slice, circuit_gameplay::GameplayError};
 use crate::{
-    circuit::Slice,
-    circuit_gameplay::GameplayError,
     object_import::{AlphaMode, Asset},
     objects::{MeshKey, Object},
 };
@@ -21,6 +23,7 @@ const DRAWS_PER_ARTICLE: usize = 8;
 
 /// Replace generated runs and simulation data while keeping authored article
 /// indices and material bindings stable for existing document objects.
+#[cfg(test)]
 pub(crate) fn replace_circuit_road(
     original: &[u8],
     road: &[u8],
@@ -54,7 +57,7 @@ pub(crate) fn replace_circuit_road(
                 surface_overrides.range((id, 0)..=(id, usize::MAX)).next()
             {
                 return Err(GameplayError {
-                    primitive_id: Some(primitive),
+                    primitive_id: Some(Box::new(primitive)),
                     surface_type: Some(i64::from(surface)),
                     ..article_error(
                         "circuit_primitive_surface_override",
@@ -74,14 +77,28 @@ pub(crate) fn replace_circuit_road(
                     "has a direct road mesh edit; revert the edit before replacing the route"
                 )
             );
-            if collision {
-                ensure!(
-                    matches_circuit_collision(&geometry, current_slices, &mut found_sections),
-                    article_error(
+            if collision
+                && let Err((section, primitive_id)) =
+                    matches_circuit_collision(&geometry, current_slices, &mut found_sections)
+            {
+                let location = match (section, primitive_id) {
+                    (Some(section), Some(primitive)) => {
+                        format!(" at section {section}, primitive {primitive}")
+                    }
+                    (Some(section), None) => format!(" starting at section {section}"),
+                    _ => String::new(),
+                };
+                return Err(GameplayError {
+                    section,
+                    primitive_id: primitive_id.map(Box::new),
+                    ..article_error(
                         "circuit_mesh_override",
-                        "does not match the current route ribbon; restore the generated collision mesh before replacing the route"
+                        &format!(
+                            "does not match the current route ribbon{location}; restore the generated collision mesh before replacing the route"
+                        ),
                     )
-                );
+                }
+                .into());
             }
             if let Some(article) = replacement.next() {
                 articles.push(copy_parts(&rebuilt, road, &article.parts)?);
@@ -132,25 +149,30 @@ pub(crate) fn replace_circuit_road(
     write_circuit(articles, levels)
 }
 
+#[cfg(test)]
 fn matches_circuit_collision(
     article: &ArticleGeometry,
     slices: &[Slice],
     found_sections: &mut [bool],
-) -> bool {
+) -> std::result::Result<(), (Option<usize>, Option<usize>)> {
     let Some(start) = article
         .name
         .strip_prefix("Road ")
         .and_then(|start| start.parse::<usize>().ok())
     else {
-        return false;
+        return Err((None, None));
     };
-    if article.transform.is_some()
-        || article.primitives.is_empty()
-        || start.saturating_add(article.primitives.len()) > slices.len()
-    {
-        return false;
+    if article.transform.is_some() || article.primitives.is_empty() {
+        return Err((Some(start), None));
     }
-    for (section, primitive) in (start..).zip(&article.primitives) {
+    if start.saturating_add(article.primitives.len()) > slices.len() {
+        return Err((
+            Some(start.max(slices.len())),
+            Some(slices.len().saturating_sub(start)),
+        ));
+    }
+    for (primitive_id, primitive) in article.primitives.iter().enumerate() {
+        let section = start + primitive_id;
         let a = slices[section];
         let b = slices[(section + 1) % slices.len()];
         let corners = [a.left_edge, b.left_edge, a.right_edge, b.right_edge];
@@ -163,14 +185,15 @@ fn matches_circuit_collision(
                     .any(|&position| corner.distance_squared(Vec3::from_array(position)) <= 1e-6)
             })
         {
-            return false;
+            return Err((Some(section), Some(primitive_id)));
         }
         found_sections[section] = true;
     }
-    true
+    Ok(())
 }
 
-fn copy_parts<'a>(
+#[cfg(test)]
+pub(crate) fn copy_parts<'a>(
     crp: &Crp,
     bytes: &[u8],
     parts: impl IntoIterator<Item = &'a CrpEntry>,
@@ -793,7 +816,7 @@ pub(crate) fn surface_materials(
 }
 
 impl NewPart {
-    pub(crate) fn copy(crp: &Crp, source: &[u8], entry: &CrpEntry) -> Result<Self> {
+    fn copy(crp: &Crp, source: &[u8], entry: &CrpEntry) -> Result<Self> {
         let offset = table_offset(entry);
         Ok(Self {
             tag: source[offset..offset + 4].try_into()?,
