@@ -4,19 +4,23 @@
 //! start-rotated native `SimD` table. Native slices keep the table's own order
 //! and derive their edges from the independent side widths.
 //!
-//! Meshes are projected from the effective lowest LOD of every article. Their
-//! vertices and indexed polygons keep the source article, primitive, material
-//! and transform identities used by the editor and future mesh tools.
+//! Meshes are projected from the raw, unbaked source primitives at each
+//! article's effective lowest LOD. Vertices, polygons and instances keep the
+//! source identities, corner order, materials and optional UVs used by the
+//! editor and future mesh tools. The committed object transform is recorded
+//! once per instance and is never baked into the source vertex positions.
 
 use crate::{
-    circuit::Circuit,
+    circuit::{Circuit, ROAD_DRAW_FLAGS, is_generated_road},
     objects::{MeshKey, Object},
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
-use nfs_assets::track::{ArticleMeshes, TrackGeometry};
-use nfs_formats::{bytes::read_f32, crp::Crp};
-use std::collections::HashMap;
+use nfs_formats::{
+    bytes::read_f32,
+    crp::{ArticleGeometry, Crp, Primitive, prim_type},
+};
+use std::collections::{HashMap, HashSet};
 
 const SLICE_RECORD_BYTES: usize = 80;
 
@@ -158,7 +162,9 @@ pub(crate) struct MeshRecord {
     pub lod: u8,
     pub name: String,
     pub tag: u32,
-    /// Whether the article carries drawable geometry.
+    /// Whether any effective polygon is in the renderer's draw list. Generated
+    /// road articles whose primitives lost [`ROAD_DRAW_FLAGS`] are collision
+    /// only even though their polygons still exist.
     pub visual: bool,
     /// Whether the article contributes collision geometry.
     pub collision: bool,
@@ -168,20 +174,42 @@ pub(crate) struct MeshRecord {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct VertexRecord {
     pub mesh_id: usize,
+    /// Source `vt` index: the primitive's vertex-window start plus its local
+    /// index. Primitives sharing a source window share this ID.
     pub vertex_id: usize,
     pub position: Vec3,
 }
 
-/// One indexed triangle with its own corner UVs and material binding.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// One source polygon with its ordered corner IDs and optional per-corner UVs.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PolygonRecord {
     pub mesh_id: usize,
     pub polygon_id: usize,
-    pub vertex_ids: [usize; 3],
-    pub uvs: [[f32; 2]; 3],
+    /// Source `vt` IDs in the primitive's own corner order: three for a
+    /// triangle or four for a quad. Winding is not flipped.
+    pub vertex_ids: Vec<usize>,
+    /// Per-corner UVs parallel to `vertex_ids`; `None` when the source
+    /// primitive carries no UV stream.
+    pub uvs: Option<Vec<[f32; 2]>>,
     pub material: u16,
     /// The primitive's position in the source article's primitive list.
     pub primitive_index: usize,
+}
+
+/// One effective source article whose geometry is projected.
+///
+/// `geometry` must be the **unbaked** article-local CRP source. The article's
+/// static placement (`tr`) is intentionally absent: committed
+/// [`InstanceRecord::transform`] values are the effective local-to-world
+/// matrices and are applied exactly once by consumers, never baked into these
+/// vertex positions.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SourceArticle<'a> {
+    pub source: MeshSource,
+    pub article_index: usize,
+    /// Whether the article's bundle contributes collision geometry.
+    pub collides: bool,
+    pub geometry: &'a ArticleGeometry,
 }
 
 /// One effective placement of a mesh in world space.
@@ -197,7 +225,7 @@ pub(crate) struct InstanceRecord {
 /// complete geometry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ProjectionDiagnostics {
-    /// Primitives the track decoder skipped as unsupported.
+    /// Effective-LOD primitives the source decoder skipped as unsupported.
     pub skipped_primitives: usize,
     /// Committed objects whose mesh is not part of the effective geometry.
     pub missing_instances: usize,
@@ -223,28 +251,41 @@ pub(crate) struct GeometryProjection {
 /// Projects the effective source meshes and every committed object placement.
 ///
 /// Mesh IDs follow the source order: world articles first, then library
-/// articles, each in CRP article order. Vertices and polygons are numbered
-/// within their mesh. Library meshes are stored once and referenced by every
-/// placed instance.
+/// articles, preserving the input order within each group. Vertices and
+/// polygons keep their source identities and numbering within a mesh. Library
+/// meshes are stored once and referenced by every placed instance. Repeated
+/// library tags resolve to the first article that actually carries polygons,
+/// mirroring [`crate::import::drawable_articles`].
 pub(crate) fn project_geometry(
-    geometry: &TrackGeometry,
+    articles: &[SourceArticle<'_>],
     objects: &[Object],
 ) -> Result<GeometryProjection> {
-    let mut meshes = Vec::with_capacity(geometry.world.len() + geometry.library.len());
+    let mut meshes = Vec::with_capacity(articles.len());
     let mut vertices = Vec::new();
     let mut polygons = Vec::new();
-    for (source, articles) in [
-        (MeshSource::World, geometry.world.as_slice()),
-        (MeshSource::Library, geometry.library.as_slice()),
-    ] {
-        for article in articles {
-            project_article(source, article, &mut meshes, &mut vertices, &mut polygons)?;
+    let mut skipped_primitives = 0;
+    for source in [MeshSource::World, MeshSource::Library] {
+        for article in articles.iter().filter(|article| article.source == source) {
+            project_article(
+                article,
+                &mut meshes,
+                &mut vertices,
+                &mut polygons,
+                &mut skipped_primitives,
+            )?;
         }
     }
 
+    let meshes_with_polygons: HashSet<_> = polygons.iter().map(|polygon| polygon.mesh_id).collect();
     let mut world_meshes = HashMap::new();
     let mut library_meshes = HashMap::new();
     for mesh in &meshes {
+        // Empty articles cannot host an addressable instance. Library tags
+        // resolve only against articles with actual polygons, like
+        // `import::drawable_articles`'s empty check.
+        if !meshes_with_polygons.contains(&mesh.mesh_id) {
+            continue;
+        }
         match mesh.source {
             MeshSource::World => {
                 world_meshes
@@ -264,6 +305,9 @@ pub(crate) fn project_geometry(
             MeshKey::Scn(tag) => library_meshes.get(&tag).copied(),
         };
         match mesh_id {
+            // `model()` is the baked effective placement. Source vertices are
+            // unbaked, so the matrix is recorded once and never composed with
+            // the article transform again.
             Some(mesh_id) => instances.push(InstanceRecord {
                 object_id: object.id,
                 mesh_id,
@@ -279,97 +323,183 @@ pub(crate) fn project_geometry(
         polygons,
         instances,
         diagnostics: ProjectionDiagnostics {
-            skipped_primitives: geometry.skipped_primitives,
+            skipped_primitives,
             missing_instances,
         },
     })
 }
 
 fn project_article(
-    source: MeshSource,
-    article: &ArticleMeshes,
+    input: &SourceArticle<'_>,
     meshes: &mut Vec<MeshRecord>,
     vertices: &mut Vec<VertexRecord>,
     polygons: &mut Vec<PolygonRecord>,
+    skipped_primitives: &mut usize,
 ) -> Result<()> {
-    let mesh_id = meshes.len();
-    let (lod, parts) = match article.lods.first() {
-        Some((lod, parts)) => (*lod, parts.as_slice()),
-        None => (0, article.meshes()),
+    let Some(lod) = input
+        .geometry
+        .primitives
+        .iter()
+        .map(|primitive| primitive.lod)
+        .min()
+    else {
+        return Ok(());
     };
-    let mut vertex_count = 0;
+    let mesh_id = meshes.len();
+    let name = input.geometry.name.clone();
+    let tag = input
+        .geometry
+        .base
+        .as_ref()
+        .map_or(0, |base| base.tag_u32());
+    let generated_road = is_generated_road(&name, tag);
+    let mut source_vertices = HashSet::new();
     let mut polygon_count = 0;
-    for part in parts {
-        ensure!(
-            part.prim_index != usize::MAX,
-            "Article {} primitive has no source identity",
-            article.index
-        );
-        ensure!(
-            part.mesh.indices.len() % 3 == 0,
-            "Article {} primitive {} does not contain complete triangles",
-            article.index,
-            part.prim_index
-        );
-        let first_vertex = vertex_count;
-        for vertex in &part.mesh.vertices {
-            vertices.push(VertexRecord {
-                mesh_id,
-                vertex_id: vertex_count,
-                position: Vec3::from(vertex.position),
-            });
-            vertex_count += 1;
+    let mut draws = false;
+    for (primitive_index, primitive) in input
+        .geometry
+        .primitives
+        .iter()
+        .enumerate()
+        .filter(|(_, primitive)| primitive.lod == lod)
+    {
+        let Some(corners) = source_corners(primitive, skipped_primitives) else {
+            continue;
+        };
+        let window = usize::try_from(primitive.vt_first)
+            .context("Source vertex window is not addressable")?;
+        for (local, position) in primitive.positions.iter().enumerate() {
+            let vertex_id = window
+                .checked_add(local)
+                .context("Source vertex ID overflows")?;
+            if source_vertices.insert(vertex_id) {
+                vertices.push(VertexRecord {
+                    mesh_id,
+                    vertex_id,
+                    position: Vec3::from(*position),
+                });
+            }
         }
-        for triangle in part.mesh.indices.as_chunks::<3>().0 {
-            let mut vertex_ids = [0; 3];
-            let mut uvs = [[0.0; 2]; 3];
-            for (corner, &index) in triangle.iter().enumerate() {
-                let local =
-                    usize::try_from(index).context("Mesh vertex index is not addressable")?;
-                let vertex = part.mesh.vertices.get(local).with_context(|| {
-                    format!(
-                        "Article {} primitive {} references vertex {local} outside its {} vertices",
-                        article.index,
-                        part.prim_index,
-                        part.mesh.vertices.len()
-                    )
-                })?;
-                vertex_ids[corner] = first_vertex + local;
-                uvs[corner] = vertex.uv;
+        draws |= primitive.flags & ROAD_DRAW_FLAGS != 0;
+        let corners_per_polygon = if primitive.prim_type == prim_type::QUADS {
+            4
+        } else {
+            3
+        };
+        for corners in corners.chunks_exact(corners_per_polygon) {
+            let mut vertex_ids = Vec::with_capacity(corners_per_polygon);
+            let mut uvs =
+                (!primitive.uvs.is_empty()).then(|| Vec::with_capacity(corners_per_polygon));
+            for &corner in corners {
+                let local = primitive
+                    .vertex_indices
+                    .get(corner)
+                    .map_or(corner, |&index| usize::from(index));
+                let vertex_id = window
+                    .checked_add(local)
+                    .context("Source vertex ID overflows")?;
+                ensure!(
+                    source_vertices.contains(&vertex_id),
+                    "Article {} primitive {primitive_index} references source vertex {vertex_id} outside its window",
+                    input.article_index
+                );
+                vertex_ids.push(vertex_id);
+                if let Some(uvs) = uvs.as_mut() {
+                    let uv_index = primitive
+                        .uv_indices
+                        .get(corner)
+                        .map_or(corner, |&index| usize::from(index));
+                    let uv = primitive.uvs.get(uv_index).with_context(|| {
+                        format!(
+                            "Article {} primitive {primitive_index} references UV {uv_index} outside its {} UVs",
+                            input.article_index,
+                            primitive.uvs.len()
+                        )
+                    })?;
+                    uvs.push(*uv);
+                }
             }
             polygons.push(PolygonRecord {
                 mesh_id,
                 polygon_id: polygon_count,
                 vertex_ids,
                 uvs,
-                material: part.material,
-                primitive_index: part.prim_index,
+                material: primitive.material,
+                primitive_index,
             });
             polygon_count += 1;
         }
     }
     meshes.push(MeshRecord {
         mesh_id,
-        source,
-        article_index: article.index,
+        source: input.source,
+        article_index: input.article_index,
         lod,
-        name: article.name.clone(),
-        tag: article.tag,
-        visual: polygon_count > 0,
-        collision: article.collides,
+        name,
+        tag,
+        visual: polygon_count > 0 && (!generated_road || draws),
+        collision: input.collides && polygon_count > 0,
     });
     Ok(())
+}
+
+/// Raw corner positions of a primitive's expanded polygons, in the primitive's
+/// own index-array positions. Quads stay a single four-corner polygon.
+fn source_corners(primitive: &Primitive, skipped: &mut usize) -> Option<Vec<usize>> {
+    let sequence = if primitive.colors.is_empty() {
+        primitive.positions.len()
+    } else {
+        primitive.colors.len().min(primitive.positions.len())
+    };
+    let corners = match (primitive.prim_type, primitive.vertex_indices.is_empty()) {
+        (prim_type::LIST, false) if primitive.vertex_indices.len().is_multiple_of(3) => {
+            (0..primitive.vertex_indices.len()).collect()
+        }
+        (prim_type::LIST, true) if sequence.is_multiple_of(3) => (0..sequence).collect(),
+        (prim_type::STRIP, false) => strip_corners(primitive.vertex_indices.len(), |index| {
+            usize::from(primitive.vertex_indices[index])
+        }),
+        (prim_type::STRIP, true) => strip_corners(sequence, |index| index),
+        (prim_type::QUADS, true) if sequence.is_multiple_of(4) => (0..sequence).collect(),
+        _ => {
+            *skipped += 1;
+            return None;
+        }
+    };
+    Some(corners)
+}
+
+/// Expand a triangle strip into triangle corner positions in the file's order,
+/// dropping degenerate triangles that stitch separate strips together.
+fn strip_corners(count: usize, index_at: impl Fn(usize) -> usize) -> Vec<usize> {
+    let mut corners = Vec::new();
+    for corner in 0..count.saturating_sub(2) {
+        let triangle = if corner % 2 == 0 {
+            [corner, corner + 1, corner + 2]
+        } else {
+            [corner + 1, corner, corner + 2]
+        };
+        let [a, b, c] = triangle.map(&index_at);
+        if a == b || b == c || a == c {
+            continue;
+        }
+        corners.extend_from_slice(&triangle);
+    }
+    corners
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        circuit::road_crp,
-        crp_export::{NewPart, primitive_parts, sort_parts, write_circuit},
-        objects::{read_crp, read_scn},
+        circuit::{ROAD_DRAW_FLAGS, is_generated_road, road_crp},
+        crp_export::{NewPart, primitive_parts, sort_parts, static_circuit, write_circuit},
+        objects::{Object, Transform, read_crp, read_scn},
     };
-    use nfs_assets::mesh::article_parts;
+    use nfs_assets::{
+        mesh::article_parts,
+        track::{ArticleMeshes, TrackGeometry},
+    };
     use nfs_formats::crp::{ArticleGeometry, Primitive, prim_type, tags};
     use std::collections::HashSet;
 
@@ -514,7 +644,33 @@ mod tests {
         (decoded, skipped)
     }
 
-    fn library_crp(source: &ArticleGeometry, tag: u32) -> Vec<u8> {
+    fn decode_raw(crp: &Crp, data: &[u8]) -> Vec<ArticleGeometry> {
+        crp.articles(data)
+            .unwrap()
+            .iter()
+            .map(|article| crp.article_geometry(data, article).unwrap())
+            .collect()
+    }
+
+    fn source_articles<'a>(
+        source: MeshSource,
+        articles: &'a [ArticleMeshes],
+        raw: &'a [ArticleGeometry],
+    ) -> Vec<SourceArticle<'a>> {
+        assert_eq!(articles.len(), raw.len());
+        articles
+            .iter()
+            .zip(raw)
+            .map(|(article, geometry)| SourceArticle {
+                source,
+                article_index: article.index,
+                collides: article.collides,
+                geometry,
+            })
+            .collect()
+    }
+
+    fn library_parts(primitives: &[Primitive], tag: u32, name: &str) -> Vec<NewPart> {
         let mut base = vec![0; 112];
         base[0..4].copy_from_slice(&0x8000u32.to_le_bytes());
         base[12..16].copy_from_slice(&1u32.to_le_bytes());
@@ -523,23 +679,44 @@ mod tests {
         base[100..104].copy_from_slice(&1u32.to_le_bytes());
         base[106..108].copy_from_slice(&0x0fffu16.to_le_bytes());
         base[110..112].copy_from_slice(&u16::MAX.to_le_bytes());
-        let primitives = source
-            .primitives
-            .iter()
-            .take(1)
-            .cloned()
-            .collect::<Vec<_>>();
         let mut parts = vec![
             NewPart::level(tags::BASE, base),
-            NewPart::level(tags::NAME, b"Library\0".to_vec()),
+            NewPart::level(tags::NAME, format!("{name}\0").into_bytes()),
         ];
-        parts.extend(primitive_parts(&primitives).unwrap());
+        parts.extend(primitive_parts(primitives).unwrap());
         sort_parts(&mut parts[2..]);
+        parts
+    }
+
+    fn library_crp(source: &ArticleGeometry, tag: u32) -> Vec<u8> {
         write_circuit(
-            vec![parts],
+            vec![library_parts(&source.primitives[..1], tag, "Library")],
             vec![NewPart::level(tags::NAME, b"Library\0".to_vec())],
         )
         .unwrap()
+    }
+
+    fn quad_primitive(material: u16) -> Primitive {
+        Primitive {
+            lod: 0,
+            prim_type: prim_type::QUADS,
+            flags: 0x0202,
+            material,
+            key_hi: 0x8000,
+            sphere: [1.0, 0.0, 1.0, 2.0],
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [2.0, 0.0, 2.0],
+                [0.0, 0.0, 2.0],
+            ],
+            normals: vec![],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            colors: vec![0xffff_ffff; 4],
+            vertex_indices: vec![],
+            uv_indices: vec![],
+            vt_first: 0,
+        }
     }
 
     fn prop_scene(tag: u32) -> Vec<u8> {
@@ -571,52 +748,41 @@ mod tests {
             start,
         )
         .unwrap();
-        let road_crp_parsed = Crp::parse(&road).unwrap();
-        let (world, mut skipped) = decode_articles(&road_crp_parsed, &road);
+        let road_parsed = Crp::parse(&road).unwrap();
+        let (world, skipped) = decode_articles(&road_parsed, &road);
         assert!(!world.is_empty());
+        assert_eq!(skipped, 0);
+        let world_raw = decode_raw(&road_parsed, &road);
 
-        let road_articles = road_crp_parsed.articles(&road).unwrap();
-        let source = road_crp_parsed
-            .article_geometry(&road, &road_articles[0])
-            .unwrap();
         let prop = u32::from_le_bytes(*b"PROP");
-        let library = library_crp(&source, prop);
-        let library_crp_parsed = Crp::parse(&library).unwrap();
-        let (library_articles, library_skipped) = decode_articles(&library_crp_parsed, &library);
+        let library = library_crp(&world_raw[0], prop);
+        let library_parsed = Crp::parse(&library).unwrap();
+        let (library_articles, skipped) = decode_articles(&library_parsed, &library);
         assert_eq!(library_articles.len(), 1);
-        skipped += library_skipped;
+        assert_eq!(skipped, 0);
+        let library_raw = decode_raw(&library_parsed, &library);
 
         let geometry = TrackGeometry {
             world,
             library: library_articles,
             instances: Vec::new(),
-            skipped_primitives: skipped,
+            skipped_primitives: 0,
         };
-        assert_eq!(geometry.skipped_primitives, 0);
-
         let mut objects = Vec::new();
-        read_crp(&road_crp_parsed, &road, &geometry, &mut objects).unwrap();
+        read_crp(&road_parsed, &road, &geometry, &mut objects).unwrap();
         read_scn(&prop_scene(prop), &mut objects).unwrap();
         assert_eq!(objects.len(), geometry.world.len() + 2);
 
-        let projection = project_geometry(&geometry, &objects).unwrap();
-        assert_eq!(
-            projection.meshes.len(),
-            geometry.world.len() + geometry.library.len()
-        );
+        let mut sources = source_articles(MeshSource::World, &geometry.world, &world_raw);
+        sources.extend(source_articles(
+            MeshSource::Library,
+            &geometry.library,
+            &library_raw,
+        ));
+        let projection = project_geometry(&sources, &objects).unwrap();
+        assert_eq!(projection.meshes.len(), sources.len());
         assert!(projection.diagnostics.is_complete());
 
-        let sources: Vec<(MeshSource, &ArticleMeshes)> = geometry
-            .world
-            .iter()
-            .map(|article| (MeshSource::World, article))
-            .chain(
-                geometry
-                    .library
-                    .iter()
-                    .map(|article| (MeshSource::Library, article)),
-            )
-            .collect();
         let mut positions = HashMap::new();
         let mut seen_vertices = HashSet::new();
         for vertex in &projection.vertices {
@@ -624,60 +790,82 @@ mod tests {
             positions.insert((vertex.mesh_id, vertex.vertex_id), vertex.position);
         }
 
-        let mut used_vertices = HashSet::new();
-        let mut expected_triangles = Vec::new();
-        let mut next_polygon = HashMap::new();
-        for (source, article) in &sources {
+        let mut total_polygons = 0;
+        for source in &sources {
             let mesh = projection
                 .meshes
                 .iter()
-                .find(|mesh| mesh.source == *source && mesh.article_index == article.index)
+                .find(|mesh| {
+                    mesh.source == source.source && mesh.article_index == source.article_index
+                })
                 .unwrap();
-            assert_eq!(mesh.name, article.name);
-            assert_eq!(mesh.tag, article.tag);
-            assert_eq!(mesh.lod, article.lods[0].0);
+            assert_eq!(mesh.name, source.geometry.name);
+            assert_eq!(
+                mesh.tag,
+                source
+                    .geometry
+                    .base
+                    .as_ref()
+                    .map_or(0, |base| base.tag_u32())
+            );
+            let lod = source
+                .geometry
+                .primitives
+                .iter()
+                .map(|primitive| primitive.lod)
+                .min()
+                .unwrap();
+            assert_eq!(mesh.lod, lod);
             assert!(mesh.visual);
             assert!(mesh.collision);
-            for part in article.meshes() {
-                for triangle in part.mesh.indices.as_chunks::<3>().0 {
-                    let mut expected_positions = [Vec3::ZERO; 3];
-                    let mut uvs = [[0.0; 2]; 3];
-                    for (corner, &index) in triangle.iter().enumerate() {
-                        let vertex = part.mesh.vertices[usize::try_from(index).unwrap()];
-                        expected_positions[corner] = Vec3::from(vertex.position);
-                        uvs[corner] = vertex.uv;
+            let mut actual = projection
+                .polygons
+                .iter()
+                .filter(|polygon| polygon.mesh_id == mesh.mesh_id);
+            let mut next_polygon = 0;
+            for (primitive_index, primitive) in source.geometry.primitives.iter().enumerate() {
+                if primitive.lod != lod {
+                    continue;
+                }
+                // The generated fixture and the copied library article are
+                // complete indexed triangle lists.
+                assert_eq!(primitive.prim_type, prim_type::LIST);
+                assert!(!primitive.vertex_indices.is_empty());
+                let window = usize::try_from(primitive.vt_first).unwrap();
+                for (triangle, corners) in primitive
+                    .vertex_indices
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    let polygon = actual.next().unwrap();
+                    assert_eq!(polygon.polygon_id, next_polygon);
+                    let mut expected_ids = Vec::new();
+                    let mut expected_uvs = Vec::new();
+                    for (offset, &local) in corners.iter().enumerate() {
+                        let local = usize::from(local);
+                        let vertex_id = window + local;
+                        expected_ids.push(vertex_id);
+                        assert_eq!(
+                            positions[&(mesh.mesh_id, vertex_id)],
+                            Vec3::from(primitive.positions[local])
+                        );
+                        let corner = triangle * 3 + offset;
+                        let uv_index = usize::from(primitive.uv_indices[corner]);
+                        expected_uvs.push(primitive.uvs[uv_index]);
                     }
-                    let polygon_id = next_polygon.entry(mesh.mesh_id).or_insert(0);
-                    expected_triangles.push((
-                        mesh.mesh_id,
-                        *polygon_id,
-                        expected_positions,
-                        uvs,
-                        part.material,
-                        part.prim_index,
-                    ));
-                    *polygon_id += 1;
+                    assert_eq!(polygon.vertex_ids, expected_ids);
+                    assert_eq!(polygon.uvs.as_deref(), Some(expected_uvs.as_slice()));
+                    assert_eq!(polygon.material, primitive.material);
+                    assert_eq!(polygon.primitive_index, primitive_index);
+                    next_polygon += 1;
                 }
             }
+            assert!(actual.next().is_none());
+            total_polygons += next_polygon;
         }
-        assert_eq!(projection.polygons.len(), expected_triangles.len());
-        for (polygon, expected) in projection.polygons.iter().zip(expected_triangles) {
-            assert_eq!(
-                (polygon.mesh_id, polygon.polygon_id),
-                (expected.0, expected.1)
-            );
-            let reconstructed = polygon
-                .vertex_ids
-                .map(|vertex_id| positions[&(polygon.mesh_id, vertex_id)]);
-            assert_eq!(reconstructed, expected.2);
-            assert_eq!(polygon.uvs, expected.3);
-            assert_eq!(polygon.material, expected.4);
-            assert_eq!(polygon.primitive_index, expected.5);
-            for vertex_id in polygon.vertex_ids {
-                assert!(used_vertices.insert((polygon.mesh_id, vertex_id)));
-            }
-        }
-        assert_eq!(used_vertices.len(), projection.vertices.len());
+        assert_eq!(projection.polygons.len(), total_polygons);
 
         assert_eq!(
             projection.instances.len(),
@@ -719,36 +907,18 @@ mod tests {
                 .map(|mesh| mesh.mesh_id)
         );
 
-        let moved_id = objects
+        let deleted_id = objects
             .iter()
             .find(|object| matches!(object.source, MeshKey::Scn(_)))
             .unwrap()
             .id;
-        objects[moved_id].transform.position[0] += 7.0;
-        let moved = project_geometry(&geometry, &objects).unwrap();
-        let moved_instance = moved
-            .instances
-            .iter()
-            .find(|instance| instance.object_id == moved_id)
-            .unwrap();
-        assert_eq!(moved_instance.transform, objects[moved_id].model());
-        assert_ne!(
-            moved_instance.transform,
-            projection
-                .instances
-                .iter()
-                .find(|instance| instance.object_id == moved_id)
-                .unwrap()
-                .transform
-        );
-
-        objects[moved_id].deleted = true;
-        let filtered = project_geometry(&geometry, &objects).unwrap();
+        objects[deleted_id].deleted = true;
+        let filtered = project_geometry(&sources, &objects).unwrap();
         assert!(
             filtered
                 .instances
                 .iter()
-                .all(|instance| instance.object_id != moved_id)
+                .all(|instance| instance.object_id != deleted_id)
         );
         assert_eq!(filtered.instances.len(), projection.instances.len() - 1);
         assert_eq!(filtered.meshes.len(), projection.meshes.len());
@@ -756,13 +926,330 @@ mod tests {
     }
 
     #[test]
-    fn skipped_primitives_are_reported_as_incomplete() {
-        let positions = vec![
+    fn source_polygons_keep_quad_identity_and_shared_vertex_ids() {
+        let mut quads = quad_primitive(3);
+        quads.positions = vec![
             [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 0.0, 2.0],
+            [0.0, 0.0, 2.0],
             [4.0, 0.0, 0.0],
-            [4.0, 0.0, 4.0],
-            [0.0, 0.0, 4.0],
+            [6.0, 0.0, 0.0],
+            [6.0, 0.0, 2.0],
+            [4.0, 0.0, 2.0],
         ];
+        quads.uvs = vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [2.0, 0.0],
+            [3.0, 0.0],
+            [3.0, 1.0],
+            [2.0, 1.0],
+        ];
+        quads.colors = vec![0xffff_ffff; 8];
+        let indexed = Primitive {
+            lod: 0,
+            prim_type: prim_type::LIST,
+            flags: 0x0202,
+            material: 4,
+            key_hi: 0,
+            sphere: [0.0; 4],
+            positions: vec![
+                [10.0, 0.0, 0.0],
+                [11.0, 0.0, 0.0],
+                [11.0, 0.0, 1.0],
+                [10.0, 0.0, 1.0],
+            ],
+            normals: vec![],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            colors: vec![0xffff_ffff; 6],
+            vertex_indices: vec![1, 0, 2, 1, 2, 3],
+            uv_indices: vec![1, 0, 2, 1, 2, 3],
+            vt_first: 0,
+        };
+        let bare = Primitive {
+            lod: 0,
+            prim_type: prim_type::LIST,
+            flags: 0x0202,
+            material: 5,
+            key_hi: 0,
+            sphere: [0.0; 4],
+            positions: vec![[20.0, 0.0, 0.0], [21.0, 0.0, 0.0], [20.0, 0.0, 1.0]],
+            normals: vec![],
+            uvs: vec![],
+            colors: vec![],
+            vertex_indices: vec![],
+            uv_indices: vec![],
+            vt_first: 0,
+        };
+        let mut parts = vec![NewPart::level(tags::NAME, b"Primitives\0".to_vec())];
+        parts.extend(primitive_parts(&[quads, indexed, bare]).unwrap());
+        sort_parts(&mut parts[1..]);
+        let bytes = write_circuit(
+            vec![parts],
+            vec![NewPart::level(tags::NAME, b"Primitives\0".to_vec())],
+        )
+        .unwrap();
+        let parsed = Crp::parse(&bytes).unwrap();
+        let raw = decode_raw(&parsed, &bytes);
+        assert_eq!(raw.len(), 1);
+        let sources = [SourceArticle {
+            source: MeshSource::World,
+            article_index: 0,
+            collides: true,
+            geometry: &raw[0],
+        }];
+
+        let projection = project_geometry(&sources, &[]).unwrap();
+        assert_eq!(projection.meshes.len(), 1);
+        assert_eq!(projection.meshes[0].name, "Primitives");
+        assert_eq!(projection.meshes[0].lod, 0);
+        assert!(projection.meshes[0].visual);
+        assert!(projection.meshes[0].collision);
+        assert_eq!(projection.vertices.len(), 15);
+        assert_eq!(
+            projection
+                .vertices
+                .iter()
+                .map(|vertex| vertex.vertex_id)
+                .collect::<Vec<_>>(),
+            (0..15).collect::<Vec<_>>()
+        );
+        assert_eq!(projection.polygons.len(), 5);
+        assert_eq!(projection.diagnostics.skipped_primitives, 0);
+        assert!(projection.diagnostics.is_complete());
+
+        assert_eq!(projection.polygons[0].vertex_ids, [0, 1, 2, 3]);
+        assert_eq!(
+            projection.polygons[0].uvs,
+            Some(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        );
+        assert_eq!(projection.polygons[0].material, 3);
+        assert_eq!(projection.polygons[0].primitive_index, 0);
+        assert_eq!(projection.polygons[1].vertex_ids, [4, 5, 6, 7]);
+        assert_eq!(
+            projection.polygons[1].uvs,
+            Some(vec![[2.0, 0.0], [3.0, 0.0], [3.0, 1.0], [2.0, 1.0]])
+        );
+        assert_eq!(projection.polygons[1].primitive_index, 0);
+
+        assert_eq!(projection.polygons[2].vertex_ids, [9, 8, 10]);
+        assert_eq!(
+            projection.polygons[2].uvs,
+            Some(vec![[1.0, 0.0], [0.0, 0.0], [1.0, 1.0]])
+        );
+        assert_eq!(projection.polygons[2].material, 4);
+        assert_eq!(projection.polygons[2].primitive_index, 1);
+        assert_eq!(projection.polygons[3].vertex_ids, [9, 10, 11]);
+        assert_eq!(
+            projection.polygons[3].uvs,
+            Some(vec![[1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        );
+        assert_eq!(projection.polygons[3].primitive_index, 1);
+
+        assert_eq!(projection.polygons[4].vertex_ids, [12, 13, 14]);
+        assert_eq!(projection.polygons[4].uvs, None);
+        assert_eq!(projection.polygons[4].material, 5);
+        assert_eq!(projection.polygons[4].primitive_index, 2);
+
+        let positions: HashMap<_, _> = projection
+            .vertices
+            .iter()
+            .map(|vertex| (vertex.vertex_id, vertex.position))
+            .collect();
+        assert_eq!(positions[&0], Vec3::new(0.0, 0.0, 0.0));
+        assert_eq!(positions[&4], Vec3::new(4.0, 0.0, 0.0));
+        assert_eq!(positions[&8], Vec3::new(10.0, 0.0, 0.0));
+        assert_eq!(positions[&9], Vec3::new(11.0, 0.0, 0.0));
+        assert_eq!(positions[&12], Vec3::new(20.0, 0.0, 0.0));
+        for polygon in &projection.polygons[2..4] {
+            assert!(polygon.vertex_ids.contains(&9));
+            assert!(polygon.vertex_ids.contains(&10));
+        }
+    }
+
+    #[test]
+    fn instance_transform_applies_effective_placement_once() {
+        let prop = u32::from_le_bytes(*b"PROP");
+        let bytes = write_circuit(
+            vec![library_parts(&[quad_primitive(9)], prop, "Prop")],
+            vec![NewPart::level(tags::NAME, b"Library\0".to_vec())],
+        )
+        .unwrap();
+        let parsed = Crp::parse(&bytes).unwrap();
+        let raw = decode_raw(&parsed, &bytes);
+        let sources = [SourceArticle {
+            source: MeshSource::Library,
+            article_index: 0,
+            collides: true,
+            geometry: &raw[0],
+        }];
+        let mut object = Object::scene_placement(
+            3,
+            "Prop".into(),
+            "Prop".into(),
+            prop,
+            Transform {
+                position: [4.0, 5.0, 6.0],
+                rotation_degrees: [0.0, 90.0, 0.0],
+            },
+        );
+
+        let first = project_geometry(&sources, std::slice::from_ref(&object)).unwrap();
+        let local = first
+            .vertices
+            .iter()
+            .find(|vertex| vertex.vertex_id == 2)
+            .unwrap()
+            .position;
+        let instance = first.instances[0];
+        let rotation = object.transform.rotation();
+        let expected_world = Vec3::new(4.0, 5.0, 6.0) + rotation * local;
+        assert!((instance.transform.transform_point3(local) - expected_world).length() < 1e-5);
+        assert_eq!(
+            instance.transform.w_axis.truncate(),
+            Vec3::new(4.0, 5.0, 6.0)
+        );
+
+        object.transform.position[0] = 11.0;
+        let moved = project_geometry(&sources, std::slice::from_ref(&object)).unwrap();
+        assert_eq!(moved.vertices, first.vertices);
+        let moved_instance = moved.instances[0];
+        assert_eq!(
+            moved_instance.transform.w_axis.truncate(),
+            Vec3::new(11.0, 5.0, 6.0)
+        );
+        let moved_world = Vec3::new(11.0, 5.0, 6.0) + rotation * local;
+        assert!((moved_instance.transform.transform_point3(local) - moved_world).length() < 1e-5);
+        let moved_delta = moved_instance.transform.transform_point3(local)
+            - instance.transform.transform_point3(local);
+        assert!((moved_delta - Vec3::X * 7.0).length() < 1e-5);
+    }
+
+    #[test]
+    fn empty_library_articles_do_not_shadow_tagged_meshes() {
+        let prop = u32::from_le_bytes(*b"PROP");
+        let quad = quad_primitive(7);
+        let bytes = write_circuit(
+            vec![
+                library_parts(&[], prop, "Empty"),
+                library_parts(std::slice::from_ref(&quad), prop, "Full"),
+            ],
+            vec![NewPart::level(tags::NAME, b"Library\0".to_vec())],
+        )
+        .unwrap();
+        let parsed = Crp::parse(&bytes).unwrap();
+        let raw = decode_raw(&parsed, &bytes);
+        assert_eq!(raw.len(), 2);
+        let sources = [
+            SourceArticle {
+                source: MeshSource::Library,
+                article_index: 0,
+                collides: true,
+                geometry: &raw[0],
+            },
+            SourceArticle {
+                source: MeshSource::Library,
+                article_index: 1,
+                collides: true,
+                geometry: &raw[1],
+            },
+        ];
+        let object = Object::scene_placement(
+            0,
+            "Prop".into(),
+            "Prop".into(),
+            prop,
+            Transform::new([4.0, 5.0, 6.0]),
+        );
+
+        let projection = project_geometry(&sources, std::slice::from_ref(&object)).unwrap();
+        assert_eq!(projection.meshes.len(), 1);
+        assert_eq!(projection.meshes[0].name, "Full");
+        assert_eq!(projection.polygons.len(), 1);
+        assert_eq!(projection.instances.len(), 1);
+        assert_eq!(
+            projection.instances[0].mesh_id,
+            projection.meshes[0].mesh_id
+        );
+        assert_eq!(projection.diagnostics.missing_instances, 0);
+        assert!(projection.diagnostics.is_complete());
+
+        let empty = write_circuit(
+            vec![library_parts(&[], prop, "Empty")],
+            vec![NewPart::level(tags::NAME, b"Library\0".to_vec())],
+        )
+        .unwrap();
+        let parsed = Crp::parse(&empty).unwrap();
+        let raw = decode_raw(&parsed, &empty);
+        let sources = [SourceArticle {
+            source: MeshSource::Library,
+            article_index: 0,
+            collides: true,
+            geometry: &raw[0],
+        }];
+        let projection = project_geometry(&sources, &[object]).unwrap();
+        assert!(projection.meshes.is_empty());
+        assert!(projection.instances.is_empty());
+        assert_eq!(projection.diagnostics.missing_instances, 1);
+        assert!(!projection.diagnostics.is_complete());
+    }
+
+    #[test]
+    fn collision_only_generated_road_is_not_visual() {
+        let circuit = banked_circuit();
+        let slices = circuit.slices().unwrap();
+        let road = road_crp(&template(), &slices, &circuit.id, &vec![1; slices.len()], 0).unwrap();
+        let (staged, placements) = static_circuit(&road, "collision_road", &[], false).unwrap();
+        assert!(placements.is_empty());
+        let parsed = Crp::parse(&staged).unwrap();
+        let (articles, skipped) = decode_articles(&parsed, &staged);
+        assert_eq!(skipped, 0);
+        let raw = decode_raw(&parsed, &staged);
+        let sources = source_articles(MeshSource::World, &articles, &raw);
+        let projection = project_geometry(&sources, &[]).unwrap();
+        assert!(projection.diagnostics.is_complete());
+
+        let collision = projection
+            .meshes
+            .iter()
+            .find(|mesh| is_generated_road(&mesh.name, mesh.tag))
+            .unwrap();
+        assert!(collision.collision);
+        assert!(!collision.visual);
+        assert!(
+            projection
+                .polygons
+                .iter()
+                .any(|polygon| polygon.mesh_id == collision.mesh_id)
+        );
+        let collision_raw = &raw[collision.article_index];
+        assert!(!collision_raw.primitives.is_empty());
+        assert!(
+            collision_raw
+                .primitives
+                .iter()
+                .all(|primitive| primitive.flags & ROAD_DRAW_FLAGS == 0)
+        );
+
+        let visual = projection
+            .meshes
+            .iter()
+            .find(|mesh| mesh.name.starts_with("Circuit surface "))
+            .unwrap();
+        assert!(visual.visual);
+        assert!(
+            projection
+                .polygons
+                .iter()
+                .any(|polygon| polygon.mesh_id == visual.mesh_id)
+        );
+    }
+
+    #[test]
+    fn skipped_primitives_are_reported_as_incomplete() {
         let supported = Primitive {
             lod: 0,
             prim_type: prim_type::LIST,
@@ -770,7 +1257,12 @@ mod tests {
             material: 1,
             key_hi: 0x8000,
             sphere: [2.0, 0.0, 2.0, 3.0],
-            positions: positions.clone(),
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [4.0, 0.0, 0.0],
+                [4.0, 0.0, 4.0],
+                [0.0, 0.0, 4.0],
+            ],
             normals: vec![],
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
             colors: vec![0xffff_ffff; 6],
@@ -789,29 +1281,16 @@ mod tests {
         )
         .unwrap();
         let parsed = Crp::parse(&bytes).unwrap();
-        let articles = parsed.articles(&bytes).unwrap();
-        let geometry = parsed.article_geometry(&bytes, &articles[0]).unwrap();
-        let mut skipped = 0;
-        let meshes = article_parts(&geometry, 0, &mut skipped);
-        assert_eq!(skipped, 1);
-        let article = ArticleMeshes {
-            name: geometry.name.clone(),
-            lods: vec![(0, meshes)],
-            transform: Mat4::IDENTITY,
-            tag: 0,
-            animation: None,
-            index: 0,
+        let raw = decode_raw(&parsed, &bytes);
+        let sources = [SourceArticle {
+            source: MeshSource::World,
+            article_index: 0,
             collides: true,
-        };
-        let track = TrackGeometry {
-            world: vec![article],
-            library: vec![],
-            instances: vec![],
-            skipped_primitives: skipped,
-        };
+            geometry: &raw[0],
+        }];
 
-        let projection = project_geometry(&track, &[]).unwrap();
-        assert_eq!(projection.vertices.len(), 6);
+        let projection = project_geometry(&sources, &[]).unwrap();
+        assert_eq!(projection.vertices.len(), 4);
         assert_eq!(projection.polygons.len(), 2);
         assert!(
             projection
@@ -825,13 +1304,20 @@ mod tests {
         assert!(projection.meshes[0].visual);
         assert!(projection.meshes[0].collision);
 
+        let positions: HashMap<_, _> = projection
+            .vertices
+            .iter()
+            .map(|vertex| (vertex.vertex_id, vertex.position))
+            .collect();
         let reconstructed = projection
             .polygons
             .iter()
             .map(|polygon| {
                 polygon
                     .vertex_ids
-                    .map(|vertex_id| projection.vertices[vertex_id].position)
+                    .iter()
+                    .map(|vertex_id| positions[vertex_id])
+                    .collect::<Vec<_>>()
             })
             .collect::<Vec<_>>();
         assert_eq!(
@@ -839,13 +1325,13 @@ mod tests {
             [
                 [
                     Vec3::new(0.0, 0.0, 0.0),
-                    Vec3::new(4.0, 0.0, 4.0),
                     Vec3::new(4.0, 0.0, 0.0),
+                    Vec3::new(4.0, 0.0, 4.0),
                 ],
                 [
                     Vec3::new(0.0, 0.0, 0.0),
-                    Vec3::new(0.0, 0.0, 4.0),
                     Vec3::new(4.0, 0.0, 4.0),
+                    Vec3::new(0.0, 0.0, 4.0),
                 ],
             ]
         );
