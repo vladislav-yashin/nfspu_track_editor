@@ -905,8 +905,8 @@ impl Document {
         Ok(affected)
     }
 
-    /// Becomes a production entry point once task 2.1 registers a caller.
-    #[cfg(test)]
+    /// Appends validated records as one undoable edit and returns their new
+    /// dense IDs in this revision.
     pub fn add_edges(&mut self, additions: &[collision_edges::EdgeAddition]) -> Result<Vec<usize>> {
         let prepared = self.prepare_edge_additions(additions)?;
         let affected = prepared.affected;
@@ -914,8 +914,8 @@ impl Document {
         Ok(affected)
     }
 
-    /// Becomes a production entry point once task 2.1 registers a caller.
-    #[cfg(test)]
+    /// Removes validated records as one undoable edit, compacts survivors and
+    /// remaps the edge selection.
     pub fn delete_edges(&mut self, ids: &[usize]) -> Result<Vec<usize>> {
         let prepared = self.prepare_edge_deletions(ids)?;
         let affected = prepared.affected;
@@ -939,7 +939,6 @@ impl Document {
         })
     }
 
-    #[cfg(test)]
     fn prepare_edge_additions(
         &self,
         additions: &[collision_edges::EdgeAddition],
@@ -956,7 +955,6 @@ impl Document {
         })
     }
 
-    #[cfg(test)]
     fn prepare_edge_deletions(&self, ids: &[usize]) -> Result<PreparedEdges> {
         let mutation = self
             .edges
@@ -1994,8 +1992,6 @@ impl WorkingState {
         Ok(affected)
     }
 
-    /// Becomes a production entry point once task 2.1 registers a caller.
-    #[cfg(test)]
     pub(crate) fn add_edges(
         &mut self,
         additions: &[collision_edges::EdgeAddition],
@@ -2006,8 +2002,6 @@ impl WorkingState {
         Ok(affected)
     }
 
-    /// Becomes a production entry point once task 2.1 registers a caller.
-    #[cfg(test)]
     pub(crate) fn delete_edges(&mut self, ids: &[usize]) -> Result<Vec<usize>> {
         let prepared = self.document.prepare_edge_deletions(ids)?;
         let affected = prepared.affected;

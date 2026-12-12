@@ -7,7 +7,7 @@
 
 ## 2. Tools and staging
 
-- [ ] 2.1 Register both tools and test invalid mixed inputs, stale IDs, list and probe consistency with the existing atomic replacement test.
+- [x] 2.1 Register both tools and test invalid mixed inputs, stale IDs, list and probe consistency with the existing atomic replacement test.
 - [ ] 2.2 Stage and reopen edited fixtures. Check barrier diagnostics still gate publication and source hashes remain unchanged.
 - [ ] 2.3 Document revision-scoped IDs and verify examples using a fresh list after deletion.
 

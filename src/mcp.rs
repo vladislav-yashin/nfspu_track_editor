@@ -7,7 +7,7 @@ use crate::{
         Direction, EffectiveRacingLine, GameplayError, PrimitiveSurfaceAssignment,
         RacingLineSource, SurfaceAssignment,
     },
-    collision_edges::{self, EdgeEditError, EdgeReplacement, EffectiveEdge},
+    collision_edges::{self, EdgeAddition, EdgeEditError, EdgeReplacement, EffectiveEdge},
     collision_probe::CarBox,
     document::{
         Document, EditConflict, HistoryAction, HistoryResult, MoveRequest, ObjectEdit, Position,
@@ -974,6 +974,24 @@ struct ReplaceEdgesRequest {
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+struct CreateEdgesRequest {
+    #[serde(flatten)]
+    target: GameplayTarget,
+    /// Ordered records to append. Each receives the next dense ID for this revision.
+    edges: Vec<EdgeAddition>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct DeleteEdgesRequest {
+    #[serde(flatten)]
+    target: GameplayTarget,
+    /// Unique dense IDs from list_collision_edges at expected_revision.
+    ids: Vec<usize>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct AssignSurfacesRequest {
     #[serde(flatten)]
     target: GameplayTarget,
@@ -1123,8 +1141,9 @@ struct ImportObjectPathRequest {
 
 /// Largest number of ordered operations accepted in one batch envelope.
 const MAX_BATCH_OPERATIONS: usize = 256;
-/// Aggregate EDG replacement budget, matching the 16-bit record limit.
-const MAX_BATCH_EDGE_REPLACEMENTS: usize = 65_535;
+/// Aggregate EDG replacement, addition and deletion budget, matching the
+/// 16-bit record limit.
+const MAX_BATCH_EDGE_EDITS: usize = 65_535;
 /// Aggregate surface assignment budget, matching the 16-bit primitive limit.
 const MAX_BATCH_SURFACE_ASSIGNMENTS: usize = 65_535;
 
@@ -1142,7 +1161,8 @@ struct BatchEditRequest {
 #[schemars(crate = "rmcp::schemars")]
 struct BatchOperationRequest {
     /// One of: move_camera, move_object, rotate_object, delete_object,
-    /// replace_collision_edges, assign_surfaces.
+    /// replace_collision_edges, create_collision_edges,
+    /// delete_collision_edges, assign_surfaces.
     tool: String,
     /// Tool arguments without `document_id` and `expected_revision`.
     #[serde(default = "empty_arguments")]
@@ -1188,6 +1208,18 @@ struct BatchEdgeReplacements {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct BatchEdgeAdditions {
+    edges: Vec<EdgeAddition>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchEdgeDeletions {
+    ids: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct BatchSurfaceAssignments {
     #[serde(default)]
     sections: Vec<SurfaceAssignment>,
@@ -1203,6 +1235,8 @@ enum BatchOperation {
     RotateObject(BatchObjectRotate),
     DeleteObject(BatchObjectDelete),
     ReplaceCollisionEdges(BatchEdgeReplacements),
+    CreateCollisionEdges(BatchEdgeAdditions),
+    DeleteCollisionEdges(BatchEdgeDeletions),
     AssignSurfaces(BatchSurfaceAssignments),
 }
 
@@ -1214,17 +1248,21 @@ impl BatchOperation {
             Self::RotateObject(_) => "rotate_object",
             Self::DeleteObject(_) => "delete_object",
             Self::ReplaceCollisionEdges(_) => "replace_collision_edges",
+            Self::CreateCollisionEdges(_) => "create_collision_edges",
+            Self::DeleteCollisionEdges(_) => "delete_collision_edges",
             Self::AssignSurfaces(_) => "assign_surfaces",
         }
     }
 }
 
-const BATCH_TOOLS: [&str; 6] = [
+const BATCH_TOOLS: [&str; 8] = [
     "move_camera",
     "move_object",
     "rotate_object",
     "delete_object",
     "replace_collision_edges",
+    "create_collision_edges",
+    "delete_collision_edges",
     "assign_surfaces",
 ];
 
@@ -1357,7 +1395,7 @@ fn parse_batch_operations(
         )));
     }
     let mut parsed = Vec::with_capacity(operations.len());
-    let mut edge_replacements = 0usize;
+    let mut edge_edits = 0usize;
     let mut surface_assignments = 0usize;
     for (index, request) in operations.into_iter().enumerate() {
         let tool = request.tool;
@@ -1381,6 +1419,12 @@ fn parse_batch_operations(
             "replace_collision_edges" => BatchOperation::ReplaceCollisionEdges(
                 parse_batch_arguments(&arguments).map_err(invalid_arguments)?,
             ),
+            "create_collision_edges" => BatchOperation::CreateCollisionEdges(
+                parse_batch_arguments(&arguments).map_err(invalid_arguments)?,
+            ),
+            "delete_collision_edges" => BatchOperation::DeleteCollisionEdges(
+                parse_batch_arguments(&arguments).map_err(invalid_arguments)?,
+            ),
             "assign_surfaces" => BatchOperation::AssignSurfaces(
                 parse_batch_arguments(&arguments).map_err(invalid_arguments)?,
             ),
@@ -1397,17 +1441,13 @@ fn parse_batch_operations(
         };
         match &operation {
             BatchOperation::ReplaceCollisionEdges(replacements) => {
-                edge_replacements =
-                    edge_replacements.saturating_add(replacements.replacements.len());
-                if edge_replacements > MAX_BATCH_EDGE_REPLACEMENTS {
-                    return Err(batch_error_at(
-                        index,
-                        operation.tool(),
-                        format!(
-                            "At most {MAX_BATCH_EDGE_REPLACEMENTS} edge replacements are accepted across one batch"
-                        ),
-                    ));
-                }
+                edge_edits = edge_edits.saturating_add(replacements.replacements.len());
+            }
+            BatchOperation::CreateCollisionEdges(additions) => {
+                edge_edits = edge_edits.saturating_add(additions.edges.len());
+            }
+            BatchOperation::DeleteCollisionEdges(deletions) => {
+                edge_edits = edge_edits.saturating_add(deletions.ids.len());
             }
             BatchOperation::AssignSurfaces(surfaces) => {
                 surface_assignments = surface_assignments
@@ -1424,6 +1464,13 @@ fn parse_batch_operations(
                 }
             }
             _ => {}
+        }
+        if edge_edits > MAX_BATCH_EDGE_EDITS {
+            return Err(batch_error_at(
+                index,
+                operation.tool(),
+                format!("At most {MAX_BATCH_EDGE_EDITS} edge edits are accepted across one batch"),
+            ));
         }
         parsed.push(operation);
     }
@@ -2247,6 +2294,38 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "Append ordered EDG collision walls from finite endpoints and a supported material. New IDs are valid for this revision; one undo step removes the batch."
+    )]
+    fn create_collision_edges(
+        &self,
+        Parameters(request): Parameters<CreateEdgesRequest>,
+    ) -> CallToolResult {
+        self.edit_gameplay(request.target, |document| {
+            let ids = document.add_edges(&request.edges)?;
+            let count = document.edges.as_ref().map_or(0, |edges| edges.len());
+            Ok(
+                json!({ "revision": document.revision(), "changed": true, "affected_ids": ids, "count": count }),
+            )
+        })
+    }
+
+    #[tool(
+        description = "Delete existing EDG collision walls by unique IDs from the current revision. Survivors compact in order; one undo step restores the records and selection."
+    )]
+    fn delete_collision_edges(
+        &self,
+        Parameters(request): Parameters<DeleteEdgesRequest>,
+    ) -> CallToolResult {
+        self.edit_gameplay(request.target, |document| {
+            let ids = document.delete_edges(&request.ids)?;
+            let count = document.edges.as_ref().map_or(0, |edges| edges.len());
+            Ok(
+                json!({ "revision": document.revision(), "changed": true, "affected_ids": ids, "count": count }),
+            )
+        })
+    }
+
+    #[tool(
         description = "List current road surface types with route section or CRP primitive IDs."
     )]
     fn get_surface_map(&self) -> CallToolResult {
@@ -2900,6 +2979,22 @@ impl EditorTools {
                             "affected_ids": affected_ids,
                         })
                     }),
+                BatchOperation::CreateCollisionEdges(arguments) => {
+                    working.add_edges(&arguments.edges).map(|affected_ids| {
+                        json!({
+                            "changed": true,
+                            "affected_ids": affected_ids,
+                        })
+                    })
+                }
+                BatchOperation::DeleteCollisionEdges(arguments) => {
+                    working.delete_edges(&arguments.ids).map(|affected_ids| {
+                        json!({
+                            "changed": true,
+                            "affected_ids": affected_ids,
+                        })
+                    })
+                }
                 BatchOperation::AssignSurfaces(arguments) => working
                     .assign_surfaces(&arguments.sections, &arguments.primitives)
                     .map(|(changed, surfaces)| json!({ "changed": changed, "surfaces": surfaces })),
@@ -3395,13 +3490,484 @@ mod tests {
         );
     }
 
+    fn topology_document(root: &std::path::Path) -> Document {
+        use crate::collision_edges::CollisionEdges;
+        use std::fs;
+
+        let mut document = geometry_document_named(root, "topology_probe");
+        let track_dir = root.join("GameData/Track");
+        fs::write(
+            track_dir.join("topology_probe.crp"),
+            crate::document::tests::minimal_crp(),
+        )
+        .unwrap();
+        let texture = crate::textures::test_support::archive();
+        fs::write(track_dir.join("topology_probe.fsh"), &texture).unwrap();
+        fs::write(track_dir.join("topology_probe.env"), &texture).unwrap();
+        fs::write(track_dir.join("topology_probe.map"), b"").unwrap();
+
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for (tag, x) in [(0x10u32, 0.0f32), (0x20, 1.0), (0x30, 2.0)] {
+            edg.extend(tag.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, 0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        document
+    }
+
+    #[test]
+    fn collision_topology_tools_are_discoverable() {
+        let endpoint = Endpoint::start(Default::default(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tools = call(2, "tools/list", json!({}));
+        for (name, collection) in [
+            ("create_collision_edges", "edges"),
+            ("delete_collision_edges", "ids"),
+        ] {
+            let tool = tools["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is not discoverable"));
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name}");
+            for property in ["document_id", "expected_revision", collection] {
+                assert!(
+                    schema["properties"][property].is_object(),
+                    "{name}.{property}"
+                );
+            }
+            let required = schema["required"].as_array().unwrap();
+            for field in ["document_id", "expected_revision", collection] {
+                assert!(
+                    required.iter().any(|value| value == field),
+                    "{name}.{field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn collision_topology_create_and_delete_are_atomic_over_mcp() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = topology_document(root.path());
+        document.selected_edge = Some(2);
+        let original = document.edges.as_ref().unwrap().serialize().unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]["structuredContent"]
+                .clone()
+        };
+        let list = tool(2, "list_collision_edges", json!({}));
+        assert_eq!(list["revision"], 0);
+        assert_eq!(list["edges"].as_array().unwrap().len(), 3);
+        let document_id = list["document_id"].clone();
+        let request = |revision: u64| json!({"document_id": document_id.clone(), "expected_revision": revision});
+
+        let probe = tool(3, "probe_collision", json!({"position": [2.0, 0.0, 2.5]}));
+        assert_eq!(probe["revision"], 0);
+        assert_eq!(probe["probes"][0]["edge"]["edge_id"], 2);
+        assert_eq!(probe["probes"][0]["edge"]["material"], 48);
+
+        let mut create = request(0);
+        create["edges"] = json!([
+            {"endpoints": [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]], "material": 32},
+            {"endpoints": [[11.0, 0.0, 0.0], [11.0, 0.0, 5.0]], "material": 48},
+        ]);
+        let created = tool(4, "create_collision_edges", create.clone());
+        assert_eq!(
+            created,
+            json!({"revision": 1, "changed": true, "affected_ids": [3, 4], "count": 5})
+        );
+        {
+            let active = shared.lock().unwrap();
+            assert_eq!(active.as_ref().unwrap().history_lengths(), (1, 0));
+        }
+        let list_after_create = tool(5, "list_collision_edges", json!({}));
+        assert_eq!(list_after_create["revision"], 1);
+        assert_eq!(
+            list_after_create["edges"][3]["endpoints"][0],
+            json!([10.0, 0.0, 0.0])
+        );
+        assert_eq!(list_after_create["edges"][3]["material"], 32);
+        assert_eq!(list_after_create["edges"][4]["material"], 48);
+
+        let probe = tool(6, "probe_collision", json!({"position": [10.0, 0.0, 2.5]}));
+        assert_eq!(probe["probes"][0]["edge"]["edge_id"], 3);
+        assert_eq!(probe["probes"][0]["edge"]["material"], 32);
+
+        let conflict = tool(7, "create_collision_edges", create);
+        assert_eq!(conflict["code"], "conflict");
+
+        let mut delete = request(1);
+        delete["ids"] = json!([0, 4]);
+        let deleted = tool(8, "delete_collision_edges", delete);
+        assert_eq!(
+            deleted,
+            json!({"revision": 2, "changed": true, "affected_ids": [0, 4], "count": 3})
+        );
+        let after_delete = {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.selected_edge, Some(1));
+            assert_eq!(document.history_lengths(), (2, 0));
+            document.edges.as_ref().unwrap().serialize().unwrap()
+        };
+
+        // Dense IDs belong to one revision: list again before the next edit.
+        let list_after_delete = tool(9, "list_collision_edges", json!({}));
+        assert_eq!(list_after_delete["revision"], 2);
+        assert_eq!(list_after_delete["edges"].as_array().unwrap().len(), 3);
+        assert_eq!(list_after_delete["edges"][0]["endpoints"][0][0], 1.0);
+        assert_eq!(list_after_delete["edges"][1]["endpoints"][0][0], 2.0);
+        assert_eq!(list_after_delete["edges"][2]["material"], 32);
+
+        // Probes resolve the same compacted IDs the fresh list exposes.
+        let probe = tool(10, "probe_collision", json!({"position": [10.0, 0.0, 2.5]}));
+        assert_eq!(probe["probes"][0]["edge"]["edge_id"], 2);
+        assert_eq!(probe["probes"][0]["edge"]["material"], 32);
+        let probe = tool(11, "probe_collision", json!({"position": [1.0, 0.0, 2.5]}));
+        assert_eq!(probe["probes"][0]["edge"]["edge_id"], 0);
+        assert_eq!(probe["probes"][0]["edge"]["material"], 32);
+
+        let mut stale = request(2);
+        stale["ids"] = json!([4]);
+        let stale = tool(12, "delete_collision_edges", stale);
+        assert_eq!(stale["code"], "invalid_edge");
+        assert_eq!(stale["edge_id"], 4);
+        let mut stale_revision = request(1);
+        stale_revision["ids"] = json!([0]);
+        assert_eq!(
+            tool(13, "delete_collision_edges", stale_revision)["code"],
+            "conflict"
+        );
+        assert_eq!(
+            tool(14, "list_collision_edges", json!({})),
+            list_after_delete
+        );
+
+        let mut delete = request(2);
+        delete["ids"] = json!([1]);
+        let deleted = tool(15, "delete_collision_edges", delete);
+        assert_eq!(
+            deleted,
+            json!({"revision": 3, "changed": true, "affected_ids": [1], "count": 2})
+        );
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.selected_edge, None);
+        assert_eq!(document.history_lengths(), (3, 0));
+        let final_bytes = document.edges.as_ref().unwrap().serialize().unwrap();
+        document.undo();
+        assert_eq!(document.revision(), 4);
+        assert_eq!(document.selected_edge, Some(1));
+        assert_eq!(document.history_lengths(), (2, 1));
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            after_delete
+        );
+        document.redo();
+        assert_eq!(document.revision(), 5);
+        assert_eq!(document.selected_edge, None);
+        assert_eq!(document.history_lengths(), (3, 0));
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            final_bytes
+        );
+
+        document.undo();
+        document.undo();
+        document.undo();
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            original
+        );
+        assert_eq!(document.selected_edge, Some(2));
+        assert!(!document.has_edge_changes());
+    }
+
+    #[test]
+    fn collision_topology_rejects_invalid_inputs_without_side_effects_over_mcp() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = topology_document(root.path());
+        document.selected_edge = Some(1);
+        let original = document.edges.as_ref().unwrap().serialize().unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]["structuredContent"]
+                .clone()
+        };
+        let list = tool(2, "list_collision_edges", json!({}));
+        let document_id = list["document_id"].clone();
+        let request = |revision: u64| json!({"document_id": document_id.clone(), "expected_revision": revision});
+
+        let mut empty = request(0);
+        empty["edges"] = json!([]);
+        let error = tool(3, "create_collision_edges", empty);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 0);
+
+        let mut mixed = request(0);
+        mixed["edges"] = json!([
+            {"endpoints": [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]], "material": 32},
+            {"endpoints": [[11.0, 0.0, 0.0], [11.0, 0.0, 0.0]], "material": 48},
+        ]);
+        let error = tool(4, "create_collision_edges", mixed);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 4);
+        assert!(error["message"].as_str().unwrap().contains("too close"));
+
+        let mut extent = request(0);
+        extent["edges"] =
+            json!([{"endpoints": [[0.0, 0.0, 0.0], [101.0, 0.0, 0.0]], "material": 16}]);
+        let error = tool(5, "create_collision_edges", extent);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 3);
+        assert!(error["message"].as_str().unwrap().contains("extent"));
+
+        let mut material = request(0);
+        material["edges"] =
+            json!([{"endpoints": [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]], "material": 112}]);
+        let error = tool(6, "create_collision_edges", material);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 3);
+
+        let mut stale = request(0);
+        stale["ids"] = json!([0, 99]);
+        let error = tool(7, "delete_collision_edges", stale);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 99);
+
+        let mut duplicate = request(0);
+        duplicate["ids"] = json!([0, 0]);
+        let error = tool(8, "delete_collision_edges", duplicate);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 0);
+        assert!(error["message"].as_str().unwrap().contains("Duplicate"));
+
+        let mut last = request(0);
+        last["ids"] = json!([0, 1, 2]);
+        let error = tool(9, "delete_collision_edges", last);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 0);
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("last usable collision edge")
+        );
+
+        let mut stale_revision = request(9);
+        stale_revision["edges"] =
+            json!([{"endpoints": [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]], "material": 32}]);
+        assert_eq!(
+            tool(10, "create_collision_edges", stale_revision)["code"],
+            "conflict"
+        );
+
+        assert_eq!(tool(11, "list_collision_edges", json!({})), list);
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.revision(), 0);
+            assert_eq!(document.history_lengths(), (0, 0));
+            assert_eq!(document.selected_edge, Some(1));
+            assert_eq!(
+                document.edges.as_ref().unwrap().serialize().unwrap(),
+                original
+            );
+        }
+
+        shared.lock().unwrap().as_mut().unwrap().edges = None;
+        let mut missing = request(0);
+        missing["edges"] =
+            json!([{"endpoints": [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]], "material": 32}]);
+        let error = tool(12, "create_collision_edges", missing);
+        assert_eq!(error["code"], "invalid_gameplay_edit");
+        assert!(error["message"].as_str().unwrap().contains("no EDG"));
+        let mut missing = request(0);
+        missing["ids"] = json!([0]);
+        let error = tool(13, "delete_collision_edges", missing);
+        assert_eq!(error["code"], "invalid_gameplay_edit");
+        assert!(error["message"].as_str().unwrap().contains("no EDG"));
+        let active = shared.lock().unwrap();
+        assert_eq!(active.as_ref().unwrap().revision(), 0);
+    }
+
+    #[test]
+    fn batch_collision_topology_commits_one_compound_edit_over_mcp() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = topology_document(root.path());
+        document.selected_edge = Some(2);
+        let original = document.edges.as_ref().unwrap().serialize().unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let response = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": [
+                    {
+                        "tool": "create_collision_edges",
+                        "arguments": {"edges": [
+                            {"endpoints": [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]], "material": 32}
+                        ]}
+                    },
+                    {
+                        "tool": "replace_collision_edges",
+                        "arguments": {"replacements": [{"id": 0, "material": 64}]}
+                    },
+                    {
+                        "tool": "delete_collision_edges",
+                        "arguments": {"ids": [2]}
+                    }
+                ]
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let result = &response["structuredContent"];
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["changed"], true);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["tool"], "create_collision_edges");
+        assert_eq!(steps[0]["affected_ids"], json!([3]));
+        assert_eq!(steps[1]["tool"], "replace_collision_edges");
+        assert_eq!(steps[1]["affected_ids"], json!([0]));
+        assert_eq!(steps[2]["tool"], "delete_collision_edges");
+        assert_eq!(steps[2]["affected_ids"], json!([2]));
+
+        let mut expected = 29087u32.to_le_bytes().to_vec();
+        expected.extend(0x40u32.to_le_bytes());
+        expected.extend(crate::crp_export::floats([0.0, 0.0, 0.0, 0.0, 0.0, 5.0]));
+        expected.extend(0x20u32.to_le_bytes());
+        expected.extend(crate::crp_export::floats([1.0, 0.0, 0.0, 1.0, 0.0, 5.0]));
+        expected.extend(0x20u32.to_le_bytes());
+        expected.extend(crate::crp_export::floats([10.0, 0.0, 0.0, 10.0, 0.0, 5.0]));
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(3));
+        assert_eq!(document.selected_edge, None);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            expected
+        );
+        document.undo();
+        assert_eq!(document.revision(), 2);
+        assert_eq!(document.selected_edge, Some(2));
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            original
+        );
+        document.redo();
+        assert_eq!(document.revision(), 3);
+        assert_eq!(document.selected_edge, None);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            expected
+        );
+        drop(active);
+
+        let list = tool(4, "list_collision_edges", json!({}));
+        let failed = tool(
+            5,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 3,
+                "operations": [
+                    {
+                        "tool": "create_collision_edges",
+                        "arguments": {"edges": [
+                            {"endpoints": [[20.0, 0.0, 0.0], [20.0, 0.0, 5.0]], "material": 16}
+                        ]}
+                    },
+                    {
+                        "tool": "delete_collision_edges",
+                        "arguments": {"ids": [99]}
+                    }
+                ]
+            }),
+        );
+        assert_eq!(failed["isError"], true, "{failed:#}");
+        let error = &failed["structuredContent"];
+        assert_eq!(error["index"], 1);
+        assert_eq!(error["tool"], "delete_collision_edges");
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["cause"]["edge_id"], 99);
+        assert_eq!(tool(6, "list_collision_edges", json!({})), list);
+
+        let operations: Vec<Value> = (0..2)
+            .map(|_| {
+                json!({
+                    "tool": "delete_collision_edges",
+                    "arguments": {"ids": (0..40_000).collect::<Vec<usize>>()},
+                })
+            })
+            .collect();
+        let over_budget = tool(
+            7,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 3,
+                "operations": operations,
+            }),
+        );
+        let error = &over_budget["structuredContent"];
+        assert_eq!(error["code"], "invalid_batch");
+        assert_eq!(error["index"], 1);
+        assert!(
+            error["message"].as_str().unwrap().contains("65535"),
+            "{over_budget:#}"
+        );
+
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.revision(), 3);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.selected_edge, None);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            expected
+        );
+    }
+
     #[test]
     fn batch_publication_guard_keeps_a_selection_only_topology_change() {
-        use crate::collision_edges::{CollisionEdges, EdgeAddition};
+        use crate::collision_edges::CollisionEdges;
 
-        // The public batch envelope registers topology tools in task 2.1, so
-        // this drives the same WorkingState and `differs_from` publication
-        // guard used by `batch_edit` directly.
+        // Both operations cancel in the effective EDG bytes, but the delete
+        // clears the selected edge. The batch envelope must publish that
+        // selection-only effect as one compound history entry.
         let mut document = crate::textures::test_support::document(std::path::Path::new(""));
         let mut edg = 29087u32.to_le_bytes().to_vec();
         for (tag, x) in [(0x10u32, 0.0f32), (0x20, 1.0), (0x30, 2.0)] {
@@ -3412,24 +3978,53 @@ mod tests {
         document.edges = Some(CollisionEdges::parse(edg).unwrap());
         document.selected_edge = Some(2);
         let survivor = document.edges.as_ref().unwrap().get(2).unwrap();
-
-        let mut working = document.working_state();
-        assert_eq!(working.delete_edges(&[2]).unwrap(), [2]);
-        assert_eq!(
-            working
-                .add_edges(&[EdgeAddition {
-                    endpoints: [survivor.p1, survivor.p2],
-                    material: survivor.tag as u8,
-                }])
-                .unwrap(),
-            [2]
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(1, "get_editor_context", json!({}))["structuredContent"].clone();
+        let response = tool(
+            2,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": [
+                    {
+                        "tool": "delete_collision_edges",
+                        "arguments": {"ids": [2]}
+                    },
+                    {
+                        "tool": "create_collision_edges",
+                        "arguments": {"edges": [
+                            {
+                                "endpoints": [survivor.p1, survivor.p2],
+                                "material": survivor.tag as u8
+                            }
+                        ]}
+                    }
+                ]
+            }),
         );
-        assert!(
-            working.differs_from(&document),
-            "a cleared selection is a real batch effect even when the EDG bytes cancel"
-        );
-        working.finish().commit(&mut document);
+        assert_ne!(response["isError"], true, "{response:#}");
+        let result = &response["structuredContent"];
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["changed"], true);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps[0]["tool"], "delete_collision_edges");
+        assert_eq!(steps[0]["changed"], true);
+        assert_eq!(steps[1]["tool"], "create_collision_edges");
+        assert_eq!(steps[1]["affected_ids"], json!([2]));
 
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
         assert_eq!(
             document.edges.as_ref().unwrap().serialize().unwrap(),
             original

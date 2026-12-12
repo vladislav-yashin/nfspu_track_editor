@@ -10,9 +10,7 @@ const HEADER_SIZE: usize = 4;
 const RECORD_SIZE: usize = 28;
 
 /// Matches the MCP batch envelope's aggregate budget and keeps dense IDs
-/// addressable by the editor's 16-bit edge references. Used by the topology
-/// entry points that task 2.1 registers.
-#[cfg(test)]
+/// addressable by the editor's 16-bit edge references.
 pub const MAX_RECORDS: usize = 65_535;
 
 pub const MATERIALS: [(u8, &str); 6] = [
@@ -129,8 +127,8 @@ pub struct EdgeReplacement {
     pub material: Option<u8>,
 }
 
-/// Appended records become available once task 2.1 registers a caller.
-#[cfg(test)]
+/// One ordered record to append. The material byte becomes the low byte of
+/// the new tag; upper tag bytes stay zero.
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
@@ -292,8 +290,9 @@ impl CollisionEdges {
         })
     }
 
-    /// Becomes a production entry point once task 2.1 registers a caller.
-    #[cfg(test)]
+    /// Validates every addition before any record is appended. New records
+    /// receive the next dense IDs for this revision, and the returned edit
+    /// records the current edge selection for history replay.
     pub fn prepare_additions(
         &self,
         additions: &[EdgeAddition],
@@ -362,8 +361,9 @@ impl CollisionEdges {
         })
     }
 
-    /// Becomes a production entry point once task 2.1 registers a caller.
-    #[cfg(test)]
+    /// Validates every ID before any record is removed, including duplicate
+    /// and stale IDs and the last usable wall rule. The returned edit records
+    /// the current edge selection and its compaction-aware replacement.
     pub fn prepare_deletions(
         &self,
         ids: &[usize],
@@ -782,6 +782,12 @@ mod tests {
         assert!(edges.prepare_additions(&invalid, None).is_err());
         let mut invalid = additions();
         invalid[1].material = 0x70;
+        assert!(edges.prepare_additions(&invalid, None).is_err());
+        let mut invalid = additions();
+        invalid[0].endpoints[0][1] = f32::INFINITY;
+        assert!(edges.prepare_additions(&invalid, None).is_err());
+        let mut invalid = additions();
+        invalid[1].endpoints[1][0] = 200.0;
         assert!(edges.prepare_additions(&invalid, None).is_err());
         assert_eq!(snapshot(&edges), before);
 
