@@ -22,6 +22,12 @@ use crate::{
     textures::{Replacements, TextureCatalog, TexturePixels, TexturePreview, TextureState},
     track_loader::InstalledPackage,
 };
+#[cfg(test)]
+use crate::{collision_probe, track_geometry};
+#[cfg(test)]
+use glam::Vec3;
+#[cfg(test)]
+use nfs_physics::collision::TriangleGrid;
 
 #[path = "document_gameplay.rs"]
 mod gameplay;
@@ -104,6 +110,54 @@ pub struct CloneResult {
     pub object_ids: Vec<usize>,
     pub changed: bool,
 }
+
+#[cfg(test)]
+#[derive(Debug, Serialize)]
+pub struct SnapPlacement {
+    pub object_id: usize,
+    pub position: Position,
+    pub rotation_degrees: Position,
+    pub scale: Position,
+}
+
+#[cfg(test)]
+#[derive(Debug, Serialize)]
+pub struct SnapResult {
+    pub revision: u64,
+    pub changed: bool,
+    pub object_ids: Vec<usize>,
+    pub placements: Vec<SnapPlacement>,
+    pub contact_height: f32,
+    pub surface_type: u32,
+    pub article_id: Option<usize>,
+    pub primitive_id: Option<usize>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapError {
+    Unsupported,
+    NoSurface,
+    NoBounds,
+}
+
+#[cfg(test)]
+impl std::fmt::Display for SnapError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Unsupported => "Only forward scene placements can snap to ground",
+            Self::NoSurface => "No drivable collision surface lies at or below the object pivot",
+            Self::NoBounds => "The object group has no drawable bounds",
+        })
+    }
+}
+
+#[cfg(test)]
+impl std::error::Error for SnapError {}
+
+/// Height change at or below this many metres counts as resting already.
+#[cfg(test)]
+const SNAP_EPSILON: f32 = 1e-4;
 
 #[derive(Serialize)]
 pub struct TextureEditResult<'a> {
@@ -780,6 +834,128 @@ impl Document {
             object_ids,
             changed: true,
         })
+    }
+
+    /// Moves one live placement and its group vertically onto the highest
+    /// drivable collision patch at or below the target pivot.
+    ///
+    /// The offset grounds the lowest transformed vertex across the group, so a
+    /// rotated or imported prop rests on the patch instead of being buried at
+    /// its pivot. Task 2.1 supplies the active collision grid when it registers
+    /// `snap_object_to_ground`.
+    #[cfg(test)]
+    pub fn snap_object_to_ground(&mut self, id: usize, grid: &TriangleGrid) -> Result<SnapResult> {
+        let object = self.object(id).context("Object does not exist")?;
+        ensure!(
+            matches!(object.source, MeshKey::Scn(_)),
+            SnapError::Unsupported
+        );
+        let pivot = Vec3::from(object.transform.position);
+        let group = object.model_group;
+        let member_ids: Vec<usize> = match group {
+            Some(group) => self
+                .objects
+                .iter()
+                .filter(|member| member.model_group == Some(group) && !member.deleted)
+                .map(|member| member.id)
+                .collect(),
+            None => vec![id],
+        };
+        let contact = collision_probe::ground_hit(grid, pivot).ok_or(SnapError::NoSurface)?;
+        ensure!(contact.height.is_finite(), SnapError::NoSurface);
+        let bottom = self.group_lowest_y(&member_ids)?;
+        let offset = contact.height - bottom;
+        ensure!(offset.is_finite(), SnapError::NoBounds);
+        let changed = offset.abs() > SNAP_EPSILON;
+        if changed {
+            let mut members = Vec::with_capacity(member_ids.len());
+            for &member_id in &member_ids {
+                let before = self.objects[member_id].placement();
+                let after = ObjectTransform {
+                    transform: Transform {
+                        position: [
+                            before.transform.position[0],
+                            before.transform.position[1] + offset,
+                            before.transform.position[2],
+                        ],
+                        rotation_degrees: before.transform.rotation_degrees,
+                    },
+                    scale: before.scale,
+                };
+                ensure!(
+                    after.transform.position.iter().all(|axis| axis.is_finite()),
+                    "Object coordinates must be finite numbers"
+                );
+                members.push(GroupMemberEdit {
+                    id: member_id,
+                    before,
+                    after,
+                });
+            }
+            if group.is_some() {
+                self.commit(Edit::GroupTransform { members });
+            } else {
+                let member = members.pop().context("Object snap has no member")?;
+                self.commit(Edit::Object {
+                    id: member.id,
+                    before: Some(member.before),
+                    after: Some(member.after),
+                });
+            }
+        }
+        let placements = member_ids
+            .iter()
+            .map(|&member_id| {
+                let placement = self.objects[member_id].placement();
+                SnapPlacement {
+                    object_id: member_id,
+                    position: placement.transform.position,
+                    rotation_degrees: placement.transform.rotation_degrees,
+                    scale: placement.scale.multiplier().to_array(),
+                }
+            })
+            .collect();
+        Ok(SnapResult {
+            revision: self.revision,
+            changed,
+            object_ids: member_ids,
+            placements,
+            contact_height: contact.height,
+            surface_type: contact.surface_type,
+            article_id: contact.article_id,
+            primitive_id: contact.primitive_id,
+        })
+    }
+
+    /// Lowest world-space vertex across the given live placements.
+    #[cfg(test)]
+    fn group_lowest_y(&self, ids: &[usize]) -> Result<f32> {
+        let objects: Vec<_> = self.objects().collect();
+        let geometry = self.gameplay_geometry_bytes()?;
+        let projection = track_geometry::project_track(None, &geometry, &objects)?;
+        let mut lowest = f32::INFINITY;
+        for &id in ids {
+            let instance = projection
+                .projection
+                .instances
+                .iter()
+                .find(|instance| instance.object_id == id)
+                .ok_or(SnapError::NoBounds)?;
+            let mut member_lowest = f32::INFINITY;
+            for vertex in projection
+                .projection
+                .vertices
+                .iter()
+                .filter(|vertex| vertex.mesh_id == instance.mesh_id)
+            {
+                member_lowest =
+                    member_lowest.min(instance.transform.transform_point3(vertex.position).y);
+            }
+            ensure!(member_lowest.is_finite(), SnapError::NoBounds);
+            lowest = lowest.min(member_lowest);
+        }
+        ensure!(lowest.is_finite(), SnapError::NoBounds);
+        Ok(lowest)
     }
 
     fn forward_scene_version(&self) -> u32 {
@@ -2007,6 +2183,101 @@ pub(crate) mod tests {
         file.extend([0; 112]);
         file.extend(b"test\0");
         file
+    }
+
+    const SNAP_TAG: u32 = 1213419078;
+
+    fn library_crp(tag: u32, vertices: &[[f32; 3]], indices: &[u8]) -> Vec<u8> {
+        use crate::crp_export::{NewPart, primitive_parts, write_circuit};
+        use nfs_formats::crp::{Primitive, prim_type, tags};
+
+        let mut base = vec![0; 112];
+        base[..4].copy_from_slice(&0x8040_u32.to_le_bytes());
+        base[12..16].copy_from_slice(&0_u32.to_le_bytes());
+        base[68..72].copy_from_slice(&tag.to_le_bytes());
+        let mut parts = vec![
+            NewPart::level(tags::BASE, base),
+            NewPart::level(tags::NAME, b"Snap asset\0".to_vec()),
+        ];
+        parts.extend(
+            primitive_parts(&[Primitive {
+                lod: 0,
+                prim_type: prim_type::LIST,
+                flags: 0,
+                material: 0,
+                key_hi: 0,
+                sphere: [0.0; 4],
+                positions: vertices.to_vec(),
+                normals: Vec::new(),
+                uvs: Vec::new(),
+                colors: Vec::new(),
+                vertex_indices: indices.to_vec(),
+                uv_indices: indices.to_vec(),
+                vt_first: 0,
+            }])
+            .unwrap(),
+        );
+        write_circuit(vec![parts], Vec::new()).unwrap()
+    }
+
+    fn snap_scene(records: &[(&str, [f32; 3], &str)]) -> String {
+        records
+            .iter()
+            .map(|(orientation, position, name)| {
+                format!(
+                    "GEOM_ELEMENT 5\r\n{} {} {}\r\n{orientation}\r\n0 {SNAP_TAG} 0 0 -1 1 1 100 100 100\r\n{name}\r\n",
+                    position[0], position[1], position[2]
+                )
+            })
+            .collect()
+    }
+
+    fn snap_document(root: &Path, scene: &str, vertices: &[[f32; 3]], indices: &[u8]) -> Document {
+        snap_document_with_crp(root, scene, library_crp(SNAP_TAG, vertices, indices))
+    }
+
+    fn snap_document_with_crp(root: &Path, scene: &str, crp: Vec<u8>) -> Document {
+        let mut document = document(root);
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        document.load_objects(objects, Some(scene.as_bytes().to_vec()), crp);
+        document
+    }
+
+    fn ground_grid(patches: &[(f32, usize, usize, u32)]) -> TriangleGrid {
+        use nfs_physics::collision::{PatchKind, PatchSource, Triangle};
+
+        let mut triangles = Vec::new();
+        for &(y, article, primitive, surface) in patches {
+            let (a, b, c, d) = (
+                glam::Vec3::new(-10.0, y, -10.0),
+                glam::Vec3::new(10.0, y, -10.0),
+                glam::Vec3::new(10.0, y, 10.0),
+                glam::Vec3::new(-10.0, y, 10.0),
+            );
+            for (a, b, c) in [(a, b, c), (a, c, d)] {
+                triangles.push(Triangle {
+                    source: Some(PatchSource {
+                        article,
+                        primitive,
+                        kind: PatchKind::Triangle,
+                    }),
+                    ..Triangle::new(a, b, c, surface)
+                });
+            }
+        }
+        TriangleGrid::build(triangles, 5.0)
+    }
+
+    fn model_lowest_y(document: &Document, ids: &[usize], vertices: &[[f32; 3]]) -> f32 {
+        let mut lowest = f32::INFINITY;
+        for &id in ids {
+            let model = document.object(id).unwrap().model();
+            for vertex in vertices {
+                lowest = lowest.min(model.transform_point3(glam::Vec3::from_array(*vertex)).y);
+            }
+        }
+        lowest
     }
 
     #[test]
@@ -3387,7 +3658,7 @@ pub(crate) mod tests {
         let error = document.duplicate_object(0, [0.0; 3]).unwrap_err();
         assert_eq!(
             error.downcast_ref::<ScaleError>(),
-            Some(&ScaleError::AnisotropicUniform)
+            Some(&ScaleError::LegacyCreatedAnisotropic)
         );
         assert_eq!(document.revision(), 0);
         assert!(!document.can_undo());
@@ -3403,6 +3674,153 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             placements
         );
+    }
+
+    #[test]
+    fn snapping_uses_the_highest_stacked_drivable_patch_and_replays_as_one_edit() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 10.0, 0.0], "Raised")]);
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        let before = document.object(0).unwrap().placement();
+        let grid = ground_grid(&[(0.0, 0, 1, 3), (2.5, 1, 4, 3), (5.0, 2, 0, 0x20)]);
+
+        let result = document.snap_object_to_ground(0, &grid).unwrap();
+        assert!(result.changed);
+        assert_eq!(result.revision, 1);
+        assert_eq!(result.object_ids, [0]);
+        assert_eq!(result.contact_height, 2.5);
+        assert_eq!(result.surface_type, 3);
+        assert_eq!((result.article_id, result.primitive_id), (Some(1), Some(4)));
+        assert_eq!(result.placements.len(), 1);
+        assert_eq!(result.placements[0].object_id, 0);
+        assert!((result.placements[0].position[1] - 2.5).abs() < 1e-4);
+        let object = document.object(0).unwrap();
+        assert_eq!(object.transform.position[0], before.transform.position[0]);
+        assert!((object.transform.position[1] - 2.5).abs() < 1e-4);
+        assert_eq!(object.transform.position[2], before.transform.position[2]);
+        assert_eq!(
+            object.transform.rotation_degrees,
+            before.transform.rotation_degrees
+        );
+        assert_eq!(object.placement().scale, before.scale);
+
+        document.undo();
+        assert_eq!(document.object(0).unwrap().placement(), before);
+        assert_eq!(document.revision(), 2);
+        document.redo();
+        assert!((document.object(0).unwrap().transform.position[1] - 2.5).abs() < 1e-4);
+        assert_eq!(document.revision(), 3);
+
+        let unchanged = document.snap_object_to_ground(0, &grid).unwrap();
+        assert!(!unchanged.changed);
+        assert_eq!(unchanged.revision, 3);
+    }
+
+    #[test]
+    fn snapping_rejects_a_missing_surface_or_drawable_bounds_without_history() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 10.0, 0.0], "Raised")]);
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        let before = document.object(0).unwrap().placement();
+        let empty = TriangleGrid::build(Vec::new(), 5.0);
+        let error = document.snap_object_to_ground(0, &empty).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SnapError>(),
+            Some(&SnapError::NoSurface)
+        );
+        assert_eq!(document.revision(), 0);
+        assert!(!document.can_undo());
+        assert_eq!(document.object(0).unwrap().placement(), before);
+
+        let mut bounds = snap_document_with_crp(source.path(), &scene, Vec::new());
+        let grid = ground_grid(&[(2.5, 1, 4, 3)]);
+        let error = bounds.snap_object_to_ground(0, &grid).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SnapError>(),
+            Some(&SnapError::NoBounds)
+        );
+        assert_eq!(bounds.revision(), 0);
+        assert!(!bounds.can_undo());
+    }
+
+    #[test]
+    fn snapping_grounds_the_lowest_rotated_group_vertex() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[
+            ("1 0 0 0 0 1 0 -1 0", [10.0, 10.0, 10.0], "Rotated"),
+            ("1 0 0 0 1 0 0 0 1", [10.0, 10.0, 10.0], "Upright"),
+        ]);
+        let vertices = [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+        let before = [
+            document.objects[0].placement(),
+            document.objects[1].placement(),
+        ];
+        let before_lowest = model_lowest_y(&document, &[0, 1], &vertices);
+        assert!((before_lowest - 9.0).abs() < 1e-4, "{before_lowest}");
+        let grid = ground_grid(&[(2.0, 3, 7, 3)]);
+
+        let result = document.snap_object_to_ground(0, &grid).unwrap();
+        let offset = 2.0 - before_lowest;
+        assert!(result.changed);
+        assert_eq!(result.object_ids, [0, 1]);
+        assert_eq!(result.revision, 1);
+        assert_eq!(result.contact_height, 2.0);
+        assert_eq!((result.article_id, result.primitive_id), (Some(3), Some(7)));
+        assert_eq!(result.placements.len(), 2);
+        for (index, id) in [0, 1].into_iter().enumerate() {
+            let placement = document.object(id).unwrap().placement();
+            assert_eq!(
+                placement.transform.position[0],
+                before[index].transform.position[0]
+            );
+            assert_eq!(
+                placement.transform.position[2],
+                before[index].transform.position[2]
+            );
+            assert!(
+                (placement.transform.position[1] - (before[index].transform.position[1] + offset))
+                    .abs()
+                    < 1e-4
+            );
+            assert_eq!(
+                placement.transform.rotation_degrees,
+                before[index].transform.rotation_degrees
+            );
+            assert_eq!(placement.scale, before[index].scale);
+        }
+        // The rotated member's bottom, not the record pivot, defines the contact.
+        assert!((document.object(0).unwrap().transform.position[1] - 3.0).abs() < 1e-4);
+        assert!((model_lowest_y(&document, &[0, 1], &vertices) - 2.0).abs() < 1e-4);
+
+        document.undo();
+        for (id, placement) in before.iter().enumerate() {
+            assert_eq!(document.object(id).unwrap().placement(), *placement);
+        }
+        document.redo();
+        assert!((model_lowest_y(&document, &[0, 1], &vertices) - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn snapping_an_object_already_on_the_ground_reports_unchanged_without_history() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 2.5, 0.0], "Rested")]);
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        let before = document.object(0).unwrap().placement();
+        let grid = ground_grid(&[(2.5, 1, 4, 3)]);
+
+        let result = document.snap_object_to_ground(0, &grid).unwrap();
+        assert!(!result.changed);
+        assert_eq!(result.revision, 0);
+        assert_eq!(result.contact_height, 2.5);
+        assert_eq!(document.object(0).unwrap().placement(), before);
+        assert!(!document.can_undo());
+        assert!(!document.can_redo());
     }
 
     #[test]

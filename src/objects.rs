@@ -107,6 +107,7 @@ pub enum ScaleError {
     NonFinite,
     NonPositive,
     AnisotropicUniform,
+    LegacyCreatedAnisotropic,
     Unsupported,
     MissingScaleTokens,
 }
@@ -117,6 +118,9 @@ impl fmt::Display for ScaleError {
             Self::NonFinite => "Object scale values must be finite numbers",
             Self::NonPositive => "Object scale values must be positive numbers",
             Self::AnisotropicUniform => "This GEOM record only supports a uniform object scale",
+            Self::LegacyCreatedAnisotropic => {
+                "A created GEOM record below scene version 5 cannot express an anisotropic object scale"
+            }
             Self::Unsupported => "Only forward scene placements support object scale",
             Self::MissingScaleTokens => "This GEOM record has no writable scale tokens",
         })
@@ -333,7 +337,7 @@ impl Object {
             if scene_version >= 5 || scale.is_uniform() {
                 Ok(())
             } else {
-                Err(ScaleError::AnisotropicUniform)
+                Err(ScaleError::LegacyCreatedAnisotropic)
             }
         } else {
             self.record
@@ -653,7 +657,7 @@ fn created_geom(
     };
     object.scale.validate()?;
     if version < 5 && !object.scale.is_uniform() {
-        return Err(ScaleError::AnisotropicUniform.into());
+        return Err(ScaleError::LegacyCreatedAnisotropic.into());
     }
     let scale = object.scale.percent().to_array();
     let orientation = object.orientation(object.transform).to_cols_array();
@@ -925,7 +929,39 @@ mod tests {
         let error = write_scn(LEGACY.as_bytes(), &[object]).unwrap_err();
         assert_eq!(
             error.downcast_ref::<ScaleError>(),
-            Some(&ScaleError::AnisotropicUniform)
+            Some(&ScaleError::LegacyCreatedAnisotropic)
+        );
+    }
+
+    #[test]
+    fn legacy_created_records_report_the_created_format_scale_limit() {
+        const LEGACY_XYZ: &str =
+            "GEOM_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\n0 1213419078 0 0 -1 1 1 100 50 25\nWide\n";
+        let existing = read_one(LEGACY_XYZ);
+        let anisotropic = ObjectScale::from_multiplier(Vec3::new(2.0, 0.5, 1.25)).unwrap();
+        assert_eq!(existing.check_scale(anisotropic, 4), Ok(()));
+
+        let mut created = Object::scene_placement(
+            1,
+            "Talker (TALK)".into(),
+            "Talker".into(),
+            123,
+            Transform::new([4.0, 5.0, 6.0]),
+        );
+        let error = created.check_scale(anisotropic, 4).unwrap_err();
+        assert_eq!(error, ScaleError::LegacyCreatedAnisotropic);
+        assert!(
+            error
+                .to_string()
+                .contains("created GEOM record below scene version 5")
+        );
+        assert_eq!(created.check_scale(anisotropic, 5), Ok(()));
+
+        created.scale = anisotropic;
+        let error = write_scn(LEGACY.as_bytes(), &[created]).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ScaleError>(),
+            Some(&ScaleError::LegacyCreatedAnisotropic)
         );
     }
 

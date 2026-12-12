@@ -4,7 +4,7 @@
 
 - [x] 1.1 Extend transform history and SCN token serialization. Test uniform legacy records, version 5 XYZ, invalid scale and rotated normals.
 - [x] 1.2 After 1.1, implement group cloning with shared assets. Verify independent transforms, identity after redo and no partial clone on failure.
-- [ ] 1.3 After 1.2, reuse collision patches for vertical snapping. Test stacked surfaces, missing hits, rotated bounds and unchanged height.
+- [x] 1.3 After 1.2, reuse collision patches for vertical snapping. Test stacked surfaces, missing hits, rotated bounds and unchanged height.
 
 ## 2. Editor integration
 

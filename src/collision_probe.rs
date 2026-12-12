@@ -6,6 +6,8 @@ use crate::{
 use anyhow::Result;
 use glam::{Vec2, Vec3};
 use nfs_formats::crp::{Base, BundleKind, Crp, tags};
+#[cfg(test)]
+use nfs_physics::collision::Triangle;
 use nfs_physics::{
     collision::{PatchSource, TriangleGrid},
     track_tree::{TrackTree, TreeItem},
@@ -289,6 +291,60 @@ impl Collision {
     }
 }
 
+/// Highest drivable patch at or below `pivot` whose plan contains it.
+///
+/// Snap placement needs every patch under the pivot, unlike
+/// [`Collision::patch`], which picks the patch whose centre is nearest the
+/// query height. Equal heights are ordered by patch source so overlapping
+/// patches resolve deterministically.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub(crate) struct GroundHit {
+    pub flags: u32,
+    pub surface_type: u32,
+    pub height: f32,
+    pub article_id: Option<usize>,
+    pub primitive_id: Option<usize>,
+}
+
+#[cfg(test)]
+pub(crate) fn ground_hit(grid: &TriangleGrid, pivot: Vec3) -> Option<GroundHit> {
+    fn source(triangle: &Triangle) -> (usize, usize) {
+        triangle.source.map_or((usize::MAX, usize::MAX), |source| {
+            (source.article, source.primitive)
+        })
+    }
+    let mut best: Option<(&Triangle, f32)> = None;
+    for (triangle, height) in grid.patches_at(pivot) {
+        if height > pivot.y {
+            continue;
+        }
+        let replace =
+            best.is_none_or(
+                |(best_triangle, best_height)| match height.total_cmp(&best_height) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => source(triangle) < source(best_triangle),
+                },
+            );
+        if replace {
+            best = Some((triangle, height));
+        }
+    }
+    best.map(|(triangle, height)| {
+        let (article_id, primitive_id) = triangle.source.map_or((None, None), |source| {
+            (Some(source.article), Some(source.primitive))
+        });
+        GroundHit {
+            flags: triangle.surface,
+            surface_type: triangle.surface & 0xf,
+            height,
+            article_id,
+            primitive_id,
+        }
+    })
+}
+
 fn xz(point: Vec3) -> Vec2 {
     Vec2::new(point.x, point.z)
 }
@@ -372,7 +428,7 @@ pub fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nfs_physics::collision::{PatchKind, Triangle};
+    use nfs_physics::collision::PatchKind;
 
     fn collision(wall_x: f32) -> Collision {
         let a = Vec3::new(-5.0, 0.0, -5.0);
@@ -448,5 +504,56 @@ mod tests {
         assert_eq!(reduced.reason, Reason::PushTargetOffRoad);
         assert!(reduced.contact && reduced.push_target_patch.is_none());
         assert_eq!(reduced.push, [0.0; 3]);
+    }
+
+    fn patch(y: f32, article: usize, primitive: usize, surface: u32) -> Vec<Triangle> {
+        let (a, b, c, d) = (
+            Vec3::new(-10.0, y, -10.0),
+            Vec3::new(10.0, y, -10.0),
+            Vec3::new(10.0, y, 10.0),
+            Vec3::new(-10.0, y, 10.0),
+        );
+        [(a, b, c), (a, c, d)]
+            .into_iter()
+            .map(|(a, b, c)| Triangle {
+                source: Some(PatchSource {
+                    article,
+                    primitive,
+                    kind: PatchKind::Triangle,
+                }),
+                ..Triangle::new(a, b, c, surface)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ground_hit_picks_the_highest_drivable_patch_at_or_below_the_pivot() {
+        let mut triangles = patch(0.0, 0, 0, 3);
+        triangles.extend(patch(2.5, 1, 4, 3));
+        triangles.extend(patch(5.0, 2, 0, 0x20));
+        let grid = TriangleGrid::build(triangles, 5.0);
+        let hit = ground_hit(&grid, Vec3::new(0.0, 10.0, 0.0)).unwrap();
+        assert_eq!(
+            (
+                hit.height,
+                hit.surface_type,
+                hit.article_id,
+                hit.primitive_id
+            ),
+            (2.5, 3, Some(1), Some(4))
+        );
+        let lower = ground_hit(&grid, Vec3::new(0.0, 2.0, 0.0)).unwrap();
+        assert_eq!(lower.height, 0.0);
+        assert!(ground_hit(&grid, Vec3::new(20.0, 10.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn ground_hit_resolves_equal_heights_by_source() {
+        let mut triangles = patch(1.0, 4, 9, 3);
+        triangles.extend(patch(1.0, 1, 7, 3));
+        triangles.extend(patch(1.0, 1, 2, 3));
+        let grid = TriangleGrid::build(triangles, 5.0);
+        let hit = ground_hit(&grid, Vec3::new(0.0, 4.0, 0.0)).unwrap();
+        assert_eq!((hit.article_id, hit.primitive_id), (Some(1), Some(2)));
     }
 }
