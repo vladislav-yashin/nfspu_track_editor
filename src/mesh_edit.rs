@@ -618,12 +618,6 @@ pub struct MeshEditResult {
     pub asset: Option<MeshAssetSummary>,
 }
 
-/// Document-layer entry point for one bounded mesh edit.
-///
-/// The `edit_mesh` MCP handler reaches this through the document's inherent
-/// entry point; the document owns copy-on-write asset creation, SCN
-/// retargeting and history while the address and working-copy layers stay
-/// independent of the editor document.
 impl MeshOperation {
     fn name(&self) -> &'static str {
         match self {
@@ -635,11 +629,14 @@ impl MeshOperation {
     }
 }
 
-/// A validated worked copy of one placement mesh.
+/// A validated working copy of one placement mesh.
 ///
 /// `mesh.polygons` stays dense and in draw order after an effective edit.
-/// Positions are never added or dropped, so an unreferenced position can
-/// remain after a triangle removal; its ID stays valid for later moves.
+/// Positions are neither added nor dropped in the working copy, so a position
+/// left unreferenced by a triangle removal keeps its ID and can still be moved
+/// later in the same batch. Packing keeps only the positions that the
+/// remaining triangles reference, so committed IDs are revision-scoped and the
+/// next revision may drop or renumber them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditedPlacement {
     pub object_id: usize,
