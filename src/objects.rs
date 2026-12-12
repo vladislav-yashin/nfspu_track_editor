@@ -1,12 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use glam::{EulerRot, Mat3, Mat4, Vec3};
-use nfs_assets::track::{TrackGeometry, geom_scale, scn_transform};
+use nfs_assets::track::{TrackGeometry, scn_transform};
 use nfs_formats::{
     crp::{Base, Crp, tags},
     scn::{ElementKind, Scene, SceneElement},
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, io::Write, ops::Range};
+use std::{collections::BTreeMap, fmt, io::Write, ops::Range};
 
 use crate::document::Position;
 
@@ -44,6 +44,103 @@ impl Transform {
     }
 }
 
+/// Absolute placement scale, held in the per-cent units written to GEOM records.
+///
+/// The per-cent representation is canonical so repeated saves preserve the
+/// exact serialized value instead of drifting through a float conversion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObjectScale {
+    percent: Vec3,
+}
+
+impl ObjectScale {
+    pub fn identity() -> Self {
+        Self {
+            percent: Vec3::splat(100.0),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_multiplier(scale: Vec3) -> std::result::Result<Self, ScaleError> {
+        validate_scale(scale)?;
+        let percent = scale * 100.0;
+        if !percent.is_finite() {
+            return Err(ScaleError::NonFinite);
+        }
+        Ok(Self { percent })
+    }
+
+    pub(crate) fn from_percent(percent: Vec3) -> std::result::Result<Self, ScaleError> {
+        validate_scale(percent)?;
+        Ok(Self { percent })
+    }
+
+    pub fn multiplier(self) -> Vec3 {
+        self.percent / 100.0
+    }
+
+    pub fn percent(self) -> Vec3 {
+        self.percent
+    }
+
+    fn validate(self) -> std::result::Result<(), ScaleError> {
+        validate_scale(self.percent)
+    }
+
+    fn is_uniform(self) -> bool {
+        self.percent.x == self.percent.y && self.percent.y == self.percent.z
+    }
+}
+
+fn validate_scale(scale: Vec3) -> std::result::Result<(), ScaleError> {
+    if !scale.is_finite() {
+        return Err(ScaleError::NonFinite);
+    }
+    if scale.min_element() <= 0.0 {
+        return Err(ScaleError::NonPositive);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ScaleError {
+    NonFinite,
+    NonPositive,
+    AnisotropicUniform,
+    Unsupported,
+    MissingScaleTokens,
+}
+
+impl fmt::Display for ScaleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::NonFinite => "Object scale values must be finite numbers",
+            Self::NonPositive => "Object scale values must be positive numbers",
+            Self::AnisotropicUniform => "This GEOM record only supports a uniform object scale",
+            Self::Unsupported => "Only forward scene placements support object scale",
+            Self::MissingScaleTokens => "This GEOM record has no writable scale tokens",
+        })
+    }
+}
+
+impl std::error::Error for ScaleError {}
+
+/// Absolute transform recorded by object history and applied to one placement.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ObjectTransform {
+    pub transform: Transform,
+    pub scale: ObjectScale,
+}
+
+impl ObjectTransform {
+    pub fn new(transform: Transform) -> Self {
+        Self {
+            transform,
+            scale: ObjectScale::identity(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Object {
     pub id: usize,
@@ -60,11 +157,11 @@ pub struct Object {
     #[serde(skip)]
     created_name: Option<String>,
     #[serde(skip)]
-    original: Transform,
+    original: ObjectTransform,
     #[serde(skip)]
     basis: Mat4,
     #[serde(skip)]
-    scale: Vec3,
+    scale: ObjectScale,
     #[serde(skip)]
     record: Option<ScnRecord>,
 }
@@ -75,6 +172,27 @@ struct ScnRecord {
     bytes: Range<usize>,
     position: [Range<usize>; 3],
     orientation: [Range<usize>; 9],
+    scale: Vec<Range<usize>>,
+}
+
+impl ScnRecord {
+    fn check_scale(&self, scale: ObjectScale) -> std::result::Result<(), ScaleError> {
+        scale.validate()?;
+        match self.scale.len() {
+            1 if !scale.is_uniform() => Err(ScaleError::AnisotropicUniform),
+            1 | 3 => Ok(()),
+            _ => Err(ScaleError::MissingScaleTokens),
+        }
+    }
+
+    fn scale_values(&self, scale: ObjectScale) -> std::result::Result<Vec<f32>, ScaleError> {
+        self.check_scale(scale)?;
+        Ok(if self.scale.len() == 1 {
+            vec![scale.percent().x]
+        } else {
+            scale.percent().to_array().to_vec()
+        })
+    }
 }
 
 impl Object {
@@ -94,9 +212,9 @@ impl Object {
             deleted: false,
             created: true,
             created_name: Some(record_name),
-            original: transform,
+            original: ObjectTransform::new(transform),
             basis: Mat4::IDENTITY,
-            scale: Vec3::ONE,
+            scale: ObjectScale::identity(),
             record: None,
         }
     }
@@ -108,7 +226,7 @@ impl Object {
     fn world_edit_with(&self, transform: Transform) -> Mat4 {
         Mat4::from_translation(transform.position.into())
             * Mat4::from_mat3(transform.rotation())
-            * Mat4::from_translation(-Vec3::from(self.original.position))
+            * Mat4::from_translation(-Vec3::from(self.original.transform.position))
     }
 
     pub fn model(&self) -> Mat4 {
@@ -120,9 +238,9 @@ impl Object {
             MeshKey::Scn(_) => {
                 let mut model = Mat4::from_mat3(self.orientation(transform));
                 model.w_axis = Vec3::from(transform.position).extend(1.0);
-                model * Mat4::from_scale(self.scale)
+                model * Mat4::from_scale(self.scale.multiplier())
             }
-            MeshKey::Crp(_) if transform == self.original => self.basis,
+            MeshKey::Crp(_) if transform == self.original.transform => self.basis,
             MeshKey::Crp(_) => self.world_edit_with(transform) * self.basis,
         }
     }
@@ -140,12 +258,46 @@ impl Object {
         if self.created {
             !self.deleted
         } else {
-            self.deleted || self.transform != self.original
+            self.deleted
+                || self.transform != self.original.transform
+                || self.scale != self.original.scale
         }
     }
 
     pub fn rotated(&self) -> bool {
         self.transform.rotation_degrees != [0.0; 3]
+    }
+
+    pub fn placement(&self) -> ObjectTransform {
+        ObjectTransform {
+            transform: self.transform,
+            scale: self.scale,
+        }
+    }
+
+    pub(crate) fn set_placement(&mut self, placement: ObjectTransform) {
+        self.transform = placement.transform;
+        self.scale = placement.scale;
+    }
+
+    pub(crate) fn check_scale(
+        &self,
+        scale: ObjectScale,
+        scene_version: u32,
+    ) -> std::result::Result<(), ScaleError> {
+        scale.validate()?;
+        if self.created {
+            if scene_version >= 5 || scale.is_uniform() {
+                Ok(())
+            } else {
+                Err(ScaleError::AnisotropicUniform)
+            }
+        } else {
+            self.record
+                .as_ref()
+                .ok_or(ScaleError::Unsupported)?
+                .check_scale(scale)
+        }
     }
 }
 
@@ -182,6 +334,22 @@ pub fn read_assets(geometry: &TrackGeometry) -> Vec<LibraryAsset> {
     assets
 }
 
+fn scene_scale(record: &SceneElement) -> ObjectScale {
+    let params = record.params.first().map(Vec::as_slice).unwrap_or(&[]);
+    let sx = params.get(7).copied().unwrap_or(100.0);
+    let sy = params.get(8).copied().unwrap_or(sx);
+    let sz = params.get(9).copied().unwrap_or(sx);
+    let valid = |value: f32| {
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            100.0
+        }
+    };
+    ObjectScale::from_percent(Vec3::new(valid(sx), valid(sy), valid(sz)))
+        .expect("GEOM scale fallbacks are positive and finite")
+}
+
 pub fn read_scn(source: &[u8], objects: &mut Vec<Object>) -> Result<()> {
     let text = std::str::from_utf8(source).context("Forward scene is not UTF-8")?;
     let scene = Scene::parse(text)?;
@@ -214,6 +382,17 @@ pub fn read_scn(source: &[u8], objects: &mut Vec<Object>) -> Result<()> {
         };
         ensure!(record.orientation.is_some(), "Missing GEOM orientation");
         let original = Transform::new(record.position);
+        let scale = scene_scale(record);
+        let params = tokens(header + 3);
+        let scale_tokens = if record
+            .params
+            .first()
+            .is_some_and(|values| values.len() == params.len())
+        {
+            params.iter().skip(7).take(3).cloned().collect()
+        } else {
+            Vec::new()
+        };
         let id = objects.len();
         objects.push(Object {
             id,
@@ -228,9 +407,12 @@ pub fn read_scn(source: &[u8], objects: &mut Vec<Object>) -> Result<()> {
             deleted: false,
             created: false,
             created_name: None,
-            original,
+            original: ObjectTransform {
+                transform: original,
+                scale,
+            },
             basis: scn_transform(record),
-            scale: geom_scale(record),
+            scale,
             record: Some(ScnRecord {
                 element,
                 bytes,
@@ -240,6 +422,7 @@ pub fn read_scn(source: &[u8], objects: &mut Vec<Object>) -> Result<()> {
                 orientation: tokens(header + 2)
                     .try_into()
                     .map_err(|_| anyhow::anyhow!("Invalid GEOM orientation"))?,
+                scale: scale_tokens,
             }),
         });
     }
@@ -288,9 +471,9 @@ pub fn read_crp(
             deleted: false,
             created: false,
             created_name: None,
-            original,
+            original: ObjectTransform::new(original),
             basis: mesh.transform,
-            scale: Vec3::ONE,
+            scale: ObjectScale::identity(),
             record: None,
         });
     }
@@ -358,6 +541,36 @@ pub fn write_scn_without<'a>(
                 cursor = token.end;
             }
         }
+        let scale_values = if object.scale != object.original.scale {
+            record.scale_values(object.scale)?
+        } else {
+            Vec::new()
+        };
+        let mut scale_writes = Vec::new();
+        for (index, (token, value)) in record.scale.iter().zip(scale_values).enumerate() {
+            if std::str::from_utf8(&source[token.clone()])?.parse::<f32>()? != value {
+                scale_writes.push((index, token.clone(), value));
+            }
+        }
+        for (_, token, value) in &scale_writes {
+            output.extend_from_slice(&source[cursor..token.start]);
+            write!(output, "{value}")?;
+            cursor = token.end;
+        }
+        for (index, _, value) in scale_writes {
+            *element
+                .params
+                .first_mut()
+                .context("Missing GEOM parameters")?
+                .get_mut(7 + index)
+                .context("Missing GEOM scale parameter")? = value;
+            *element
+                .params_text
+                .first_mut()
+                .context("Missing GEOM parameter tokens")?
+                .get_mut(7 + index)
+                .context("Missing GEOM scale token")? = value.to_string();
+        }
         element.position = object.transform.position;
         element.orientation = Some(orientation.to_cols_array_2d());
         expected.push(element);
@@ -395,6 +608,11 @@ fn created_geom(
     let MeshKey::Scn(tag) = object.source else {
         anyhow::bail!("A created object is not an SCN placement");
     };
+    object.scale.validate()?;
+    if version < 5 && !object.scale.is_uniform() {
+        return Err(ScaleError::AnisotropicUniform.into());
+    }
+    let scale = object.scale.percent().to_array();
     let orientation = object.orientation(object.transform).to_cols_array();
     let rows = [
         [orientation[0], orientation[1], orientation[2]],
@@ -409,10 +627,10 @@ fn created_geom(
         "-1".to_owned(),
         "1".to_owned(),
         "1".to_owned(),
-        "100".to_owned(),
+        scale[0].to_string(),
     ];
     if version >= 5 {
-        params.extend(["100".to_owned(), "100".to_owned()]);
+        params.extend([scale[1].to_string(), scale[2].to_string()]);
     }
     let [x, y, z] = object.transform.position;
     let name = object
@@ -530,6 +748,142 @@ mod tests {
         let parsed = Scene::parse(std::str::from_utf8(&saved).unwrap()).unwrap();
         assert_eq!(parsed.elements[1].version, 5);
         assert_eq!(parsed.elements[1].params[0].len(), 10);
+    }
+
+    const LEGACY: &str =
+        "GEOM_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\n0 1213419078 0 0 -1 1 1 61.5\nLegacy\n";
+    const VERSION_FIVE: &str = "GEOM_ELEMENT 5\r\n4 5 6\r\n0 1 0 -1 0 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 61.5 61.5 61.5\r\nProp\r\n";
+
+    fn read_one(source: &str) -> Object {
+        let mut objects = Vec::new();
+        read_scn(source.as_bytes(), &mut objects).unwrap();
+        objects.pop().unwrap()
+    }
+
+    #[test]
+    fn legacy_uniform_scale_tokens_round_trip() {
+        let mut object = read_one(LEGACY);
+        assert_eq!(object.placement().scale.multiplier(), Vec3::splat(0.615));
+        assert_eq!(
+            ObjectScale::from_multiplier(Vec3::splat(0.615)).unwrap(),
+            object.placement().scale
+        );
+        assert_eq!(
+            write_scn(LEGACY.as_bytes(), std::slice::from_ref(&object)).unwrap(),
+            LEGACY.as_bytes()
+        );
+
+        object.scale = ObjectScale::from_multiplier(Vec3::splat(2.0)).unwrap();
+        let saved = write_scn(LEGACY.as_bytes(), &[object]).unwrap();
+        assert_eq!(saved, LEGACY.replace("61.5", "200").as_bytes());
+        let parsed = Scene::parse(std::str::from_utf8(&saved).unwrap()).unwrap();
+        assert_eq!(parsed.elements[0].params[0].len(), 8);
+        assert_eq!(parsed.elements[0].params[0][7], 200.0);
+    }
+
+    #[test]
+    fn version_five_scale_tokens_round_trip_xyz_and_keep_rotated_orientation() {
+        let mut object = read_one(VERSION_FIVE);
+        assert_eq!(
+            write_scn(VERSION_FIVE.as_bytes(), std::slice::from_ref(&object)).unwrap(),
+            VERSION_FIVE.as_bytes()
+        );
+
+        object.scale = ObjectScale::from_multiplier(Vec3::new(2.0, 0.5, 1.25)).unwrap();
+        let saved = write_scn(VERSION_FIVE.as_bytes(), &[object]).unwrap();
+        assert_eq!(
+            saved,
+            VERSION_FIVE
+                .replace("61.5 61.5 61.5", "200 50 125")
+                .as_bytes()
+        );
+        let parsed = Scene::parse(std::str::from_utf8(&saved).unwrap()).unwrap();
+        assert_eq!(parsed.elements[0].params[0][7..], [200.0, 50.0, 125.0]);
+        assert_eq!(
+            parsed.elements[0].orientation,
+            Some([[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        );
+    }
+
+    #[test]
+    fn nonuniform_scale_keeps_rotated_normals_perpendicular_to_their_surface() {
+        let mut object = read_one(VERSION_FIVE);
+        object.scale = ObjectScale::from_multiplier(Vec3::new(2.0, 0.5, 1.25)).unwrap();
+        let model = object.model();
+        let normal_matrix = model.inverse().transpose();
+        let tangent = model.transform_vector3(Vec3::X).normalize();
+        let normal = normal_matrix.transform_vector3(Vec3::Z).normalize();
+        assert!(tangent.dot(normal).abs() < 1e-5);
+    }
+
+    #[test]
+    fn scale_serialization_rejects_invalid_values() {
+        assert_eq!(
+            ObjectScale::from_multiplier(Vec3::new(0.0, 1.0, 1.0)),
+            Err(ScaleError::NonPositive)
+        );
+        assert_eq!(
+            ObjectScale::from_multiplier(Vec3::new(1.0, -1.0, 1.0)),
+            Err(ScaleError::NonPositive)
+        );
+        assert_eq!(
+            ObjectScale::from_multiplier(Vec3::new(f32::NAN, 1.0, 1.0)),
+            Err(ScaleError::NonFinite)
+        );
+        assert_eq!(
+            ObjectScale::from_multiplier(Vec3::new(1.0, f32::INFINITY, 1.0)),
+            Err(ScaleError::NonFinite)
+        );
+        assert_eq!(
+            ObjectScale::from_multiplier(Vec3::splat(f32::MAX)),
+            Err(ScaleError::NonFinite)
+        );
+
+        let mut object = read_one(VERSION_FIVE);
+        object.scale = ObjectScale {
+            percent: Vec3::new(f32::NAN, 100.0, 100.0),
+        };
+        let error = write_scn(VERSION_FIVE.as_bytes(), &[object]).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ScaleError>(),
+            Some(&ScaleError::NonFinite)
+        );
+
+        let mut legacy = read_one(LEGACY);
+        legacy.scale = ObjectScale::from_multiplier(Vec3::new(2.0, 1.0, 1.0)).unwrap();
+        let error = write_scn(LEGACY.as_bytes(), &[legacy]).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ScaleError>(),
+            Some(&ScaleError::AnisotropicUniform)
+        );
+    }
+
+    #[test]
+    fn created_geom_writes_scale_for_uniform_legacy_and_version_five_xyz() {
+        let mut object = Object::scene_placement(
+            1,
+            "Talker (TALK)".into(),
+            "Talker".into(),
+            123,
+            Transform::new([4.0, 5.0, 6.0]),
+        );
+        object.scale = ObjectScale::from_multiplier(Vec3::new(2.0, 0.5, 1.25)).unwrap();
+        let saved = write_scn(VERSION_FIVE.as_bytes(), std::slice::from_ref(&object)).unwrap();
+        let parsed = Scene::parse(std::str::from_utf8(&saved).unwrap()).unwrap();
+        assert_eq!(parsed.elements[1].params[0][7..], [200.0, 50.0, 125.0]);
+
+        object.scale = ObjectScale::from_multiplier(Vec3::splat(2.0)).unwrap();
+        let saved = write_scn(LEGACY.as_bytes(), std::slice::from_ref(&object)).unwrap();
+        let parsed = Scene::parse(std::str::from_utf8(&saved).unwrap()).unwrap();
+        assert_eq!(parsed.elements[1].params[0].len(), 8);
+        assert_eq!(parsed.elements[1].params[0][7], 200.0);
+
+        object.scale = ObjectScale::from_multiplier(Vec3::new(2.0, 1.0, 0.5)).unwrap();
+        let error = write_scn(LEGACY.as_bytes(), &[object]).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ScaleError>(),
+            Some(&ScaleError::AnisotropicUniform)
+        );
     }
 
     #[test]

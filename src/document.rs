@@ -11,12 +11,14 @@ use std::{
 };
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::objects::ObjectScale;
 use crate::{
     collision_edges::{self, CollisionEdges},
     file_transaction::{self, PendingWrite},
     import::TrackFiles,
     object_import::{self, Asset, Bindings, Prepared},
-    objects::{LibraryAsset, MeshKey, Object, Transform},
+    objects::{LibraryAsset, MeshKey, Object, ObjectTransform, Transform},
     textures::{Replacements, TextureCatalog, TexturePixels, TexturePreview, TextureState},
     track_loader::InstalledPackage,
 };
@@ -53,8 +55,8 @@ enum Edit {
     },
     Object {
         id: usize,
-        before: Option<Transform>,
-        after: Option<Transform>,
+        before: Option<ObjectTransform>,
+        after: Option<ObjectTransform>,
     },
     Texture {
         index: usize,
@@ -68,8 +70,8 @@ enum Edit {
     },
     GroupTransform {
         ids: Vec<usize>,
-        before: Transform,
-        after: Transform,
+        before: ObjectTransform,
+        after: ObjectTransform,
     },
 }
 
@@ -115,8 +117,8 @@ pub struct Document {
     pub edges: Option<CollisionEdges>,
     gameplay: Arc<gameplay::GameplayEdits>,
     saved_cameras: Option<Saved<Vec<Position>>>,
-    saved_scene: Option<Saved<Vec<Option<Transform>>>>,
-    saved_geometry: Option<Saved<Vec<Option<Transform>>>>,
+    saved_scene: Option<Saved<Vec<Option<ObjectTransform>>>>,
+    saved_geometry: Option<Saved<Vec<Option<ObjectTransform>>>>,
     saved_textures: Option<Saved<Replacements>>,
     textures: Option<TextureCatalog>,
     replacements: Replacements,
@@ -580,30 +582,80 @@ impl Document {
 
     pub fn edit_object(&mut self, id: usize, edit: ObjectEdit) -> Result<ObjectEditResult<'_>> {
         let object = self.object(id).context("Object does not exist")?;
-        let before = object.transform;
+        let before = object.placement();
         let after = match edit {
             ObjectEdit::Move(position) => {
                 ensure!(
                     position.iter().all(|axis| axis.is_finite()),
                     "Object coordinates must be finite numbers"
                 );
-                Some(Transform { position, ..before })
+                Some(ObjectTransform {
+                    transform: Transform {
+                        position,
+                        ..before.transform
+                    },
+                    scale: before.scale,
+                })
             }
             ObjectEdit::Rotate(rotation) => {
                 ensure!(
                     rotation.iter().all(|axis| axis.is_finite()),
                     "Object rotation angles must be finite numbers"
                 );
-                Some(Transform {
-                    rotation_degrees: normalize_rotation(rotation),
-                    ..before
+                Some(ObjectTransform {
+                    transform: Transform {
+                        rotation_degrees: normalize_rotation(rotation),
+                        ..before.transform
+                    },
+                    scale: before.scale,
                 })
             }
             ObjectEdit::Delete => None,
         };
+        self.commit_placement(id, after)
+    }
+
+    /// Applies an absolute placement scale once task 2.1 registers a caller.
+    #[cfg(test)]
+    pub fn scale_object(&mut self, id: usize, scale: Position) -> Result<ObjectEditResult<'_>> {
+        let object = self.object(id).context("Object does not exist")?;
+        let before = object.placement();
+        self.commit_placement(
+            id,
+            Some(ObjectTransform {
+                transform: before.transform,
+                scale: ObjectScale::from_multiplier(scale.into())?,
+            }),
+        )
+    }
+
+    fn commit_placement(
+        &mut self,
+        id: usize,
+        after: Option<ObjectTransform>,
+    ) -> Result<ObjectEditResult<'_>> {
+        let object = self.object(id).context("Object does not exist")?;
+        let before = object.placement();
         let changed = Some(before) != after;
         if changed {
-            let edit = if let (Some(group), Some(after)) = (object.model_group, after) {
+            let group = object.model_group;
+            if let Some(after) = after
+                && after.scale != before.scale
+            {
+                let version = self.forward_scene_version();
+                if let Some(group) = group {
+                    for member in self
+                        .objects
+                        .iter()
+                        .filter(|member| member.model_group == Some(group) && !member.deleted)
+                    {
+                        member.check_scale(after.scale, version)?;
+                    }
+                } else {
+                    object.check_scale(after.scale, version)?;
+                }
+            }
+            let edit = if let (Some(group), Some(after)) = (group, after) {
                 let ids = self
                     .objects()
                     .filter(|member| member.model_group == Some(group))
@@ -624,6 +676,21 @@ impl Document {
             object: self.object(id),
             changed,
         })
+    }
+
+    fn forward_scene_version(&self) -> u32 {
+        self.object_scene
+            .as_deref()
+            .and_then(|source| std::str::from_utf8(source).ok())
+            .and_then(|text| Scene::parse(text).ok())
+            .and_then(|scene| {
+                scene
+                    .elements
+                    .iter()
+                    .find(|element| element.kind == ElementKind::Geom)
+                    .map(|element| element.version)
+            })
+            .unwrap_or(5)
     }
 
     pub fn create_object(
@@ -648,7 +715,7 @@ impl Document {
         self.commit(Edit::Object {
             id,
             before: None,
-            after: Some(transform),
+            after: Some(ObjectTransform::new(transform)),
         });
         Ok(ObjectEditResult {
             revision: self.revision,
@@ -836,8 +903,8 @@ impl Document {
                 let state = if forward { after } else { before };
                 let object = &mut self.objects[id];
                 object.deleted = state.is_none();
-                if let Some(transform) = state {
-                    object.transform = transform;
+                if let Some(placement) = state {
+                    object.set_placement(placement);
                 }
             }
             Edit::Texture {
@@ -857,7 +924,7 @@ impl Document {
                 after,
             } => {
                 for &id in ids {
-                    self.objects[id].transform = if forward { after } else { before };
+                    self.objects[id].set_placement(if forward { after } else { before });
                 }
             }
             Edit::Import {
@@ -1719,13 +1786,13 @@ fn placement_transform(position: Position, rotation_degrees: Position) -> Result
     })
 }
 
-fn object_state(object: &Object) -> Option<Transform> {
-    (!object.deleted).then_some(object.transform)
+fn object_state(object: &Object) -> Option<ObjectTransform> {
+    (!object.deleted).then(|| object.placement())
 }
 
 fn objects_changed<'a>(
     mut objects: impl Iterator<Item = &'a Object>,
-    saved: &Option<Saved<Vec<Option<Transform>>>>,
+    saved: &Option<Saved<Vec<Option<ObjectTransform>>>>,
 ) -> bool {
     match saved {
         Some(saved) => objects.map(object_state).ne(saved.state.iter().copied()),
@@ -2788,6 +2855,164 @@ pub(crate) mod tests {
             [camera.as_path(), scene.as_path()]
         );
         assert_eq!(fs::read(scene).unwrap(), original);
+    }
+
+    #[test]
+    fn object_scale_edits_are_reversible_and_serialize_only_scale_tokens() {
+        const V5: &str = "GEOM_ELEMENT 5\r\n1 2 3\r\n0 1 0 -1 0 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 61.5 61.5 61.5\r\nFirst\r\n";
+        const V5_GROUP: &str = "GEOM_ELEMENT 5\r\n1 2 3\r\n0 1 0 -1 0 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 61.5 61.5 61.5\r\nSecond\r\n";
+        const V4: &str =
+            "GEOM_ELEMENT 4\r\n7 8 9\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nLegacy";
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let original = format!("{SOURCE}\r\n\r\n{V5}{V5_GROUP}{V4}").into_bytes();
+        write_resource(
+            &document.installation,
+            document.files.camera_scene.as_deref().unwrap(),
+            SOURCE.as_bytes(),
+        );
+        let scene = write_resource(
+            &document.installation,
+            document.files.object_scene.as_deref().unwrap(),
+            &original,
+        );
+        let mut objects = Vec::new();
+        crate::objects::read_scn(&original, &mut objects).unwrap();
+        document.load_objects(objects, Some(original.clone()), Vec::new());
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+        assert!(!document.has_unsaved_changes());
+
+        let changed = document.scale_object(0, [2.0, 0.5, 1.25]).unwrap();
+        assert!(changed.changed);
+        assert_eq!(changed.revision, 1);
+        for id in 0..2 {
+            assert_eq!(
+                document.objects[id].placement().scale.multiplier(),
+                glam::Vec3::new(2.0, 0.5, 1.25)
+            );
+        }
+        let changed = document.scale_object(2, [2.0, 2.0, 2.0]).unwrap();
+        assert!(changed.changed);
+        assert_eq!(changed.revision, 2);
+        assert_eq!(
+            document.objects[2].placement().scale.multiplier(),
+            glam::Vec3::splat(2.0)
+        );
+
+        let revision = document.revision();
+        let unchanged = document.scale_object(0, [2.0, 0.5, 1.25]).unwrap();
+        assert!(!unchanged.changed);
+        assert_eq!(document.revision(), revision);
+        assert!(document.has_unsaved_changes());
+
+        let report = document.save_changes();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(report.saved, [scene.as_path()]);
+        let expected = format!(
+            "{SOURCE}\r\n\r\n{}{}{}",
+            V5.replace("61.5 61.5 61.5", "200 50 125"),
+            V5_GROUP.replace("61.5 61.5 61.5", "200 50 125"),
+            V4.replace("0 1213419078 0 0 -1 1 1 100", "0 1213419078 0 0 -1 1 1 200")
+        );
+        assert_eq!(fs::read_to_string(&scene).unwrap(), expected);
+        assert!(!document.has_unsaved_changes());
+
+        for _ in 0..2 {
+            document.undo();
+        }
+        assert_eq!(
+            document.objects[0].placement().scale.multiplier(),
+            glam::Vec3::splat(0.615)
+        );
+        assert_eq!(
+            document.objects[1].placement().scale.multiplier(),
+            glam::Vec3::splat(0.615)
+        );
+        assert_eq!(
+            document.objects[2].placement().scale.multiplier(),
+            glam::Vec3::ONE
+        );
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.save_changes().saved, [scene.as_path()]);
+        assert_eq!(fs::read(&scene).unwrap(), original);
+
+        document.redo();
+        assert_eq!(
+            document.objects[0].placement().scale.multiplier(),
+            glam::Vec3::new(2.0, 0.5, 1.25)
+        );
+        assert_eq!(
+            document.objects[1].placement().scale.multiplier(),
+            glam::Vec3::new(2.0, 0.5, 1.25)
+        );
+        document.redo();
+        assert_eq!(
+            document.objects[2].placement().scale.multiplier(),
+            glam::Vec3::splat(2.0)
+        );
+        assert_eq!(document.save_changes().saved, [scene.as_path()]);
+        assert_eq!(
+            fs::read_to_string(&scene).unwrap(),
+            format!(
+                "{SOURCE}\r\n\r\n{}{}{}",
+                V5.replace("61.5 61.5 61.5", "200 50 125"),
+                V5_GROUP.replace("61.5 61.5 61.5", "200 50 125"),
+                V4.replace("0 1213419078 0 0 -1 1 1 100", "0 1213419078 0 0 -1 1 1 200")
+            )
+        );
+    }
+
+    #[test]
+    fn invalid_scale_edits_leave_the_document_and_history_unchanged() {
+        use crate::objects::ScaleError;
+
+        const V5: &str = "GEOM_ELEMENT 5\r\n1 2 3\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 61.5 61.5 61.5\r\nFirst\r\n";
+        const V4: &str =
+            "GEOM_ELEMENT 4\r\n7 8 9\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nLegacy";
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let original = format!("{SOURCE}\r\n\r\n{V5}{V4}").into_bytes();
+        let mut objects = Vec::new();
+        crate::objects::read_scn(&original, &mut objects).unwrap();
+        document.load_objects(objects, Some(original.clone()), Vec::new());
+        let before = document.scene_bytes().unwrap();
+
+        for (scale, expected) in [
+            ([0.0, 1.0, 1.0], ScaleError::NonPositive),
+            ([-1.0, 1.0, 1.0], ScaleError::NonPositive),
+            ([f32::NAN, 1.0, 1.0], ScaleError::NonFinite),
+            ([1.0, f32::INFINITY, 1.0], ScaleError::NonFinite),
+        ] {
+            let error = document.scale_object(0, scale).unwrap_err();
+            assert_eq!(error.downcast_ref::<ScaleError>(), Some(&expected));
+            assert_eq!(document.revision(), 0);
+            assert!(!document.can_undo());
+            assert!(!document.can_redo());
+            assert_eq!(
+                document.objects[0].placement().scale.multiplier(),
+                glam::Vec3::splat(0.615)
+            );
+            assert_eq!(document.scene_bytes().unwrap(), before);
+            assert!(!document.has_unsaved_changes());
+        }
+
+        let error = document.scale_object(1, [2.0, 1.0, 0.5]).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<ScaleError>(),
+            Some(&ScaleError::AnisotropicUniform)
+        );
+        assert_eq!(document.revision(), 0);
+        assert!(!document.can_undo());
+        assert_eq!(document.scene_bytes().unwrap(), before);
+
+        let changed = document.scale_object(1, [2.0, 2.0, 2.0]).unwrap();
+        assert!(changed.changed);
+        assert_eq!(changed.revision, 1);
+        assert_eq!(
+            document.objects[1].placement().scale.multiplier(),
+            glam::Vec3::splat(2.0)
+        );
     }
 
     #[test]
