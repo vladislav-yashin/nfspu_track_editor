@@ -4,7 +4,7 @@
 
 - [x] 1.1 Document the common mutation contract and expose history availability and share UI transition cleanup across toolbar and MCP requests. Verify the same draft cleanup and flags after local and remote changes.
 - [x] 1.2 After 1.1, add bounded UI dispatch, target checks, typed tool results and context fields. Document boundary and retry semantics. Test a stale request and a successful transition over HTTP.
-- [ ] 1.3 After 1.2, exercise the HTTP endpoint with interleaved manual and remote edits, a split import, dirty state, empty stacks, redo invalidation, cancellation and document replacement.
+- [x] 1.3 After 1.2, exercise the HTTP endpoint with interleaved manual and remote edits, a split import, dirty state, empty stacks, redo invalidation, cancellation and document replacement.
 
 ## 2. Regression
 

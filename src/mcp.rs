@@ -2136,6 +2136,362 @@ mod tests {
     }
 
     #[test]
+    fn history_tools_share_interleaved_manual_and_remote_edits_over_http() {
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let original = document.object(0).unwrap().transform;
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 9);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let history = |id, name, target| {
+            let response = tool(id, name, target);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(context["revision"], 0);
+        assert_eq!(context["can_undo"], false);
+        assert_eq!(context["can_redo"], false);
+        let target = |revision| {
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": revision,
+            })
+        };
+        let boundary = json!({
+            "document_id": context["document_id"],
+            "revision": 0,
+            "changed": false,
+            "can_undo": false,
+            "can_redo": false,
+        });
+        assert_eq!(history(3, "undo", target(0)), boundary);
+        assert_eq!(history(4, "redo", target(0)), boundary);
+
+        {
+            let mut active = shared.lock().unwrap();
+            let document = active.as_mut().unwrap();
+            document
+                .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+                .unwrap();
+            assert!(document.has_unsaved_changes());
+        }
+        let manual = tool(5, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(manual["revision"], 1);
+        assert_eq!(manual["can_undo"], true);
+        assert_eq!(manual["can_redo"], false);
+        let moved = tool(
+            6,
+            "move_object",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 1,
+                "object_id": 0,
+                "position": [7.0, 8.0, 9.0],
+            }),
+        )["structuredContent"]
+            .clone();
+        assert_eq!(moved["revision"], 2, "{moved:#}");
+        assert_eq!(moved["object"]["position"], json!([7.0, 8.0, 9.0]));
+
+        let undone = history(7, "undo", target(2));
+        assert_eq!(
+            undone,
+            json!({
+                "document_id": context["document_id"],
+                "revision": 3,
+                "changed": true,
+                "can_undo": true,
+                "can_redo": true,
+            })
+        );
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(
+                document.object(0).unwrap().transform.position,
+                [4.0, 5.0, 6.0]
+            );
+            assert!(document.has_unsaved_changes());
+        }
+        let redone = history(8, "redo", target(3));
+        assert_eq!(redone["revision"], 4);
+        assert_eq!(redone["changed"], true);
+        assert_eq!(redone["can_undo"], true);
+        assert_eq!(redone["can_redo"], false);
+        assert_eq!(history(9, "undo", target(4))["revision"], 5);
+
+        {
+            let mut active = shared.lock().unwrap();
+            let document = active.as_mut().unwrap();
+            document
+                .edit_object(0, ObjectEdit::Move([9.0, 8.0, 7.0]))
+                .unwrap();
+        }
+        let branch = tool(10, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(branch["revision"], 6);
+        assert_eq!(branch["can_undo"], true);
+        assert_eq!(branch["can_redo"], false);
+        assert_eq!(
+            history(11, "redo", target(6)),
+            json!({
+                "document_id": context["document_id"],
+                "revision": 6,
+                "changed": false,
+                "can_undo": true,
+                "can_redo": false,
+            })
+        );
+        {
+            let active = shared.lock().unwrap();
+            assert_eq!(
+                active
+                    .as_ref()
+                    .unwrap()
+                    .object(0)
+                    .unwrap()
+                    .transform
+                    .position,
+                [9.0, 8.0, 7.0]
+            );
+        }
+
+        assert_eq!(history(12, "undo", target(6))["revision"], 7);
+        let emptied = history(13, "undo", target(7));
+        assert_eq!(
+            emptied,
+            json!({
+                "document_id": context["document_id"],
+                "revision": 8,
+                "changed": true,
+                "can_undo": false,
+                "can_redo": true,
+            })
+        );
+        let empty = history(14, "undo", target(8));
+        assert_eq!(
+            empty,
+            json!({
+                "document_id": context["document_id"],
+                "revision": 8,
+                "changed": false,
+                "can_undo": false,
+                "can_redo": true,
+            })
+        );
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.object(0).unwrap().transform, original);
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.revision(), 8);
+        assert!(!document.can_undo());
+        assert!(document.can_redo());
+        drop(active);
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn split_import_is_restored_by_remote_redo_over_http() {
+        use crate::{
+            document::{tests::minimal_crp, track_fixture},
+            object_import::tests::large_fixture,
+        };
+        use nfs_formats::scn::Scene;
+        use std::fs;
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let path = staging.path().join("split.glb");
+        fs::write(&path, large_fixture(6, 16_000)).unwrap();
+        let scene = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nFirst";
+        let mut document = Document::new(
+            source.path().to_owned(),
+            track_fixture(),
+            scene.as_bytes().to_vec(),
+            &Scene::parse(scene).unwrap(),
+        )
+        .unwrap();
+        document.load_objects(Vec::new(), Some(Vec::new()), minimal_crp());
+        document.load_textures(crate::textures::test_support::catalog());
+
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 1);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(context["revision"], 0);
+        assert_eq!(context["can_undo"], false);
+        let imported = tool(
+            3,
+            "import_object_path",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "glb_path": path,
+                "position": [12, 4, 9],
+                "rotation_degrees": [0, 90, 0],
+                "split": {"max_groups": 2},
+            }),
+        )["structuredContent"]
+            .clone();
+        assert_eq!(imported["revision"], 1, "{imported:#}");
+        assert_eq!(
+            imported["split_plan"]["groups"].as_array().unwrap().len(),
+            2
+        );
+        let tags: Vec<u32> = serde_json::from_value(imported["asset_tags"].clone()).unwrap();
+        let ids: Vec<usize> = serde_json::from_value(imported["placement_ids"].clone()).unwrap();
+        assert_eq!(tags.len(), 2);
+        assert_eq!(ids.len(), 2);
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.imports().len(), 2);
+            assert_eq!(document.objects().count(), 2);
+            assert_eq!(document.objects().count(), ids.len());
+            assert!(
+                ids.iter()
+                    .all(|&id| !document.object_textures(id).unwrap().is_empty())
+            );
+            assert!(document.has_unsaved_changes());
+        }
+
+        {
+            let mut active = shared.lock().unwrap();
+            let document = active.as_mut().unwrap();
+            document.undo();
+            assert_eq!(document.revision(), 2);
+            assert!(document.imports().is_empty());
+            assert_eq!(document.objects().count(), 0);
+            assert!(!document.has_unsaved_changes());
+        }
+        let redone = tool(
+            4,
+            "redo",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 2,
+            }),
+        );
+        assert_ne!(redone["isError"], true, "{redone:#}");
+        assert_eq!(
+            redone["structuredContent"],
+            json!({
+                "document_id": context["document_id"],
+                "revision": 3,
+                "changed": true,
+                "can_undo": true,
+                "can_redo": false,
+            })
+        );
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.imports().len(), 2);
+        assert_eq!(document.objects().count(), 2);
+        assert!(
+            ids.iter()
+                .all(|&id| !document.object_textures(id).unwrap().is_empty())
+        );
+        assert_eq!(document.revision(), 3);
+        assert!(document.has_unsaved_changes());
+        drop(active);
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn queued_history_request_rejects_document_replacement_over_http() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let caller = {
+            let host = host.clone();
+            let session = session.clone();
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {
+                            "name": "undo",
+                            "arguments": {
+                                "document_id": document_id,
+                                "expected_revision": 1,
+                            },
+                        },
+                    }),
+                    Duration::from_secs(5),
+                )
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !endpoint.has_pending_history() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for a queued history request"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let mut replacement = crate::textures::test_support::document(std::path::Path::new(""));
+        replacement
+            .edit_object(0, ObjectEdit::Move([9.0, 8.0, 7.0]))
+            .unwrap();
+        let replacement_id = Document::context(Some(&replacement)).document_id.unwrap();
+        *shared.lock().unwrap() = Some(replacement);
+        let queued = endpoint.take_history_request().unwrap();
+        let result = queued.execute(&shared);
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.is::<EditConflict>())
+        );
+        queued.respond(result);
+
+        let (_, reply) = caller.join().unwrap().unwrap();
+        assert_eq!(
+            reply["result"]["structuredContent"]["code"], "conflict",
+            "{reply:#}"
+        );
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(
+            Document::context(Some(document)).document_id,
+            Some(replacement_id)
+        );
+        assert_eq!(document.revision(), 1);
+        assert!(document.can_undo());
+        assert!(!document.can_redo());
+        assert_eq!(
+            document.object(0).unwrap().transform.position,
+            [9.0, 8.0, 7.0]
+        );
+        assert!(document.has_unsaved_changes());
+    }
+
+    #[test]
     fn history_execution_rechecks_cancellation_after_acquiring_the_document_lock() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
