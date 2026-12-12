@@ -26,10 +26,15 @@
 
 #### Scenario: Ground a raised placement
 
-- **WHEN** the client snaps a prop above multiple drivable patches
+- **WHEN** the client snaps a prop above multiple drivable patches within the numerical support contract
 - **THEN** the highest patch at or below its pivot at the same XZ supplies the reported contact height and source, and only Y changes until the lowest transformed vertex of the group reaches that height
 
 #### Scenario: Avoid spurious movement
 
 - **WHEN** no patch or drawable bounds exist, or the prop already rests at the target height
 - **THEN** the first two cases return an error and the last reports unchanged, with no revision or history change in any case
+
+#### Scenario: Reject an unstable numerical contact
+
+- **WHEN** finite `f32` placements cannot represent one rigid vertical group translation and an immediate repeated snap at the same contact because of overflow, lost pivot-relative offsets, or member divergence
+- **THEN** the response identifies the unsupported numerical configuration and leaves selection, revision, placements and history intact
