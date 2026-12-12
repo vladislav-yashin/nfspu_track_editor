@@ -221,6 +221,100 @@ Call `list_track_assets` to get the active `document_id`, `revision`, `can_creat
 
 The response returns the resulting revision and created object with its new ID. Creation appears as one Undo step. A stale revision returns `conflict`; an unavailable asset or invalid transform returns `invalid_object_creation`. Use **Save changes** in the editor to append the GEOM records to the forward scene.
 
+### Read track geometry
+
+Call `get_track_geometry` with the current `document_id`, `expected_revision`, a `section`, a zero-based `offset`, and a `limit` from 1 to 256. The call is read-only: it leaves the revision, history, selection, and dirty state unchanged. Read `get_editor_context` first, and fetch every page again after the revision changes.
+
+| `section` | One entry | Identities |
+| --- | --- | --- |
+| `slices` | One road cross-section | `source`, `source_index`, `crp_index` |
+| `vertices` | One mesh vertex in local article coordinates | `mesh_id`, `vertex_id` |
+| `polygons` | One source triangle or quad | `mesh_id`, `polygon_id` |
+| `instances` | One placed object | `object_id`, `mesh_id` |
+
+Coordinates are game-space XYZ in metres with Y up and unchanged axes unless a field is described as local. For slices, `center`, `left_edge`, and `right_edge` are world points, `width` is the edge-to-edge distance in metres, and `elevation` is the centre Y. Left and right are the driving-direction sides. Mesh `position` values are local to their source article and are not baked. `instances[].transform` is the 4×4 column-major local-to-world matrix, including pending object edits, and must be applied exactly once.
+
+For a generated circuit, slices follow the original route order. `source_index` is that zero-based route index. The game writes the native `SimD` slice table from the resolved start slice, so `crp_index` is `(source_index + total - start_slice) % total`; route slice 0 is native index 0 only when the start is route slice 0. Installed tracks have no authored route, keep the native table order, and report the same value for both indices. A gameplay edit that moves the start changes the mapping and bumps the revision. Native edges are derived from the independent side widths rather than stored as authored edge points.
+
+IDs are scoped to one document revision and remain valid only for the revision that returned them. `mesh_id` numbers the projected source articles in source order, world articles first and then library articles. A library mesh is projected once and shared by every instance that uses it. `vertex_id` and `polygon_id` are numbered inside their mesh in source order. A vertex identity is the source `vt` part plus the source vertex index, so equal windows in different parts stay distinct and corners from the same part and index share one ID. A polygon keeps its source shape: a triangle has three `vertex_ids`, a quad has four, quads are not triangulated, corner order is preserved, and `uvs` is parallel to `vertex_ids`. `primitive_id` is the source primitive index and `material` is its source material slot. `object_id` is the same ID that `list_objects` reports. Deleted objects produce no instance. Do not combine pages from different revisions: after any edit, discard existing pages and read the section again from offset 0.
+
+Every page returns `total`, `offset`, `limit`, `entries`, a nullable `next_offset`, `max_limit` (256), and `max_bytes` (262144). A page can contain fewer than `limit` entries when the next entry would exceed 256 KiB. Follow `next_offset` until it is `null` instead of advancing by `limit`. An offset equal to `total` returns an empty page and null `next_offset`; an unknown section, a zero limit, a limit above 256, or an offset above `total` returns a structured error. A stale document or revision returns `conflict`.
+
+`complete` is true for the requested section when its data is complete. `diagnostics.slices` reports the source as `authored`, `native`, or `unavailable`. Native slices set `derived_edges`; unavailable slices include a `reason` and an empty section. `diagnostics.geometry` describes the whole projection:
+
+| Field | Meaning |
+| --- | --- |
+| `skipped_primitives` | Effective-LOD primitives the decoder skipped as unsupported. |
+| `omitted_corners` | Trailing indexed-list corners that did not form a whole triangle. |
+| `omitted_uv_polygons` | Polygons whose incomplete UV stream is returned as `uvs: null`; their geometry is still listed. |
+| `missing_instances` | Committed objects whose mesh is not part of the effective geometry. |
+| `complete` | True only when every count above is zero. |
+
+The section `complete` flag is false for slices only when no route or native table exists. For vertices it requires no skipped primitives; for polygons it also requires no omitted corners or UV polygons; for instances it requires no missing instances. When a count is non-zero, treat that section as partial rather than claiming complete coverage.
+
+Polygon `visual` and `collision` labels are independent and follow the editor's collision model. `visual` is true when the source polygon is in the renderer draw list; a generated road polygon whose primitive lost the road draw flags is collision-only. `collision` is true when the polygon belongs to the article's collision bundle: only Instance and Static bundles rank, library-base articles never collide, and collision-only generated road articles still collide. Use `visual` for what the renderer draws and `collision` for the surface that `probe_collision` and the collision overlay use.
+
+For example, a generated `test_oval` route (120 by 80 metres, 14 metres wide) with 106 slices and its start at route slice 36 returns this first page. Coordinates are rounded to three decimals here; the tool emits `f32` values.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 0,
+  "section": "slices",
+  "offset": 0,
+  "limit": 2
+}
+```
+
+```json
+{
+  "document_id": "<document-id>",
+  "track_id": "test_oval",
+  "revision": 0,
+  "section": "slices",
+  "offset": 0,
+  "limit": 2,
+  "total": 106,
+  "entries": [
+    {
+      "source": "authored",
+      "source_index": 0,
+      "crp_index": 70,
+      "center": [120.0, 0.0, 0.0],
+      "left_edge": [113.0, 0.0, 0.0],
+      "right_edge": [127.0, 0.0, 0.0],
+      "width": 14.0,
+      "elevation": 0.0
+    },
+    {
+      "source": "authored",
+      "source_index": 1,
+      "crp_index": 71,
+      "center": [119.625, 0.0, 5.971],
+      "left_edge": [112.67, 0.0, 5.179],
+      "right_edge": [126.58, 0.0, 6.762],
+      "width": 14.0,
+      "elevation": 0.0
+    }
+  ],
+  "next_offset": 2,
+  "max_limit": 256,
+  "max_bytes": 262144,
+  "complete": true,
+  "diagnostics": {
+    "slices": {"source": "authored", "derived_edges": false, "reason": null},
+    "geometry": {
+      "complete": true,
+      "skipped_primitives": 0,
+      "missing_instances": 0,
+      "omitted_corners": 0,
+      "omitted_uv_polygons": 0
+    },
+    "complete": true
+  }
+}
+```
+
 ### Import large GLB models
 
 Call `inspect_object_import_path` and `import_object_path` with the current `document_id`, `expected_revision` and a local `glb_path`. The loopback server reads that path with the permissions of the editor process. Inspection leaves the revision and history intact. It returns the preview fields, `max_glb_bytes`, and `split_plan` with the budget reasons, group bounds, counts, material slots, and texture usage. An invalid path response includes `glb_path` and `max_glb_bytes`. Both tools accept optional `texture_bindings` by slot and `split.max_groups` from 1 to 1024. A value of 1 requires the model to fit in a single asset. The original Base64 tools still accept GLBs up to 8 MiB.
@@ -442,6 +536,63 @@ Choose **Stage track…** and select a folder outside the active installation. T
 - `get_surface_map` returns section and source article/primitive IDs with their surface types. `assign_surfaces` accepts `sections` using the route range format and `primitives` containing `article_id`, `primitive_id`, and `surface_type`. On installed tracks use primitive IDs. Each valid change has one Undo step.
 - `set_circuit_start` accepts `position`, `direction`, or both on a generated circuit. `set_racing_line` takes `direction` and optional `points` in route slice order. Omitting the points restores the derived line. Bad positions or points include `position` or `point_index` in the error.
 - Supply the current `document_id` and `expected_revision` on each edit and use **Stage track…** or `stage_track` to export the edited gameplay. A stale revision returns `conflict`.
+
+#### Read a racing line
+
+Call `get_racing_line` with the current `document_id`, `expected_revision`, and `direction` (`forward` or `backward`). It is read-only: it preserves selection, revision, history, and dirty state. Coordinates are game-space metres with Y up.
+
+`source` is `authored` when a generated route stores an explicit line for the requested direction, `generated` when the editor derives it from the route, and `native` for an installed or stock `.lsp`. A generated route with only a forward line reports the backward line as `generated`; it reuses the forward line instead of reversing it.
+
+Generated reads return XYZ `points` in original route order, one per route slice, with `dimensions: "xyz"`, `heights: "available"`, and `index_convention: "route_slice"`. The package writes both LSP files starting at `start_slice`, so `crp_indices` is parallel to `points` and `crp_indices[i]` is `(i + point_count - start_slice) % point_count`. Pass `points` unchanged to `set_racing_line`; it expects the same original route order. Do not reorder points by `crp_indices`.
+
+Native reads return the requested `.lsp` in its stored CRP point order with XZ `points`, `dimensions: "xz"`, `heights: "unavailable"`, `index_convention: "crp_point"`, and the relative `resource` path. The tool does not invent heights, rotate the array to a start, or reverse it. `direction` selects which file is read, and the backward array stays in its stored order.
+
+For example, a generated test oval (120 by 80 metres, 14 m wide, 106 slices, start at original route slice 37, no explicit lines) answers a forward read like this. Only the first two `points` and `crp_indices` entries are shown; the response has 106 parallel entries. Coordinates are rounded to three decimals; the tool emits `f32` values.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 0,
+  "direction": "forward"
+}
+```
+
+```json
+{
+  "document_id": "<document-id>",
+  "track_id": "test_oval",
+  "revision": 0,
+  "direction": "forward",
+  "point_count": 106,
+  "points": [
+    [120.0, 0.0, 0.0],
+    [119.625, 0.0, 5.971]
+  ],
+  "source": "generated",
+  "dimensions": "xyz",
+  "heights": "available",
+  "index_convention": "route_slice",
+  "start_slice": 37,
+  "crp_indices": [69, 70]
+}
+```
+
+`crp_indices` maps route slice 37 to staged point 0 and route slice 0 to staged point 69. Staging uses the staged order, but reads and edits address the original route order.
+
+A failed read changes no editor state and can be retried after the cause is corrected. A `conflict` means the document or revision changed; read `get_editor_context` again and retry with the current values instead of reusing the stale revision. If a timeout leaves the outcome unknown, reading again is safe because the operation is read-only. Failures are structured errors with `code` and `message`, plus `point_index`, `section`, or `position` where applicable:
+
+| `code` | Cause | Retry |
+| --- | --- | --- |
+| `no_document` | No track is open. | Open a track, then retry. |
+| `conflict` | `document_id` or `expected_revision` is stale. | Refresh `get_editor_context`, then retry with the current values. |
+| `invalid_direction` | `direction` is not `forward` or `backward`. | Correct the argument, then retry. |
+| `line_missing` | The requested LSP is not declared by the active track source or cannot be read. | Fix the resource or source, then retry. |
+| `line_header` | The LSP header is not 1. | Replace the invalid resource, then retry. |
+| `line_malformed` | The LSP length or body is truncated, unaligned, or inconsistent with its metadata. | Replace the invalid resource, then retry. |
+| `line_point_count` | The line is empty or its count differs from the route or native slice count. | Fix the resource or route; `point_index` is the first unexpected index. |
+| `line_non_finite` | A point is NaN or infinite. | Fix the resource; `point_index` identifies the point. |
+| `invalid_racing_line`, `invalid_surface`, `invalid_barrier`, `off_road_start` | The generated route's stored gameplay fails generation. | Fix the edit identified by `point_index`, `section`, or `position`, then retry. |
+| `cannot_read_racing_line` | An unexpected route or resource failure occurred. | Read the message, correct the cause, then retry. |
 
 `probe_collision` reads the active CRP and EDG state. It takes a game-space XYZ `position`, optional XYZ `velocity` in metres per second, and optional `car_box`. The box uses `half_extents` for half-width, half-height, and half-length in metres, with optional `yaw_degrees` around Y. For example, use this tool argument object near the test oval's first turn.
 

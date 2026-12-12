@@ -288,6 +288,12 @@ impl Document {
         })
     }
 
+    /// Replaces the loaded object and track-geometry data in place.
+    ///
+    /// This does not bump the revision or record history. Callers must not
+    /// mutate a document that may still be cached elsewhere through this
+    /// method without a revision bump: the MCP geometry cache keys its
+    /// snapshots by document ID and revision.
     pub fn load_objects(
         &mut self,
         objects: Vec<Object>,
@@ -297,6 +303,15 @@ impl Document {
         self.objects = objects;
         self.object_scene = object_scene;
         self.track_geometry = track_geometry;
+    }
+
+    /// Effective geometry bytes and the authored route for a read-only
+    /// projection. Pending gameplay and object edits are included without
+    /// touching the document state.
+    pub(crate) fn geometry_read_snapshot(
+        &self,
+    ) -> Result<(Vec<u8>, Option<Arc<crate::circuit::Circuit>>)> {
+        Ok((self.gameplay_geometry_bytes()?, self.generated_circuit()?))
     }
 
     pub fn load_assets(&mut self, assets: Vec<LibraryAsset>) {
@@ -918,6 +933,32 @@ impl Document {
 
     pub fn has_unsaved_changes(&self) -> bool {
         self.has_in_place_changes() || self.has_edge_changes() || self.gameplay.changed()
+    }
+
+    pub(crate) fn racing_line(
+        &self,
+        direction: crate::circuit_gameplay::Direction,
+    ) -> Result<crate::circuit_gameplay::EffectiveRacingLine> {
+        use crate::circuit_gameplay::{self, EffectiveRacingLine};
+
+        if let Some(route) = self.generated_circuit()? {
+            return circuit_gameplay::read_generated_racing_line(&route, direction)
+                .map(EffectiveRacingLine::Generated);
+        }
+        circuit_gameplay::read_native_racing_line(
+            &self.installation,
+            &self.files,
+            direction,
+            self.native_slice_count(),
+        )
+        .map(EffectiveRacingLine::Native)
+    }
+
+    fn native_slice_count(&self) -> Option<usize> {
+        let bytes = nfs_formats::refpack::maybe_decompress(&self.track_geometry).ok()?;
+        let crp = nfs_formats::crp::Crp::parse(&bytes).ok()?;
+        let entry = crp.level.iter().find(|entry| entry.is_level(b"SimD"))?;
+        usize::try_from(entry.b()).ok()
     }
 
     pub fn has_edge_changes(&self) -> bool {
