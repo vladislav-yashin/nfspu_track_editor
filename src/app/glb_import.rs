@@ -27,7 +27,7 @@ impl GlbImportDialog {
     }
 
     pub(super) fn is_open(&self) -> bool {
-        self.draft.is_some()
+        self.requested || self.draft.is_some()
     }
 
     #[cfg(test)]

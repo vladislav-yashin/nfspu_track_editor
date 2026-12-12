@@ -1,6 +1,9 @@
 use crate::{
     circuit::{self, Circuit},
-    circuit_gameplay::{Direction, GameplayError, PrimitiveSurfaceAssignment, SurfaceAssignment},
+    circuit_gameplay::{
+        Direction, EffectiveRacingLine, GameplayError, PrimitiveSurfaceAssignment,
+        RacingLineSource, SurfaceAssignment,
+    },
     collision_edges::{self, EdgeEditError, EdgeReplacement, EffectiveEdge},
     collision_probe::CarBox,
     document::{
@@ -8,6 +11,7 @@ use crate::{
     },
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     textures::MAX_PNG_BYTES,
+    track_geometry::{self, SliceAvailability, SliceSource, TrackSnapshot},
     viewport::{
         CaptureFailure, CapturedFrame,
         mcp_image::{ImageResponse, PngImage, RgbaView, resolve_max_dimension},
@@ -35,7 +39,7 @@ use rmcp::{
     },
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     net::{Ipv4Addr, TcpListener},
     path::PathBuf,
@@ -45,7 +49,7 @@ use std::{
 use tokio::runtime::{Builder, Runtime};
 
 pub type SharedDocument = Arc<Mutex<Option<Document>>>;
-type PendingOpen = Arc<Mutex<Option<OpenCircuit>>>;
+type PendingUi = Arc<Mutex<Option<UiCommand>>>;
 type PendingHistory = Arc<Mutex<Option<HistoryCommand>>>;
 type PendingViewport = Arc<Mutex<Option<ViewportRequest>>>;
 pub(crate) type HistoryCancellation = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -53,10 +57,87 @@ pub(crate) type HistoryCancellation = Arc<dyn Fn() -> bool + Send + Sync>;
 const DEFAULT_VIEWPORT_MAX_DIMENSION: u32 = 1280;
 const VIEWPORT_DEADLINE: Duration = Duration::from_secs(5);
 
-pub struct OpenCircuit {
-    pub package: PathBuf,
-    pub result: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
+/// The projection cached for one document revision. The cache keeps exactly
+/// one slot, so reading many pages of the same revision projects the effective
+/// geometry once.
+#[derive(Clone)]
+struct GeometrySnapshot {
+    document_id: String,
+    revision: u64,
+    snapshot: Arc<TrackSnapshot>,
 }
+
+type GeometrySnapshotCache = Arc<Mutex<Option<GeometrySnapshot>>>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct OpenTrackCommand {
+    pub track_id: String,
+    pub catalogue_token: String,
+    pub target: OpenTrackTarget,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum OpenTrackTarget {
+    Empty,
+    Current {
+        document_id: String,
+        expected_revision: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum UiCommandKind {
+    ListTracks,
+    OpenCircuit { package: PathBuf },
+    OpenTrack(OpenTrackCommand),
+}
+
+pub(crate) struct UiCommand {
+    pub(crate) kind: UiCommandKind,
+    result: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
+    cancelled: HistoryCancellation,
+    identity: Arc<()>,
+}
+
+impl UiCommand {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        (self.cancelled)() || self.result.is_closed()
+    }
+
+    pub(crate) fn respond(self, result: Result<serde_json::Value>) {
+        let _ = self.result.send(result);
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct UiFailure {
+    pub(crate) code: &'static str,
+    message: String,
+    details: serde_json::Map<String, serde_json::Value>,
+}
+
+impl UiFailure {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            details: serde_json::Map::new(),
+        }
+    }
+
+    pub(crate) fn detail(mut self, key: &str, value: impl Into<serde_json::Value>) -> Self {
+        self.details.insert(key.to_owned(), value.into());
+        self
+    }
+}
+
+impl std::fmt::Display for UiFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UiFailure {}
 
 #[derive(Debug)]
 pub(crate) struct HistoryCancelled;
@@ -247,6 +328,26 @@ pub(crate) fn viewport_request_for_test(
     )
 }
 
+#[cfg(test)]
+pub(crate) fn ui_command_for_test(
+    kind: UiCommandKind,
+    cancelled: HistoryCancellation,
+) -> (
+    UiCommand,
+    tokio::sync::oneshot::Receiver<Result<serde_json::Value>>,
+) {
+    let (result, receive) = tokio::sync::oneshot::channel();
+    (
+        UiCommand {
+            kind,
+            result,
+            cancelled,
+            identity: Arc::new(()),
+        },
+        receive,
+    )
+}
+
 fn capture_error(code: &str, message: impl Into<String>) -> CallToolResult {
     CallToolResult::structured_error(json!({
         "code": code,
@@ -409,12 +510,86 @@ async fn dispatch_history(
     }
 }
 
+async fn dispatch_ui(
+    pending: PendingUi,
+    ui: egui::Context,
+    command: UiCommand,
+    receive: tokio::sync::oneshot::Receiver<Result<serde_json::Value>>,
+    cancelled: impl std::future::Future<Output = ()>,
+    fallback_code: &'static str,
+) -> CallToolResult {
+    let identity = command.identity.clone();
+    {
+        let mut queued = pending.lock().expect("editor state");
+        if queued.as_ref().is_some_and(UiCommand::is_cancelled) {
+            *queued = None;
+        }
+        if queued.is_some() {
+            return CallToolResult::structured_error(json!({
+                "code": "editor_busy",
+                "message": "Another editor request is queued. Read the editor context before retrying.",
+            }));
+        }
+        *queued = Some(command);
+    }
+    ui.request_repaint();
+    let received = tokio::select! {
+        received = receive => Some(received),
+        _ = cancelled => None,
+    };
+    match received {
+        Some(Ok(Ok(result))) => CallToolResult::structured(result),
+        Some(Ok(Err(error))) => ui_error(error, fallback_code),
+        Some(Err(error)) => CallToolResult::structured_error(json!({
+            "code": "editor_unavailable",
+            "message": format!("Editor stopped handling the request: {error}"),
+        })),
+        None => {
+            let mut queued = pending.lock().expect("editor state");
+            if queued
+                .as_ref()
+                .is_some_and(|queued| Arc::ptr_eq(&queued.identity, &identity))
+            {
+                *queued = None;
+            }
+            CallToolResult::structured_error(json!({
+                "code": "cancelled",
+                "message": "The editor request was cancelled before the editor applied it. Read the editor context before retrying.",
+            }))
+        }
+    }
+}
+
+fn ui_error(error: anyhow::Error, fallback_code: &'static str) -> CallToolResult {
+    let (code, message, mut payload) = if let Some(failure) = error.downcast_ref::<UiFailure>() {
+        (
+            failure.code,
+            failure.message.clone(),
+            failure.details.clone(),
+        )
+    } else if let Some(pending) = error.downcast_ref::<crate::file_transaction::RecoveryPending>() {
+        (
+            "recovery_pending",
+            format!("{error:#}"),
+            serde_json::Map::from_iter([("journal".to_owned(), json!(pending.journal))]),
+        )
+    } else if error.is::<EditConflict>() {
+        ("conflict", format!("{error:#}"), serde_json::Map::new())
+    } else {
+        (fallback_code, format!("{error:#}"), serde_json::Map::new())
+    };
+    payload.insert("code".to_owned(), json!(code));
+    payload.insert("message".to_owned(), json!(message));
+    CallToolResult::structured_error(serde_json::Value::Object(payload))
+}
+
 #[derive(Clone)]
 struct EditorTools {
     document: SharedDocument,
-    pending_open: PendingOpen,
+    pending_ui: PendingUi,
     pending_history: PendingHistory,
     pending_viewport: PendingViewport,
+    geometry_cache: GeometrySnapshotCache,
     ui: egui::Context,
     tool_router: ToolRouter<Self>,
 }
@@ -438,6 +613,22 @@ struct OpenCircuitRequest {
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+struct OpenTrackRequest {
+    /// Track ID from list_tracks.
+    #[serde(alias = "id")]
+    track_id: String,
+    /// Catalogue token from the same list_tracks response.
+    catalogue_token: String,
+    /// Active document UUID from get_editor_context. Omit both this and
+    /// expected_revision only when no document is open.
+    #[serde(default, alias = "expected_document_id")]
+    document_id: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct HistoryTarget {
     document_id: String,
     expected_revision: u64,
@@ -452,6 +643,19 @@ struct ViewportScreenshotRequest {
     expected_revision: Option<u64>,
     /// Longest side of the returned PNG in pixels. Defaults to 1280.
     max_dimension: Option<u32>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct TrackGeometryRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// One of `slices`, `vertices`, `polygons` or `instances`.
+    section: String,
+    /// Zero-based entry index within the section.
+    offset: u64,
+    /// Number of entries to return, from 1 to 256.
+    limit: u64,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -556,6 +760,15 @@ struct SetRacingLineRequest {
     direction: String,
     /// XYZ metres, one point per slice. Omit to restore the derived line.
     points: Option<Vec<Position>>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct GetRacingLineRequest {
+    #[serde(flatten)]
+    target: GameplayTarget,
+    /// Forward or backward.
+    direction: String,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -747,6 +960,43 @@ fn parse_direction(direction: &str, position: Option<Position>) -> Result<Direct
     }
 }
 
+fn racing_line_payload(
+    document: &Document,
+    direction: Direction,
+    line: EffectiveRacingLine,
+) -> serde_json::Value {
+    let context = Document::context(Some(document));
+    match line {
+        EffectiveRacingLine::Generated(line) => json!({
+            "document_id": context.document_id,
+            "track_id": context.track_id,
+            "revision": context.revision,
+            "direction": direction,
+            "point_count": line.points.len(),
+            "points": line.points,
+            "source": line.source,
+            "dimensions": "xyz",
+            "heights": "available",
+            "index_convention": "route_slice",
+            "start_slice": line.start_slice,
+            "crp_indices": line.crp_indices,
+        }),
+        EffectiveRacingLine::Native(line) => json!({
+            "document_id": context.document_id,
+            "track_id": context.track_id,
+            "revision": context.revision,
+            "direction": direction,
+            "point_count": line.points.len(),
+            "points": line.points,
+            "source": RacingLineSource::Native,
+            "dimensions": "xz",
+            "heights": "unavailable",
+            "index_convention": "crp_point",
+            "resource": line.path,
+        }),
+    }
+}
+
 fn path_import_error(error: anyhow::Error, path: &std::path::Path) -> CallToolResult {
     CallToolResult::structured_error(json!({
         "code": if error.is::<EditConflict>() { "conflict" } else { "invalid_import" },
@@ -754,6 +1004,226 @@ fn path_import_error(error: anyhow::Error, path: &std::path::Path) -> CallToolRe
         "glb_path": path,
         "max_glb_bytes": crate::object_import::MAX_PATH_GLB_BYTES,
     }))
+}
+
+const MAX_GEOMETRY_PAGE_ENTRIES: u64 = 256;
+const MAX_GEOMETRY_PAGE_BYTES: usize = 256 * 1024;
+const GEOMETRY_METADATA_RESERVE: usize = 4 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GeometrySection {
+    Slices,
+    Vertices,
+    Polygons,
+    Instances,
+}
+
+impl GeometrySection {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "slices" => Some(Self::Slices),
+            "vertices" => Some(Self::Vertices),
+            "polygons" => Some(Self::Polygons),
+            "instances" => Some(Self::Instances),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Slices => "slices",
+            Self::Vertices => "vertices",
+            Self::Polygons => "polygons",
+            Self::Instances => "instances",
+        }
+    }
+
+    fn total(self, snapshot: &TrackSnapshot) -> usize {
+        match self {
+            Self::Slices => snapshot.slices.len(),
+            Self::Vertices => snapshot.projection.vertices.len(),
+            Self::Polygons => snapshot.projection.polygons.len(),
+            Self::Instances => snapshot.projection.instances.len(),
+        }
+    }
+
+    fn complete(self, snapshot: &TrackSnapshot) -> bool {
+        let diagnostics = snapshot.projection.diagnostics;
+        match self {
+            Self::Slices => snapshot.slice_availability != SliceAvailability::Unavailable,
+            Self::Vertices => diagnostics.skipped_primitives == 0,
+            Self::Polygons => {
+                diagnostics.skipped_primitives == 0
+                    && diagnostics.omitted_corners == 0
+                    && diagnostics.omitted_uv_polygons == 0
+            }
+            Self::Instances => diagnostics.missing_instances == 0,
+        }
+    }
+}
+
+fn geometry_error(code: &str, message: impl Into<String>) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": code,
+        "message": message.into(),
+    }))
+}
+
+fn geometry_entry(section: GeometrySection, snapshot: &TrackSnapshot, index: usize) -> Value {
+    match section {
+        GeometrySection::Slices => {
+            let slice = &snapshot.slices[index];
+            let source = match slice.source {
+                SliceSource::Authored => "authored",
+                SliceSource::Native => "native",
+            };
+            json!({
+                "source": source,
+                "source_index": slice.source_index,
+                "crp_index": slice.crp_index,
+                "center": slice.center.to_array(),
+                "left_edge": slice.left_edge.to_array(),
+                "right_edge": slice.right_edge.to_array(),
+                "width": slice.width,
+                "elevation": slice.elevation,
+            })
+        }
+        GeometrySection::Vertices => {
+            let vertex = &snapshot.projection.vertices[index];
+            json!({
+                "mesh_id": vertex.mesh_id,
+                "vertex_id": vertex.vertex_id,
+                "position": vertex.position.to_array(),
+            })
+        }
+        GeometrySection::Polygons => {
+            let polygon = &snapshot.projection.polygons[index];
+            json!({
+                "mesh_id": polygon.mesh_id,
+                "polygon_id": polygon.polygon_id,
+                "vertex_ids": polygon.vertex_ids,
+                "uvs": polygon.uvs,
+                "material": polygon.material,
+                "primitive_id": polygon.primitive_index,
+                "visual": polygon.visual,
+                "collision": polygon.collision,
+            })
+        }
+        GeometrySection::Instances => {
+            let instance = &snapshot.projection.instances[index];
+            json!({
+                "object_id": instance.object_id,
+                "mesh_id": instance.mesh_id,
+                "transform": instance.transform.to_cols_array(),
+            })
+        }
+    }
+}
+
+fn geometry_diagnostics(section: GeometrySection, snapshot: &TrackSnapshot) -> Value {
+    let diagnostics = snapshot.projection.diagnostics;
+    let (slice_source, derived_edges, reason) = match snapshot.slice_availability {
+        SliceAvailability::Authored => ("authored", false, None),
+        SliceAvailability::Native => ("native", true, None),
+        SliceAvailability::Unavailable => (
+            "unavailable",
+            false,
+            Some("The track has no authored circuit route or native SimD slice table"),
+        ),
+    };
+    json!({
+        "slices": {
+            "source": slice_source,
+            "derived_edges": derived_edges,
+            "reason": reason,
+        },
+        "geometry": {
+            "complete": diagnostics.is_complete(),
+            "skipped_primitives": diagnostics.skipped_primitives,
+            "missing_instances": diagnostics.missing_instances,
+            "omitted_corners": diagnostics.omitted_corners,
+            "omitted_uv_polygons": diagnostics.omitted_uv_polygons,
+        },
+        "complete": section.complete(snapshot),
+    })
+}
+
+fn next_geometry_offset(offset: usize, page: usize, total: usize) -> Option<u64> {
+    let next = offset.checked_add(page)?;
+    if next >= total {
+        return None;
+    }
+    u64::try_from(next).ok()
+}
+
+struct GeometryPage<'a> {
+    document_id: &'a str,
+    track_id: &'a str,
+    revision: u64,
+    section: GeometrySection,
+    offset: u64,
+    limit: u64,
+    snapshot: &'a TrackSnapshot,
+}
+
+fn geometry_page(page: GeometryPage<'_>) -> Result<Value> {
+    let GeometryPage {
+        document_id,
+        track_id,
+        revision,
+        section,
+        offset,
+        limit,
+        snapshot,
+    } = page;
+    let total = section.total(snapshot);
+    let offset = usize::try_from(offset).context("Page offset is not addressable")?;
+    let limit = usize::try_from(limit).context("Page limit is not addressable")?;
+    let end = total.min(offset.saturating_add(limit));
+    let mut entries = Vec::new();
+    let mut entry_bytes = 0usize;
+    for index in offset..end {
+        let entry = geometry_entry(section, snapshot, index);
+        let size = serde_json::to_vec(&entry)
+            .context("Cannot size a geometry entry")?
+            .len();
+        if !entries.is_empty()
+            && entry_bytes.saturating_add(size)
+                > MAX_GEOMETRY_PAGE_BYTES - GEOMETRY_METADATA_RESERVE
+        {
+            break;
+        }
+        entry_bytes = entry_bytes.saturating_add(size);
+        entries.push(entry);
+    }
+    loop {
+        let response = json!({
+            "document_id": document_id,
+            "track_id": track_id,
+            "revision": revision,
+            "section": section.name(),
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "entries": entries,
+            "next_offset": next_geometry_offset(offset, entries.len(), total),
+            "max_limit": MAX_GEOMETRY_PAGE_ENTRIES,
+            "max_bytes": MAX_GEOMETRY_PAGE_BYTES,
+            "complete": section.complete(snapshot),
+            "diagnostics": geometry_diagnostics(section, snapshot),
+        });
+        let bytes = serde_json::to_vec(&response).context("Cannot size a geometry page")?;
+        if bytes.len() <= MAX_GEOMETRY_PAGE_BYTES {
+            return Ok(response);
+        }
+        if entries.len() <= 1 {
+            anyhow::bail!(
+                "A single entry in the {} section at offset {offset} exceeds the {MAX_GEOMETRY_PAGE_BYTES}-byte page limit and cannot be returned",
+                section.name()
+            );
+        }
+        entries.pop();
+    }
 }
 
 fn inspection(document: &Document, prepared: &Prepared, bindings: &Bindings) -> serde_json::Value {
@@ -789,6 +1259,40 @@ fn inspection(document: &Document, prepared: &Prepared, bindings: &Bindings) -> 
 }
 
 impl EditorTools {
+    /// Returns the projection for `document_id` at `revision`, reusing the
+    /// single cached slot while it still matches. The caller holds the editor
+    /// lock, so no edit can change the revision before the cache is updated.
+    fn geometry_snapshot(
+        &self,
+        document: &Document,
+        document_id: &str,
+        revision: u64,
+    ) -> Result<Arc<TrackSnapshot>> {
+        let cached = {
+            let cache = self.geometry_cache.lock().expect("geometry cache");
+            cache
+                .as_ref()
+                .filter(|cached| cached.document_id == document_id && cached.revision == revision)
+                .map(|cached| Arc::clone(&cached.snapshot))
+        };
+        if let Some(snapshot) = cached {
+            return Ok(snapshot);
+        }
+        let (geometry, circuit) = document.geometry_read_snapshot()?;
+        let objects: Vec<_> = document.objects().collect();
+        let snapshot = Arc::new(track_geometry::project_track(
+            circuit.as_deref(),
+            &geometry,
+            &objects,
+        )?);
+        *self.geometry_cache.lock().expect("geometry cache") = Some(GeometrySnapshot {
+            document_id: document_id.to_owned(),
+            revision,
+            snapshot: Arc::clone(&snapshot),
+        });
+        Ok(snapshot)
+    }
+
     fn read_gameplay(
         &self,
         read: impl FnOnce(&Document) -> Result<serde_json::Value>,
@@ -839,24 +1343,11 @@ impl EditorTools {
     }
 
     fn apply_object_edit(&self, target: ObjectTarget, edit: ObjectEdit) -> CallToolResult {
-        let mut document = self.document.lock().expect("editor state");
-        let result = (|| {
-            let document = document.as_mut().ok_or(EditConflict)?;
-            document.check_revision(&target.document_id, target.expected_revision)?;
-            document
-                .edit_object(target.object_id, edit)
-                .map(|result| json!(result))
-        })();
-        match result {
-            Ok(result) => {
-                self.ui.request_repaint();
-                CallToolResult::structured(result)
-            }
-            Err(error) => CallToolResult::structured_error(json!({
-                "code": if error.is::<EditConflict>() { "conflict" } else { "invalid_object_edit" },
-                "message": error.to_string(),
-            })),
+        let (result, accepted) = apply_object_edit_to(&self.document, target, edit);
+        if accepted {
+            self.ui.request_repaint();
         }
+        result
     }
 
     async fn request_history(
@@ -883,6 +1374,55 @@ impl EditorTools {
         )
         .await
     }
+}
+
+/// Applies a revision-checked object edit to the shared document.
+///
+/// The caller owns the repaint decision so tests and the tool handler share the
+/// same validation and history path.
+fn apply_object_edit_to(
+    document: &SharedDocument,
+    target: ObjectTarget,
+    edit: ObjectEdit,
+) -> (CallToolResult, bool) {
+    let mut document = document.lock().expect("editor state");
+    let result = (|| {
+        let document = document.as_mut().ok_or(EditConflict)?;
+        document.check_revision(&target.document_id, target.expected_revision)?;
+        document
+            .edit_object(target.object_id, edit)
+            .map(|result| json!(result))
+    })();
+    match result {
+        Ok(result) => (CallToolResult::structured(result), true),
+        Err(error) => (
+            CallToolResult::structured_error(json!({
+                "code": if error.is::<EditConflict>() { "conflict" } else { "invalid_object_edit" },
+                "message": error.to_string(),
+            })),
+            false,
+        ),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn object_edit_for_test(
+    document: &SharedDocument,
+    document_id: &str,
+    expected_revision: u64,
+    object_id: usize,
+    position: Position,
+) -> CallToolResult {
+    apply_object_edit_to(
+        document,
+        ObjectTarget {
+            document_id: document_id.to_owned(),
+            expected_revision,
+            object_id,
+        },
+        ObjectEdit::Move(position),
+    )
+    .0
 }
 
 #[tool_router]
@@ -915,32 +1455,108 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "List the selected installation's editable tracks with IDs, display names, origins, the active track ID, and a catalogue token. Does not open a track or change the editor."
+    )]
+    async fn list_tracks(&self, context: RequestContext<rmcp::RoleServer>) -> CallToolResult {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let token = context.ct.clone();
+        dispatch_ui(
+            self.pending_ui.clone(),
+            self.ui.clone(),
+            UiCommand {
+                kind: UiCommandKind::ListTracks,
+                result: send,
+                cancelled: Arc::new(move || token.is_cancelled()),
+                identity: Arc::new(()),
+            },
+            receive,
+            context.ct.cancelled(),
+            "cannot_list_tracks",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Open a track from list_tracks as a fresh editor document. Requires the current catalogue token and either the active document ID and revision or no active document. The editor must be clean and idle."
+    )]
+    async fn open_track(
+        &self,
+        context: RequestContext<rmcp::RoleServer>,
+        Parameters(request): Parameters<OpenTrackRequest>,
+    ) -> CallToolResult {
+        let target = match (request.document_id, request.expected_revision) {
+            (None, None) => OpenTrackTarget::Empty,
+            (Some(document_id), Some(expected_revision)) => OpenTrackTarget::Current {
+                document_id,
+                expected_revision,
+            },
+            _ => {
+                return CallToolResult::structured_error(json!({
+                    "code": "invalid_target",
+                    "message": "Supply both document_id and expected_revision, or omit both when no document is open.",
+                }));
+            }
+        };
+        if self
+            .pending_history
+            .lock()
+            .expect("editor state")
+            .as_ref()
+            .is_some_and(|queued| !queued.is_cancelled())
+        {
+            return CallToolResult::structured_error(json!({
+                "code": "editor_busy",
+                "message": "Another editor change is queued. Read the editor context before retrying.",
+            }));
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let token = context.ct.clone();
+        dispatch_ui(
+            self.pending_ui.clone(),
+            self.ui.clone(),
+            UiCommand {
+                kind: UiCommandKind::OpenTrack(OpenTrackCommand {
+                    track_id: request.track_id,
+                    catalogue_token: request.catalogue_token,
+                    target,
+                }),
+                result: send,
+                cancelled: Arc::new(move || token.is_cancelled()),
+                identity: Arc::new(()),
+            },
+            receive,
+            context.ct.cancelled(),
+            "cannot_open_track",
+        )
+        .await
+    }
+
+    #[tool(
         description = "Open a staged circuit as the active editor document. Resolve any unsaved changes first."
     )]
     async fn open_circuit(
         &self,
+        context: RequestContext<rmcp::RoleServer>,
         Parameters(request): Parameters<OpenCircuitRequest>,
     ) -> CallToolResult {
         let (send, receive) = tokio::sync::oneshot::channel();
-        {
-            let mut pending = self.pending_open.lock().expect("editor state");
-            if pending.is_some() {
-                return texture_error(anyhow::anyhow!("Another circuit is opening"), "editor_busy");
-            }
-            *pending = Some(OpenCircuit {
-                package: request.package,
+        let token = context.ct.clone();
+        dispatch_ui(
+            self.pending_ui.clone(),
+            self.ui.clone(),
+            UiCommand {
+                kind: UiCommandKind::OpenCircuit {
+                    package: request.package,
+                },
                 result: send,
-            });
-        }
-        self.ui.request_repaint();
-        match receive
-            .await
-            .context("Editor stopped opening the circuit")
-            .and_then(|result| result)
-        {
-            Ok(result) => CallToolResult::structured(result),
-            Err(error) => texture_error(error, "cannot_open_circuit"),
-        }
+                cancelled: Arc::new(move || token.is_cancelled()),
+                identity: Arc::new(()),
+            },
+            receive,
+            context.ct.cancelled(),
+            "cannot_open_circuit",
+        )
+        .await
     }
 
     #[tool(
@@ -1180,6 +1796,33 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "Read the effective forward or backward racing line with the active document ID and revision. Generated circuits return XYZ points in original route order; installed tracks return native CRP-order XZ points without heights. Does not change editor state."
+    )]
+    fn get_racing_line(
+        &self,
+        Parameters(request): Parameters<GetRacingLineRequest>,
+    ) -> CallToolResult {
+        let active = self.document.lock().expect("editor state");
+        let result: Result<serde_json::Value> = (|| {
+            let document = active
+                .as_ref()
+                .ok_or_else(|| GameplayError::new("no_document", "Open a track first"))?;
+            document.check_revision(
+                &request.target.document_id,
+                request.target.expected_revision,
+            )?;
+            let direction = parse_direction(&request.direction, None)?;
+            document
+                .racing_line(direction)
+                .map(|line| racing_line_payload(document, direction, line))
+        })();
+        match result {
+            Ok(payload) => CallToolResult::structured(payload),
+            Err(error) => gameplay_error(error, "cannot_read_racing_line"),
+        }
+    }
+
+    #[tool(
         description = "Set a generated circuit's forward or backward racing line using original route slice order."
     )]
     fn set_racing_line(
@@ -1245,6 +1888,79 @@ impl EditorTools {
             context.ct.cancelled(),
         )
         .await
+    }
+
+    #[tool(
+        description = "Read one bounded page of track slices, vertices, polygons or instances. Requires the active document ID and revision and does not change editor state."
+    )]
+    fn get_track_geometry(
+        &self,
+        Parameters(request): Parameters<TrackGeometryRequest>,
+    ) -> CallToolResult {
+        let Some(section) = GeometrySection::parse(&request.section) else {
+            return geometry_error(
+                "invalid_section",
+                "Use one of: slices, vertices, polygons, instances",
+            );
+        };
+        if request.limit == 0 {
+            return geometry_error("invalid_bounds", "limit must be at least 1");
+        }
+        if request.limit > MAX_GEOMETRY_PAGE_ENTRIES {
+            return geometry_error(
+                "limit_exceeded",
+                format!("limit must not exceed {MAX_GEOMETRY_PAGE_ENTRIES} entries per page"),
+            );
+        }
+        let active = self.document.lock().expect("editor state");
+        let Some(document) = active.as_ref() else {
+            self.geometry_cache.lock().expect("geometry cache").take();
+            return geometry_error("no_document", "Open a track first");
+        };
+        if let Err(error) = document.check_revision(&request.document_id, request.expected_revision)
+        {
+            return geometry_error("conflict", error.to_string());
+        }
+        let Some(document_id) = Document::context(Some(document)).document_id else {
+            return geometry_error("no_document", "Open a track first");
+        };
+        let track_id = document.track_id().to_owned();
+        let revision = document.revision();
+        let snapshot = match self.geometry_snapshot(document, &document_id, revision) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return geometry_error("geometry_unavailable", format!("{error:#}"));
+            }
+        };
+        let total = section.total(snapshot.as_ref());
+        let total_u64 = match u64::try_from(total) {
+            Ok(total) => total,
+            Err(_) => {
+                return geometry_error("invalid_bounds", "The section total is not addressable");
+            }
+        };
+        if request.offset > total_u64 {
+            return geometry_error(
+                "invalid_bounds",
+                format!(
+                    "offset {} is outside the {total_u64} entries in {}",
+                    request.offset,
+                    section.name()
+                ),
+            );
+        }
+        match geometry_page(GeometryPage {
+            document_id: &document_id,
+            track_id: &track_id,
+            revision,
+            section,
+            offset: request.offset,
+            limit: request.limit,
+            snapshot: snapshot.as_ref(),
+        }) {
+            Ok(page) => CallToolResult::structured(page),
+            Err(error) => geometry_error("page_too_large", format!("{error:#}")),
+        }
     }
 
     #[tool(
@@ -1597,7 +2313,7 @@ pub struct Endpoint {
     pub url: String,
     pub port: u16,
     runtime: Option<Runtime>,
-    pending_open: PendingOpen,
+    pending_ui: PendingUi,
     pending_history: PendingHistory,
     pending_viewport: PendingViewport,
 }
@@ -1621,19 +2337,21 @@ impl Endpoint {
             .with_allowed_hosts([host.as_str()])
             .enforce_origin_validation()
             .with_json_response(true);
-        let pending_open: PendingOpen = Default::default();
+        let pending_ui: PendingUi = Default::default();
         let pending_history: PendingHistory = Default::default();
         let pending_viewport: PendingViewport = Default::default();
-        let requests = pending_open.clone();
+        let geometry_cache: GeometrySnapshotCache = Default::default();
+        let requests = pending_ui.clone();
         let history = pending_history.clone();
         let viewport = pending_viewport.clone();
         let service = StreamableHttpService::new(
             move || {
                 Ok(EditorTools {
                     document: document.clone(),
-                    pending_open: requests.clone(),
+                    pending_ui: requests.clone(),
                     pending_history: history.clone(),
                     pending_viewport: viewport.clone(),
+                    geometry_cache: geometry_cache.clone(),
                     ui: ui.clone(),
                     tool_router: EditorTools::tool_router(),
                 })
@@ -1657,14 +2375,14 @@ impl Endpoint {
             url: format!("http://{host}/mcp"),
             port: address.port(),
             runtime: Some(runtime),
-            pending_open,
+            pending_ui,
             pending_history,
             pending_viewport,
         })
     }
 
-    pub fn take_open_request(&self) -> Option<OpenCircuit> {
-        self.pending_open.lock().expect("editor state").take()
+    pub(crate) fn take_ui_request(&self) -> Option<UiCommand> {
+        self.pending_ui.lock().expect("editor state").take()
     }
 
     pub(crate) fn take_history_request(&self) -> Option<HistoryCommand> {
@@ -1672,13 +2390,26 @@ impl Endpoint {
     }
 
     #[cfg(test)]
-    pub(crate) fn queue_history_for_test(&self, command: HistoryCommand) {
-        *self.pending_history.lock().expect("editor state") = Some(command);
+    pub(crate) fn has_pending_history(&self) -> bool {
+        self.pending_history.lock().expect("editor state").is_some()
+    }
+
+    pub(crate) fn has_unfinished_history(&self) -> bool {
+        self.pending_history
+            .lock()
+            .expect("editor state")
+            .as_ref()
+            .is_some_and(|queued| !queued.is_cancelled())
     }
 
     #[cfg(test)]
-    pub(crate) fn has_pending_history(&self) -> bool {
-        self.pending_history.lock().expect("editor state").is_some()
+    pub(crate) fn queue_ui_for_test(&self, command: UiCommand) {
+        *self.pending_ui.lock().expect("editor state") = Some(command);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_history_for_test(&self, command: HistoryCommand) {
+        *self.pending_history.lock().expect("editor state") = Some(command);
     }
 
     pub(crate) fn take_viewport_request(&self) -> Option<ViewportRequest> {
@@ -1711,6 +2442,7 @@ impl Drop for Endpoint {
 mod tests {
     use super::*;
     use std::{
+        collections::HashSet,
         io::{BufRead, BufReader, Read, Write},
         net::TcpStream,
         time::Duration,
@@ -2337,9 +3069,10 @@ mod tests {
     fn context_without_a_document_reports_missing_fields() {
         let tools = EditorTools {
             document: Default::default(),
-            pending_open: Default::default(),
+            pending_ui: Default::default(),
             pending_history: Default::default(),
             pending_viewport: Default::default(),
+            geometry_cache: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
         };
@@ -2354,6 +3087,742 @@ mod tests {
                 "selected_camera": null
             }),
         );
+    }
+
+    fn geometry_document(root: &std::path::Path) -> Document {
+        geometry_document_named(root, "coastal")
+    }
+
+    fn geometry_document_named(root: &std::path::Path, track_id: &str) -> Document {
+        const CAMERAS: &str = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nCamera one\n";
+        let mut files = crate::document::track_fixture();
+        files.id = track_id.to_owned();
+        let mut document = Document::new(
+            root.to_owned(),
+            files,
+            CAMERAS.as_bytes().to_vec(),
+            &nfs_formats::scn::Scene::parse(CAMERAS).unwrap(),
+        )
+        .unwrap();
+        let mut material = vec![0; 76];
+        material[0..4].copy_from_slice(&1u32.to_le_bytes());
+        material[4..8].copy_from_slice(&4u32.to_le_bytes());
+        material[16..22].copy_from_slice(b"Opaque");
+        material[40..44].copy_from_slice(b"base");
+        let template = crate::crp_export::write_circuit(
+            vec![vec![crate::crp_export::NewPart::level(
+                nfs_formats::crp::tags::NAME,
+                b"Template\0".to_vec(),
+            )]],
+            vec![
+                crate::crp_export::NewPart::part(nfs_formats::crp::tags::MT, 0, 1, material),
+                crate::crp_export::NewPart::part(
+                    nfs_formats::crp::tags::SN,
+                    0,
+                    1,
+                    b"template.fsh\0".to_vec(),
+                ),
+            ],
+        )
+        .unwrap();
+        let mut circuit = crate::circuit::tests::oval();
+        circuit.id = track_id.to_owned();
+        let slices = circuit.slices().unwrap();
+        assert!(slices.len() > 20);
+        let route_start = slices.len() / 3 + 1;
+        circuit.gameplay.start_position = Some(slices[route_start].center.to_array());
+        assert_eq!(circuit.gameplay.start_slice(&slices), route_start);
+        let geometry = crate::circuit::road_crp(
+            &template,
+            &slices,
+            &circuit.id,
+            &vec![1; slices.len()],
+            route_start,
+        )
+        .unwrap();
+        let marker = root.join(crate::circuit::marker(&circuit.id));
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, serde_json::to_vec(&circuit).unwrap()).unwrap();
+
+        let source = nfs_formats::refpack::maybe_decompress(&geometry).unwrap();
+        let crp = nfs_formats::crp::Crp::parse(&source).unwrap();
+        let articles = crp.articles(&source).unwrap();
+        let mut world = Vec::new();
+        let mut library = Vec::new();
+        let mut skipped = 0usize;
+        for (index, article) in articles.iter().enumerate() {
+            let article_geometry = crp.article_geometry(&source, article).unwrap();
+            let mut lod_numbers: Vec<u8> = article_geometry
+                .primitives
+                .iter()
+                .map(|primitive| primitive.lod)
+                .collect();
+            lod_numbers.sort_unstable();
+            lod_numbers.dedup();
+            let lods: Vec<_> = lod_numbers
+                .into_iter()
+                .map(|lod| {
+                    (
+                        lod,
+                        nfs_assets::mesh::article_parts(&article_geometry, lod, &mut skipped),
+                    )
+                })
+                .collect();
+            let decoded = nfs_assets::track::ArticleMeshes {
+                name: article_geometry.name.clone(),
+                lods,
+                transform: article_geometry
+                    .transform
+                    .map(|matrix| glam::Mat4::from_cols_array(&matrix))
+                    .unwrap_or(glam::Mat4::IDENTITY),
+                tag: article_geometry
+                    .base
+                    .as_ref()
+                    .map_or(0, |base| base.tag_u32()),
+                animation: None,
+                index,
+                collides: true,
+            };
+            if article_geometry
+                .base
+                .as_ref()
+                .is_some_and(|base| base.is_library())
+            {
+                library.push(decoded);
+            } else {
+                world.push(decoded);
+            }
+        }
+        let decoded = nfs_assets::track::TrackGeometry {
+            world,
+            library,
+            instances: Vec::new(),
+            skipped_primitives: skipped,
+        };
+        let mut objects = Vec::new();
+        crate::objects::read_crp(&crp, &source, &decoded, &mut objects).unwrap();
+        assert!(!objects.is_empty());
+        document.load_objects(objects, None, geometry);
+        document
+    }
+
+    #[test]
+    fn readme_geometry_example_replays_against_fixture() {
+        let root = tempfile::tempdir().unwrap();
+        let document = geometry_document_named(root.path(), "test_oval");
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        // This request is the example from the README, including the limit.
+        let response = tool(
+            3,
+            "get_track_geometry",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "section": "slices",
+                "offset": 0,
+                "limit": 2,
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let page = &response["structuredContent"];
+        assert_eq!(page["document_id"], context["document_id"]);
+        assert_eq!(page["track_id"], "test_oval");
+        assert_eq!(page["revision"], 0);
+        assert_eq!(page["section"], "slices");
+        assert_eq!(page["offset"], 0);
+        assert_eq!(page["limit"], 2);
+        assert_eq!(page["total"], 106);
+        assert_eq!(page["next_offset"], 2);
+        assert_eq!(page["max_limit"], 256);
+        assert_eq!(page["max_bytes"], 262144);
+        assert_eq!(page["complete"], true);
+        assert_eq!(
+            page["diagnostics"],
+            json!({
+                "slices": {"source": "authored", "derived_edges": false, "reason": null},
+                "geometry": {
+                    "complete": true,
+                    "skipped_primitives": 0,
+                    "missing_instances": 0,
+                    "omitted_corners": 0,
+                    "omitted_uv_polygons": 0,
+                },
+                "complete": true,
+            })
+        );
+
+        let assert_position = |value: &Value, expected: [f64; 3]| {
+            let actual = value.as_array().unwrap();
+            assert_eq!(actual.len(), 3, "{value:#}");
+            for (axis, expected) in actual.iter().zip(expected) {
+                let actual = axis.as_f64().unwrap();
+                assert!(
+                    (actual - expected).abs() <= 0.0005,
+                    "{actual} is not the documented {expected} in {value:#}"
+                );
+            }
+        };
+        let assert_geometry_value = |value: &Value, expected: f64| {
+            let actual = value.as_f64().unwrap();
+            assert!(
+                (actual - expected).abs() <= 0.0005,
+                "{actual} is not the documented {expected}"
+            );
+        };
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let first = &entries[0];
+        assert_eq!(first["source"], "authored");
+        assert_eq!(first["source_index"], 0);
+        assert_eq!(first["crp_index"], 70);
+        assert_position(&first["center"], [120.0, 0.0, 0.0]);
+        assert_position(&first["left_edge"], [113.0, 0.0, 0.0]);
+        assert_position(&first["right_edge"], [127.0, 0.0, 0.0]);
+        assert_geometry_value(&first["width"], 14.0);
+        assert_geometry_value(&first["elevation"], 0.0);
+
+        let second = &entries[1];
+        assert_eq!(second["source"], "authored");
+        assert_eq!(second["source_index"], 1);
+        assert_eq!(second["crp_index"], 71);
+        assert_position(&second["center"], [119.625, 0.0, 5.971]);
+        assert_position(&second["left_edge"], [112.67, 0.0, 5.179]);
+        assert_position(&second["right_edge"], [126.58, 0.0, 6.762]);
+        assert_geometry_value(&second["width"], 14.0);
+        assert_geometry_value(&second["elevation"], 0.0);
+
+        for entry in entries {
+            let source_index = entry["source_index"].as_u64().unwrap();
+            let crp_index = entry["crp_index"].as_u64().unwrap();
+            assert_eq!(crp_index, (source_index + 106 - 36) % 106);
+        }
+    }
+
+    fn geometry_request(
+        context: &Value,
+        section: &str,
+        offset: u64,
+        limit: u64,
+    ) -> serde_json::Value {
+        json!({
+            "document_id": context["document_id"],
+            "expected_revision": context["revision"],
+            "section": section,
+            "offset": offset,
+            "limit": limit,
+        })
+    }
+
+    #[test]
+    fn track_geometry_pages_every_section_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        let document = geometry_document(root.path());
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let mut next_id = 3;
+        let mut known_vertices = HashSet::new();
+        let mut mesh_ids = HashSet::new();
+        for section in ["slices", "vertices", "polygons", "instances"] {
+            let mut offset = 0u64;
+            let mut expected_total = None;
+            let mut seen = HashSet::new();
+            loop {
+                let response = tool(
+                    next_id,
+                    "get_track_geometry",
+                    geometry_request(&context, section, offset, 2),
+                );
+                next_id += 1;
+                assert_ne!(response["isError"], true, "{response:#}");
+                let page = &response["structuredContent"];
+                assert_eq!(page["section"], section);
+                assert_eq!(page["offset"], offset);
+                assert_eq!(page["limit"], 2);
+                assert_eq!(page["max_limit"], 256);
+                assert_eq!(page["max_bytes"], 256 * 1024);
+                assert_eq!(page["revision"], 0);
+                let total = page["total"].as_u64().unwrap();
+                if let Some(expected) = expected_total {
+                    assert_eq!(total, expected);
+                } else {
+                    assert!(
+                        total > 2,
+                        "{section} has {total} entries and needs no second page"
+                    );
+                    expected_total = Some(total);
+                }
+                let entries = page["entries"].as_array().unwrap();
+                assert!(!entries.is_empty());
+                assert!(entries.len() <= 2);
+                assert_eq!(page["complete"], true, "{page:#}");
+                assert_eq!(page["diagnostics"]["slices"]["source"], "authored");
+                assert!(serde_json::to_vec(page).unwrap().len() <= 256 * 1024);
+                for entry in entries {
+                    let key = match section {
+                        "slices" => {
+                            assert_eq!(entry["source"], "authored");
+                            assert_eq!(entry["source_index"], seen.len());
+                            let center = entry["center"].as_array().unwrap();
+                            assert_eq!(center.len(), 3);
+                            assert_eq!(entry["elevation"], center[1]);
+                            assert!(entry["width"].as_f64().unwrap() > 0.0);
+                            let source_index = entry["source_index"].as_u64().unwrap();
+                            let crp_index = entry["crp_index"].as_u64().unwrap();
+                            assert!(crp_index < total);
+                            (source_index, crp_index)
+                        }
+                        "vertices" => {
+                            let mesh_id = entry["mesh_id"].as_u64().unwrap();
+                            let vertex_id = entry["vertex_id"].as_u64().unwrap();
+                            assert_eq!(entry["position"].as_array().unwrap().len(), 3);
+                            mesh_ids.insert(mesh_id);
+                            known_vertices.insert((mesh_id, vertex_id));
+                            (mesh_id, vertex_id)
+                        }
+                        "polygons" => {
+                            let mesh_id = entry["mesh_id"].as_u64().unwrap();
+                            let polygon_vertices = entry["vertex_ids"].as_array().unwrap();
+                            assert!([3, 4].contains(&polygon_vertices.len()));
+                            for vertex_id in polygon_vertices {
+                                assert!(
+                                    known_vertices
+                                        .contains(&(mesh_id, vertex_id.as_u64().unwrap())),
+                                    "polygon references a vertex from another page"
+                                );
+                            }
+                            (mesh_id, entry["polygon_id"].as_u64().unwrap())
+                        }
+                        "instances" => {
+                            assert_eq!(entry["transform"].as_array().unwrap().len(), 16);
+                            assert!(mesh_ids.contains(&entry["mesh_id"].as_u64().unwrap()));
+                            (entry["object_id"].as_u64().unwrap(), 0)
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert!(seen.insert(key), "duplicate {section} identity {key:?}");
+                }
+                match page["next_offset"].as_u64() {
+                    Some(next) => {
+                        assert!(next > offset);
+                        offset = next;
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(seen.len() as u64, expected_total.unwrap());
+        }
+    }
+
+    #[test]
+    fn track_geometry_reports_native_derived_and_unavailable_slices() {
+        let root = tempfile::tempdir().unwrap();
+        let document = geometry_document(root.path());
+        std::fs::remove_file(root.path().join(crate::circuit::marker("coastal"))).unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let native = tool(
+            3,
+            "get_track_geometry",
+            geometry_request(&context, "slices", 0, 1),
+        );
+        assert_ne!(native["isError"], true, "{native:#}");
+        let native = &native["structuredContent"];
+        assert_eq!(native["diagnostics"]["slices"]["source"], "native");
+        assert_eq!(native["diagnostics"]["slices"]["derived_edges"], true);
+        assert_eq!(native["complete"], true);
+        assert_eq!(native["entries"][0]["source"], "native");
+
+        {
+            let mut active = shared.lock().expect("editor state");
+            let document = active.as_mut().unwrap();
+            // A revision or document change must invalidate the page cache, so
+            // advance the revision before swapping the effective geometry.
+            let edit = document
+                .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+                .unwrap();
+            assert_eq!(edit.revision, 1);
+            document.load_objects(Vec::new(), None, crate::document::tests::minimal_crp());
+        }
+        let context = tool(4, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(context["revision"], 1);
+        let unavailable = tool(
+            5,
+            "get_track_geometry",
+            geometry_request(&context, "slices", 0, 1),
+        );
+        assert_ne!(unavailable["isError"], true, "{unavailable:#}");
+        let unavailable = &unavailable["structuredContent"];
+        assert_eq!(unavailable["total"], 0);
+        assert_eq!(unavailable["complete"], false);
+        assert_eq!(
+            unavailable["diagnostics"]["slices"]["source"],
+            "unavailable"
+        );
+        assert!(
+            unavailable["diagnostics"]["slices"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("SimD")
+        );
+    }
+
+    #[test]
+    fn track_geometry_rejects_invalid_bounds_and_stale_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let document = geometry_document(root.path());
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let first = tool(
+            3,
+            "get_track_geometry",
+            geometry_request(&context, "vertices", 0, 2),
+        );
+        assert_ne!(first["isError"], true, "{first:#}");
+        let first = &first["structuredContent"];
+        let total = first["total"].as_u64().unwrap();
+        assert_eq!(first["next_offset"], 2);
+
+        for (id, request, code) in [
+            (
+                4,
+                geometry_request(&context, "vertices", 0, 0),
+                "invalid_bounds",
+            ),
+            (
+                5,
+                geometry_request(&context, "vertices", 0, 257),
+                "limit_exceeded",
+            ),
+            (
+                6,
+                geometry_request(&context, "vertices", total + 1, 2),
+                "invalid_bounds",
+            ),
+            (
+                7,
+                geometry_request(&context, "edges", 0, 2),
+                "invalid_section",
+            ),
+        ] {
+            let response = tool(id, "get_track_geometry", request);
+            assert_eq!(response["isError"], true, "{response:#}");
+            assert_eq!(response["structuredContent"]["code"], code, "{response:#}");
+        }
+        let out_of_range = tool(
+            8,
+            "get_track_geometry",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 99,
+                "section": "vertices",
+                "offset": 0,
+                "limit": 2,
+            }),
+        );
+        assert_eq!(out_of_range["structuredContent"]["code"], "conflict");
+
+        let empty = tool(
+            9,
+            "get_track_geometry",
+            geometry_request(&context, "vertices", total, 2),
+        );
+        assert_ne!(empty["isError"], true, "{empty:#}");
+        assert_eq!(empty["structuredContent"]["entries"], serde_json::json!([]));
+        assert_eq!(empty["structuredContent"]["next_offset"], Value::Null);
+
+        let moved = tool(
+            10,
+            "move_object",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": context["revision"],
+                "object_id": 0,
+                "position": [4.0, 5.0, 6.0],
+            }),
+        );
+        assert_ne!(moved["isError"], true, "{moved:#}");
+        assert_eq!(moved["structuredContent"]["revision"], 1);
+
+        let stale = tool(
+            11,
+            "get_track_geometry",
+            geometry_request(&context, "vertices", 2, 2),
+        );
+        assert_eq!(stale["structuredContent"]["code"], "conflict", "{stale:#}");
+        let resumed = tool(
+            12,
+            "get_track_geometry",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 1,
+                "section": "vertices",
+                "offset": 2,
+                "limit": 2,
+            }),
+        );
+        assert_ne!(resumed["isError"], true, "{resumed:#}");
+        assert_eq!(resumed["structuredContent"]["revision"], 1);
+        assert_eq!(resumed["structuredContent"]["offset"], 2);
+
+        let tools = EditorTools {
+            document: Default::default(),
+            pending_ui: Default::default(),
+            pending_history: Default::default(),
+            pending_viewport: Default::default(),
+            geometry_cache: Default::default(),
+            ui: Default::default(),
+            tool_router: EditorTools::tool_router(),
+        };
+        let no_document = tools.get_track_geometry(Parameters(TrackGeometryRequest {
+            document_id: "missing".into(),
+            expected_revision: 0,
+            section: "slices".into(),
+            offset: 0,
+            limit: 1,
+        }));
+        assert_eq!(
+            no_document.structured_content.unwrap()["code"],
+            "no_document"
+        );
+    }
+
+    #[test]
+    fn track_geometry_reads_preserve_editor_state() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = geometry_document(root.path());
+        document.select(0);
+        document.set_objects_mode(true);
+        document.selected_object_id = Some(0);
+        document
+            .edit_object(0, ObjectEdit::Move([7.0, 8.0, 9.0]))
+            .unwrap();
+        assert!(document.has_unsaved_changes());
+        assert!(document.can_undo());
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let capture = || {
+            let active = shared.lock().expect("editor state");
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.has_unsaved_changes(),
+                document.can_undo(),
+                document.can_redo(),
+                document.selected,
+                document.selected_object_id,
+                document.object(0).map(|object| object.transform),
+            )
+        };
+        let before = capture();
+        for (index, section) in ["slices", "vertices", "polygons", "instances"]
+            .into_iter()
+            .enumerate()
+        {
+            let response = tool(
+                3 + index as u32,
+                "get_track_geometry",
+                geometry_request(&context, section, 0, 5),
+            );
+            assert_ne!(response["isError"], true, "{section}: {response:#}");
+            assert_eq!(response["structuredContent"]["revision"], 1);
+        }
+        assert_eq!(capture(), before);
+    }
+
+    #[test]
+    fn track_geometry_pages_reuse_one_revision_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let shared = Arc::new(Mutex::new(Some(geometry_document(root.path()))));
+        let tools = EditorTools {
+            document: shared.clone(),
+            pending_ui: Default::default(),
+            pending_history: Default::default(),
+            pending_viewport: Default::default(),
+            geometry_cache: Default::default(),
+            ui: Default::default(),
+            tool_router: EditorTools::tool_router(),
+        };
+        let context = tools.get_editor_context().structured_content.unwrap();
+        let document_id = context["document_id"].as_str().unwrap().to_owned();
+        let request = |revision, offset| {
+            Parameters(TrackGeometryRequest {
+                document_id: document_id.clone(),
+                expected_revision: revision,
+                section: "instances".into(),
+                offset,
+                limit: 1,
+            })
+        };
+        let cached = || {
+            tools
+                .geometry_cache
+                .lock()
+                .expect("geometry cache")
+                .clone()
+                .expect("cached geometry")
+        };
+
+        let first = tools
+            .get_track_geometry(request(0, 0))
+            .structured_content
+            .unwrap();
+        assert!(first["total"].as_u64().unwrap() > 1, "{first:#}");
+        let cached_first = cached();
+        let second = tools
+            .get_track_geometry(request(0, 1))
+            .structured_content
+            .unwrap();
+        assert_ne!(
+            first["entries"][0]["object_id"],
+            second["entries"][0]["object_id"]
+        );
+        assert!(
+            Arc::ptr_eq(&cached_first.snapshot, &cached().snapshot),
+            "pages of one revision rebuilt the projection"
+        );
+
+        let revision = {
+            let mut active = shared.lock().expect("editor state");
+            let document = active.as_mut().unwrap();
+            document
+                .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+                .unwrap()
+                .revision
+        };
+        assert_eq!(revision, 1);
+        let edited = tools
+            .get_track_geometry(request(revision, 0))
+            .structured_content
+            .unwrap();
+        assert_eq!(edited["revision"], 1);
+        assert_ne!(
+            edited["entries"][0]["transform"],
+            first["entries"][0]["transform"]
+        );
+        let cached_edited = cached();
+        assert!(
+            !Arc::ptr_eq(&cached_first.snapshot, &cached_edited.snapshot),
+            "an edit reused the previous revision"
+        );
+        assert_eq!(cached_edited.revision, 1);
+
+        let replacement = geometry_document(root.path());
+        *shared.lock().expect("editor state") = Some(replacement);
+        let next_context = tools.get_editor_context().structured_content.unwrap();
+        assert_ne!(next_context["document_id"], context["document_id"]);
+        let next = tools
+            .get_track_geometry(Parameters(TrackGeometryRequest {
+                document_id: next_context["document_id"].as_str().unwrap().to_owned(),
+                expected_revision: 0,
+                section: "instances".into(),
+                offset: 0,
+                limit: 1,
+            }))
+            .structured_content
+            .unwrap();
+        assert_eq!(next["revision"], 0);
+        let cached_next = cached();
+        assert!(
+            !Arc::ptr_eq(&cached_edited.snapshot, &cached_next.snapshot),
+            "a document change reused the previous document"
+        );
+        assert_eq!(
+            cached_next.document_id,
+            next_context["document_id"].as_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn geometry_page_reports_an_entry_over_the_byte_budget() {
+        let snapshot = TrackSnapshot {
+            slices: Vec::new(),
+            slice_availability: SliceAvailability::Unavailable,
+            projection: track_geometry::GeometryProjection {
+                meshes: Vec::new(),
+                vertices: Vec::new(),
+                polygons: vec![track_geometry::PolygonRecord {
+                    mesh_id: 0,
+                    polygon_id: 0,
+                    vertex_ids: (0..100_000).collect(),
+                    uvs: None,
+                    material: 0,
+                    primitive_index: 0,
+                    visual: true,
+                    collision: true,
+                }],
+                instances: Vec::new(),
+                diagnostics: Default::default(),
+            },
+        };
+        let error = geometry_page(GeometryPage {
+            document_id: "document",
+            track_id: "track",
+            revision: 0,
+            section: GeometrySection::Polygons,
+            offset: 0,
+            limit: 1,
+            snapshot: &snapshot,
+        })
+        .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(
+            message.contains(
+                "A single entry in the polygons section at offset 0 exceeds the 262144-byte page limit"
+            ),
+            "{message}"
+        );
+        assert!(!message.contains("smaller section"), "{message}");
     }
 
     fn run_history_requests(
@@ -3402,6 +4871,80 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_ui_request_frees_the_queue_without_dropping_the_handler() {
+        let pending: PendingUi = Default::default();
+        let (command, receive) = ui_command_for_test(UiCommandKind::ListTracks, Arc::new(|| false));
+        let (cancel_send, cancel_receive) = tokio::sync::oneshot::channel::<()>();
+        let dispatched = {
+            let pending = pending.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(dispatch_ui(
+                    pending,
+                    Default::default(),
+                    command,
+                    receive,
+                    async {
+                        let _ = cancel_receive.await;
+                    },
+                    "cannot_list_tracks",
+                ))
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let queued = pending.lock().expect("editor state");
+            if queued.is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for a queued UI request"
+            );
+            drop(queued);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cancel_send.send(()).unwrap();
+        let result = dispatched.join().unwrap();
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["code"],
+            "cancelled",
+            "{result:#?}"
+        );
+        assert!(pending.lock().expect("editor state").is_none());
+    }
+
+    #[test]
+    fn ui_dispatch_rejects_a_second_command_while_one_is_queued() {
+        let pending: PendingUi = Default::default();
+        let (queued, _queued_receive) =
+            ui_command_for_test(UiCommandKind::ListTracks, Arc::new(|| false));
+        *pending.lock().expect("editor state") = Some(queued);
+        let (command, receive) = ui_command_for_test(UiCommandKind::ListTracks, Arc::new(|| false));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(dispatch_ui(
+            pending.clone(),
+            Default::default(),
+            command,
+            receive,
+            async {},
+            "cannot_list_tracks",
+        ));
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["code"],
+            "editor_busy",
+            "{result:#?}"
+        );
+        assert!(pending.lock().expect("editor state").is_some());
+    }
+
+    #[test]
     fn cancellation_notification_discards_a_queued_history_request() {
         let mut document = crate::textures::test_support::document(std::path::Path::new(""));
         document
@@ -3777,6 +5320,8 @@ mod tests {
             "inspect_object_import_path",
             "import_object_path",
             "create_circuit",
+            "list_tracks",
+            "open_track",
             "open_circuit",
             "stage_track",
         ] {
@@ -5001,5 +6546,445 @@ mod tests {
         );
         assert_eq!(fs::read(&saved_path).unwrap(), saved);
         assert!(Path::new(&saved_path).is_file());
+    }
+
+    #[test]
+    fn racing_line_read_without_a_document_reports_no_document() {
+        let shared = Arc::new(Mutex::new(None));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let result = call(
+            2,
+            "tools/call",
+            json!({
+                "name": "get_racing_line",
+                "arguments": {
+                    "document_id": "00000000-0000-0000-0000-000000000000",
+                    "expected_revision": 0,
+                    "direction": "forward",
+                },
+            }),
+        )["result"]
+            .clone();
+        assert_eq!(result["isError"], true, "{result:#}");
+        assert_eq!(result["structuredContent"]["code"], "no_document");
+    }
+    #[test]
+    fn racing_line_read_preserves_state_and_undoes_a_backward_edit() {
+        use crate::circuit::tests::oval;
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = crate::document::tests::enhanced_export_fixture(source.path(), &[]);
+        document.select(0);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let content = |id, name, arguments| {
+            let result = tool(id, name, arguments);
+            assert_ne!(result["isError"], true, "{result:#}");
+            result["structuredContent"].clone()
+        };
+        let error = |id, name, arguments| {
+            let result = tool(id, name, arguments);
+            assert_eq!(result["isError"], true, "{result:#}");
+            result["structuredContent"].clone()
+        };
+
+        let context = content(2, "get_editor_context", json!({}));
+        assert_eq!(context["revision"], 0);
+        assert_eq!(context["selected_camera"]["id"], 0);
+        let target = |revision| {
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": revision,
+            })
+        };
+        let slices = oval().slices().unwrap();
+        let count = slices.len();
+        let start = slices[37].center.to_array();
+        let mut start_request = target(0);
+        start_request["position"] = json!(start);
+        start_request["direction"] = json!("backward");
+        let start_result = content(3, "set_circuit_start", start_request);
+        assert_eq!(start_result["revision"], 1);
+        assert_eq!(start_result["start"]["slice"], 37);
+        let current = content(4, "get_editor_context", json!({}));
+        assert_eq!(current["revision"], 1);
+        assert_eq!(current["can_undo"], true);
+        assert_eq!(current["can_redo"], false);
+
+        let mut read_request = target(1);
+        read_request["direction"] = json!("backward");
+        let baseline = content(5, "get_racing_line", read_request.clone());
+        let centers: Vec<_> = slices.iter().map(|slice| slice.center.to_array()).collect();
+        assert_eq!(baseline["document_id"], context["document_id"]);
+        assert_eq!(baseline["track_id"], "coastal");
+        assert_eq!(baseline["revision"], 1);
+        assert_eq!(baseline["direction"], "backward");
+        assert_eq!(baseline["point_count"], count);
+        let points: Vec<[f32; 3]> = serde_json::from_value(baseline["points"].clone()).unwrap();
+        assert_eq!(points, centers);
+        assert_eq!(baseline["source"], "generated");
+        assert_eq!(baseline["dimensions"], "xyz");
+        assert_eq!(baseline["heights"], "available");
+        assert_eq!(baseline["index_convention"], "route_slice");
+        assert_eq!(baseline["start_slice"], 37);
+        let crp_indices: Vec<_> = (0..count)
+            .map(|index| (index + count - 37) % count)
+            .collect();
+        assert_eq!(baseline["crp_indices"], json!(crp_indices));
+
+        let before = {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.selected,
+                document.has_unsaved_changes(),
+                document.revision(),
+                document.can_undo(),
+                document.can_redo(),
+            )
+        };
+        assert_eq!(before, (Some(0), true, 1, true, false));
+        assert_eq!(
+            content(6, "get_racing_line", read_request.clone()),
+            baseline
+        );
+        assert_eq!(content(7, "get_editor_context", json!({})), current);
+        let after = {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.selected,
+                document.has_unsaved_changes(),
+                document.revision(),
+                document.can_undo(),
+                document.can_redo(),
+            )
+        };
+        assert_eq!(after, before);
+
+        let mut stale_request = target(0);
+        stale_request["direction"] = json!("backward");
+        assert_eq!(
+            error(8, "get_racing_line", stale_request)["code"],
+            "conflict"
+        );
+        let mut invalid_request = target(1);
+        invalid_request["direction"] = json!("sideways");
+        assert_eq!(
+            error(9, "get_racing_line", invalid_request)["code"],
+            "invalid_direction"
+        );
+
+        let backward: Vec<_> = slices
+            .iter()
+            .map(|slice| (slice.center - slice.right * 0.5).to_array())
+            .collect();
+        let mut set_request = target(1);
+        set_request["direction"] = json!("backward");
+        set_request["points"] = json!(backward);
+        let set = content(10, "set_racing_line", set_request);
+        assert_eq!(set["revision"], 2);
+        assert_eq!(set["changed"], true);
+        assert_eq!(set["line"]["direction"], "backward");
+        assert_eq!(set["line"]["point_count"], count);
+        assert_eq!(set["line"]["explicit"], true);
+
+        let mut authored_request = target(2);
+        authored_request["direction"] = json!("backward");
+        let authored = content(11, "get_racing_line", authored_request);
+        assert_eq!(authored["revision"], 2);
+        assert_eq!(authored["source"], "authored");
+        assert_eq!(authored["point_count"], count);
+        let points: Vec<[f32; 3]> = serde_json::from_value(authored["points"].clone()).unwrap();
+        assert_eq!(points, backward);
+        assert_eq!(points[0], backward[0]);
+        assert_ne!(points[0], backward[count - 1]);
+        assert_eq!(authored["crp_indices"], json!(crp_indices));
+        assert_eq!(
+            error(12, "get_racing_line", read_request)["code"],
+            "conflict"
+        );
+
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 1);
+        let undo = content(13, "undo", target(2));
+        assert_eq!(undo["revision"], 3);
+        pump.join().unwrap();
+
+        let mut restored_request = target(3);
+        restored_request["direction"] = json!("backward");
+        let restored = content(14, "get_racing_line", restored_request);
+        let mut expected = baseline.clone();
+        expected["revision"] = json!(3);
+        assert_eq!(restored, expected);
+    }
+    #[test]
+    fn racing_line_read_returns_native_points_and_diagnoses_invalid_files() {
+        use crate::circuit::tests::oval;
+        use std::fs;
+
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::enhanced_export_fixture(source.path(), &[]);
+        fs::remove_file(source.path().join(crate::circuit::marker("coastal"))).unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let content = |id, name, arguments| {
+            let result = tool(id, name, arguments);
+            assert_ne!(result["isError"], true, "{result:#}");
+            result["structuredContent"].clone()
+        };
+        let error = |id, name, arguments| {
+            let result = tool(id, name, arguments);
+            assert_eq!(result["isError"], true, "{result:#}");
+            result["structuredContent"].clone()
+        };
+
+        let context = content(2, "get_editor_context", json!({}));
+        assert_eq!(context["revision"], 0);
+        let target = |revision| {
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": revision,
+            })
+        };
+        let count = oval().slices().unwrap().len();
+        let line_bytes = |points: &[[f32; 2]]| {
+            let mut bytes = 1u32.to_le_bytes().to_vec();
+            for [x, z] in points {
+                bytes.extend(x.to_le_bytes());
+                bytes.extend(z.to_le_bytes());
+            }
+            bytes
+        };
+        let forward_points: Vec<_> = (0..count)
+            .map(|index| [index as f32, index as f32 + 0.25])
+            .collect();
+        let backward_points: Vec<_> = (0..count)
+            .map(|index| [1000.0 - index as f32, index as f32 + 0.5])
+            .collect();
+        let forward_path = source
+            .path()
+            .join(crate::circuit::line_path("coastal", false));
+        let backward_path = source
+            .path()
+            .join(crate::circuit::line_path("coastal", true));
+        fs::create_dir_all(forward_path.parent().unwrap()).unwrap();
+        fs::write(&forward_path, line_bytes(&forward_points)).unwrap();
+        fs::write(&backward_path, line_bytes(&backward_points)).unwrap();
+
+        let mut forward_request = target(0);
+        forward_request["direction"] = json!("forward");
+        let forward = content(3, "get_racing_line", forward_request.clone());
+        assert_eq!(forward["track_id"], "coastal");
+        assert_eq!(forward["revision"], 0);
+        assert_eq!(forward["direction"], "forward");
+        assert_eq!(forward["point_count"], count);
+        let points: Vec<[f32; 2]> = serde_json::from_value(forward["points"].clone()).unwrap();
+        assert_eq!(points, forward_points);
+        assert_eq!(forward["source"], "native");
+        assert_eq!(forward["dimensions"], "xz");
+        assert_eq!(forward["heights"], "unavailable");
+        assert_eq!(forward["index_convention"], "crp_point");
+        assert!(
+            forward["resource"]
+                .as_str()
+                .is_some_and(|path| path.contains("coastal0.lsp")),
+            "{forward:#}"
+        );
+
+        let mut backward_request = target(0);
+        backward_request["direction"] = json!("backward");
+        let backward = content(4, "get_racing_line", backward_request);
+        assert_eq!(backward["point_count"], count);
+        let points: Vec<[f32; 2]> = serde_json::from_value(backward["points"].clone()).unwrap();
+        assert_eq!(points, backward_points);
+        assert_ne!(points, forward_points);
+        assert_eq!(points[0], backward_points[0]);
+        assert_ne!(points[0], backward_points[count - 1]);
+
+        let before = {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.selected,
+                document.has_unsaved_changes(),
+                document.revision(),
+                document.can_undo(),
+                document.can_redo(),
+            )
+        };
+        assert_eq!(before, (None, false, 0, false, false));
+        assert_eq!(content(5, "get_editor_context", json!({})), context);
+        let mut invalid_request = target(0);
+        invalid_request["direction"] = json!("sideways");
+        assert_eq!(
+            error(6, "get_racing_line", invalid_request)["code"],
+            "invalid_direction"
+        );
+
+        let mut header = 2u32.to_le_bytes().to_vec();
+        header.extend_from_slice(&line_bytes(&forward_points)[4..]);
+        fs::write(&forward_path, header).unwrap();
+        let bad_header = error(7, "get_racing_line", forward_request.clone());
+        assert_eq!(bad_header["code"], "line_header");
+        assert!(
+            bad_header["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("header 2; expected 1")),
+            "{bad_header:#}"
+        );
+
+        let mut malformed = 1u32.to_le_bytes().to_vec();
+        malformed.extend([1, 2, 3, 4, 5, 6]);
+        fs::write(&forward_path, malformed).unwrap();
+        assert_eq!(
+            error(8, "get_racing_line", forward_request.clone())["code"],
+            "line_malformed"
+        );
+
+        fs::write(&forward_path, line_bytes(&forward_points[..2])).unwrap();
+        let count_error = error(9, "get_racing_line", forward_request.clone());
+        assert_eq!(count_error["code"], "line_point_count");
+        assert_eq!(count_error["point_index"], 2);
+        assert!(
+            count_error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(&format!("expected {count}"))),
+            "{count_error:#}"
+        );
+
+        let mut non_finite = forward_points.clone();
+        non_finite[5] = [f32::NAN, 12.0];
+        fs::write(&forward_path, line_bytes(&non_finite)).unwrap();
+        let non_finite = error(10, "get_racing_line", forward_request.clone());
+        assert_eq!(non_finite["code"], "line_non_finite");
+        assert_eq!(non_finite["point_index"], 5);
+
+        fs::remove_file(&forward_path).unwrap();
+        let missing = error(11, "get_racing_line", forward_request);
+        assert_eq!(missing["code"], "line_missing");
+        assert!(
+            missing["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("coastal0.lsp")),
+            "{missing:#}"
+        );
+
+        let after = {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.selected,
+                document.has_unsaved_changes(),
+                document.revision(),
+                document.can_undo(),
+                document.can_redo(),
+            )
+        };
+        assert_eq!(after, before);
+    }
+    #[test]
+    fn readme_racing_line_example_replays_against_generated_fixture() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut route = crate::circuit::tests::oval();
+        route.id = "test_oval".to_owned();
+        let slices = route.slices().unwrap();
+        route.gameplay.start_position = Some(slices[37].center.to_array());
+        let marker = root.path().join(crate::circuit::marker("test_oval"));
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, serde_json::to_vec(&route).unwrap()).unwrap();
+
+        const CAMERAS: &str = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nCamera one\n";
+        let mut files = crate::document::track_fixture();
+        files.id = "test_oval".to_owned();
+        let document = Document::new(
+            root.path().to_owned(),
+            files,
+            CAMERAS.as_bytes().to_vec(),
+            &nfs_formats::scn::Scene::parse(CAMERAS).unwrap(),
+        )
+        .unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let context = call(
+            2,
+            "tools/call",
+            json!({"name": "get_editor_context", "arguments": {}}),
+        )["result"]["structuredContent"]
+            .clone();
+        // This request is the example from the README, including the revision.
+        let response = call(
+            3,
+            "tools/call",
+            json!({
+                "name": "get_racing_line",
+                "arguments": {
+                    "document_id": context["document_id"],
+                    "expected_revision": 0,
+                    "direction": "forward",
+                },
+            }),
+        )["result"]
+            .clone();
+        assert_ne!(response["isError"], true, "{response:#}");
+        let line = &response["structuredContent"];
+        assert_eq!(line["document_id"], context["document_id"]);
+        assert_eq!(line["track_id"], "test_oval");
+        assert_eq!(line["revision"], 0);
+        assert_eq!(line["direction"], "forward");
+        assert_eq!(line["point_count"], 106);
+        assert_eq!(line["source"], "generated");
+        assert_eq!(line["dimensions"], "xyz");
+        assert_eq!(line["heights"], "available");
+        assert_eq!(line["index_convention"], "route_slice");
+        assert_eq!(line["start_slice"], 37);
+
+        let points = line["points"].as_array().unwrap();
+        let crp_indices = line["crp_indices"].as_array().unwrap();
+        assert_eq!(points.len(), 106);
+        assert_eq!(crp_indices.len(), points.len());
+        let assert_position = |value: &serde_json::Value, expected: [f64; 3]| {
+            let actual = value.as_array().unwrap();
+            assert_eq!(actual.len(), 3, "{value:#}");
+            for (axis, expected) in actual.iter().zip(expected) {
+                let actual = axis.as_f64().unwrap();
+                assert!(
+                    (actual - expected).abs() <= 0.0005,
+                    "{actual} is not the documented {expected} in {value:#}"
+                );
+            }
+        };
+        assert_position(&points[0], [120.0, 0.0, 0.0]);
+        assert_position(&points[1], [119.625, 0.0, 5.971]);
+        assert_eq!(crp_indices[0], 69);
+        assert_eq!(crp_indices[1], 70);
+        for (index, crp_index) in crp_indices.iter().enumerate() {
+            assert_eq!(
+                crp_index.as_u64().unwrap(),
+                ((index + 106 - 37) % 106) as u64,
+                "route slice {index}"
+            );
+        }
     }
 }
