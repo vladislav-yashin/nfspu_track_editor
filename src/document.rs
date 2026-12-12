@@ -288,6 +288,12 @@ impl Document {
         })
     }
 
+    /// Replaces the loaded object and track-geometry data in place.
+    ///
+    /// This does not bump the revision or record history. Callers must not
+    /// mutate a document that may still be cached elsewhere through this
+    /// method without a revision bump: the MCP geometry cache keys its
+    /// snapshots by document ID and revision.
     pub fn load_objects(
         &mut self,
         objects: Vec<Object>,

@@ -2397,10 +2397,16 @@ mod tests {
     }
 
     fn geometry_document(root: &std::path::Path) -> Document {
+        geometry_document_named(root, "coastal")
+    }
+
+    fn geometry_document_named(root: &std::path::Path, track_id: &str) -> Document {
         const CAMERAS: &str = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nCamera one\n";
+        let mut files = crate::document::track_fixture();
+        files.id = track_id.to_owned();
         let mut document = Document::new(
             root.to_owned(),
-            crate::document::track_fixture(),
+            files,
             CAMERAS.as_bytes().to_vec(),
             &nfs_formats::scn::Scene::parse(CAMERAS).unwrap(),
         )
@@ -2427,7 +2433,7 @@ mod tests {
         )
         .unwrap();
         let mut circuit = crate::circuit::tests::oval();
-        circuit.id = "coastal".to_owned();
+        circuit.id = track_id.to_owned();
         let slices = circuit.slices().unwrap();
         assert!(slices.len() > 20);
         let route_start = slices.len() / 3 + 1;
@@ -2505,6 +2511,109 @@ mod tests {
         assert!(!objects.is_empty());
         document.load_objects(objects, None, geometry);
         document
+    }
+
+    #[test]
+    fn readme_geometry_example_replays_against_fixture() {
+        let root = tempfile::tempdir().unwrap();
+        let document = geometry_document_named(root.path(), "test_oval");
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        // This request is the example from the README, including the limit.
+        let response = tool(
+            3,
+            "get_track_geometry",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "section": "slices",
+                "offset": 0,
+                "limit": 2,
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let page = &response["structuredContent"];
+        assert_eq!(page["document_id"], context["document_id"]);
+        assert_eq!(page["track_id"], "test_oval");
+        assert_eq!(page["revision"], 0);
+        assert_eq!(page["section"], "slices");
+        assert_eq!(page["offset"], 0);
+        assert_eq!(page["limit"], 2);
+        assert_eq!(page["total"], 106);
+        assert_eq!(page["next_offset"], 2);
+        assert_eq!(page["max_limit"], 256);
+        assert_eq!(page["max_bytes"], 262144);
+        assert_eq!(page["complete"], true);
+        assert_eq!(
+            page["diagnostics"],
+            json!({
+                "slices": {"source": "authored", "derived_edges": false, "reason": null},
+                "geometry": {
+                    "complete": true,
+                    "skipped_primitives": 0,
+                    "missing_instances": 0,
+                    "omitted_corners": 0,
+                    "omitted_uv_polygons": 0,
+                },
+                "complete": true,
+            })
+        );
+
+        let assert_position = |value: &Value, expected: [f64; 3]| {
+            let actual = value.as_array().unwrap();
+            assert_eq!(actual.len(), 3, "{value:#}");
+            for (axis, expected) in actual.iter().zip(expected) {
+                let actual = axis.as_f64().unwrap();
+                assert!(
+                    (actual - expected).abs() <= 0.0005,
+                    "{actual} is not the documented {expected} in {value:#}"
+                );
+            }
+        };
+        let assert_geometry_value = |value: &Value, expected: f64| {
+            let actual = value.as_f64().unwrap();
+            assert!(
+                (actual - expected).abs() <= 0.0005,
+                "{actual} is not the documented {expected}"
+            );
+        };
+        let entries = page["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let first = &entries[0];
+        assert_eq!(first["source"], "authored");
+        assert_eq!(first["source_index"], 0);
+        assert_eq!(first["crp_index"], 70);
+        assert_position(&first["center"], [120.0, 0.0, 0.0]);
+        assert_position(&first["left_edge"], [113.0, 0.0, 0.0]);
+        assert_position(&first["right_edge"], [127.0, 0.0, 0.0]);
+        assert_geometry_value(&first["width"], 14.0);
+        assert_geometry_value(&first["elevation"], 0.0);
+
+        let second = &entries[1];
+        assert_eq!(second["source"], "authored");
+        assert_eq!(second["source_index"], 1);
+        assert_eq!(second["crp_index"], 71);
+        assert_position(&second["center"], [119.625, 0.0, 5.971]);
+        assert_position(&second["left_edge"], [112.67, 0.0, 5.179]);
+        assert_position(&second["right_edge"], [126.58, 0.0, 6.762]);
+        assert_geometry_value(&second["width"], 14.0);
+        assert_geometry_value(&second["elevation"], 0.0);
+
+        for entry in entries {
+            let source_index = entry["source_index"].as_u64().unwrap();
+            let crp_index = entry["crp_index"].as_u64().unwrap();
+            assert_eq!(crp_index, (source_index + 106 - 36) % 106);
+        }
     }
 
     fn geometry_request(

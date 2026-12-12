@@ -189,6 +189,100 @@ Call `list_track_assets` to get the active `document_id`, `revision`, `can_creat
 
 The response returns the resulting revision and created object with its new ID. Creation appears as one Undo step. A stale revision returns `conflict`; an unavailable asset or invalid transform returns `invalid_object_creation`. Use **Save changes** in the editor to append the GEOM records to the forward scene.
 
+### Read track geometry
+
+Call `get_track_geometry` with the current `document_id`, `expected_revision`, a `section`, a zero-based `offset`, and a `limit` from 1 to 256. The call is read-only: it leaves the revision, history, selection, and dirty state unchanged. Read `get_editor_context` first, and fetch every page again after the revision changes.
+
+| `section` | One entry | Identities |
+| --- | --- | --- |
+| `slices` | One road cross-section | `source`, `source_index`, `crp_index` |
+| `vertices` | One mesh vertex in local article coordinates | `mesh_id`, `vertex_id` |
+| `polygons` | One source triangle or quad | `mesh_id`, `polygon_id` |
+| `instances` | One placed object | `object_id`, `mesh_id` |
+
+Coordinates are game-space XYZ in metres with Y up and unchanged axes unless a field is described as local. For slices, `center`, `left_edge`, and `right_edge` are world points, `width` is the edge-to-edge distance in metres, and `elevation` is the centre Y. Left and right are the driving-direction sides. Mesh `position` values are local to their source article and are not baked. `instances[].transform` is the 4×4 column-major local-to-world matrix, including pending object edits, and must be applied exactly once.
+
+For a generated circuit, slices follow the original route order. `source_index` is that zero-based route index. The game writes the native `SimD` slice table from the resolved start slice, so `crp_index` is `(source_index + total - start_slice) % total`; route slice 0 is native index 0 only when the start is route slice 0. Installed tracks have no authored route, keep the native table order, and report the same value for both indices. A gameplay edit that moves the start changes the mapping and bumps the revision. Native edges are derived from the independent side widths rather than stored as authored edge points.
+
+IDs are scoped to one document revision and remain valid only for the revision that returned them. `mesh_id` numbers the projected source articles in source order, world articles first and then library articles. A library mesh is projected once and shared by every instance that uses it. `vertex_id` and `polygon_id` are numbered inside their mesh in source order. A vertex identity is the source `vt` part plus the source vertex index, so equal windows in different parts stay distinct and corners from the same part and index share one ID. A polygon keeps its source shape: a triangle has three `vertex_ids`, a quad has four, quads are not triangulated, corner order is preserved, and `uvs` is parallel to `vertex_ids`. `primitive_id` is the source primitive index and `material` is its source material slot. `object_id` is the same ID that `list_objects` reports. Deleted objects produce no instance. Do not combine pages from different revisions: after any edit, discard existing pages and read the section again from offset 0.
+
+Every page returns `total`, `offset`, `limit`, `entries`, a nullable `next_offset`, `max_limit` (256), and `max_bytes` (262144). A page can contain fewer than `limit` entries when the next entry would exceed 256 KiB. Follow `next_offset` until it is `null` instead of advancing by `limit`. An offset equal to `total` returns an empty page and null `next_offset`; an unknown section, a zero limit, a limit above 256, or an offset above `total` returns a structured error. A stale document or revision returns `conflict`.
+
+`complete` is true for the requested section when its data is complete. `diagnostics.slices` reports the source as `authored`, `native`, or `unavailable`. Native slices set `derived_edges`; unavailable slices include a `reason` and an empty section. `diagnostics.geometry` describes the whole projection:
+
+| Field | Meaning |
+| --- | --- |
+| `skipped_primitives` | Effective-LOD primitives the decoder skipped as unsupported. |
+| `omitted_corners` | Trailing indexed-list corners that did not form a whole triangle. |
+| `omitted_uv_polygons` | Polygons whose incomplete UV stream is returned as `uvs: null`; their geometry is still listed. |
+| `missing_instances` | Committed objects whose mesh is not part of the effective geometry. |
+| `complete` | True only when every count above is zero. |
+
+The section `complete` flag is false for slices only when no route or native table exists. For vertices it requires no skipped primitives; for polygons it also requires no omitted corners or UV polygons; for instances it requires no missing instances. When a count is non-zero, treat that section as partial rather than claiming complete coverage.
+
+Polygon `visual` and `collision` labels are independent and follow the editor's collision model. `visual` is true when the source polygon is in the renderer draw list; a generated road polygon whose primitive lost the road draw flags is collision-only. `collision` is true when the polygon belongs to the article's collision bundle: only Instance and Static bundles rank, library-base articles never collide, and collision-only generated road articles still collide. Use `visual` for what the renderer draws and `collision` for the surface that `probe_collision` and the collision overlay use.
+
+For example, a generated `test_oval` route (120 by 80 metres, 14 metres wide) with 106 slices and its start at route slice 36 returns this first page. Coordinates are rounded to three decimals here; the tool emits `f32` values.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 0,
+  "section": "slices",
+  "offset": 0,
+  "limit": 2
+}
+```
+
+```json
+{
+  "document_id": "<document-id>",
+  "track_id": "test_oval",
+  "revision": 0,
+  "section": "slices",
+  "offset": 0,
+  "limit": 2,
+  "total": 106,
+  "entries": [
+    {
+      "source": "authored",
+      "source_index": 0,
+      "crp_index": 70,
+      "center": [120.0, 0.0, 0.0],
+      "left_edge": [113.0, 0.0, 0.0],
+      "right_edge": [127.0, 0.0, 0.0],
+      "width": 14.0,
+      "elevation": 0.0
+    },
+    {
+      "source": "authored",
+      "source_index": 1,
+      "crp_index": 71,
+      "center": [119.625, 0.0, 5.971],
+      "left_edge": [112.67, 0.0, 5.179],
+      "right_edge": [126.58, 0.0, 6.762],
+      "width": 14.0,
+      "elevation": 0.0
+    }
+  ],
+  "next_offset": 2,
+  "max_limit": 256,
+  "max_bytes": 262144,
+  "complete": true,
+  "diagnostics": {
+    "slices": {"source": "authored", "derived_edges": false, "reason": null},
+    "geometry": {
+      "complete": true,
+      "skipped_primitives": 0,
+      "missing_instances": 0,
+      "omitted_corners": 0,
+      "omitted_uv_polygons": 0
+    },
+    "complete": true
+  }
+}
+```
+
 ### Import large GLB models
 
 Call `inspect_object_import_path` and `import_object_path` with the current `document_id`, `expected_revision` and a local `glb_path`. The loopback server reads that path with the permissions of the editor process. Inspection leaves the revision and history intact. It returns the preview fields, `max_glb_bytes`, and `split_plan` with the budget reasons, group bounds, counts, material slots, and texture usage. An invalid path response includes `glb_path` and `max_glb_bytes`. Both tools accept optional `texture_bindings` by slot and `split.max_groups` from 1 to 1024. A value of 1 requires the model to fit in a single asset. The original Base64 tools still accept GLBs up to 8 MiB.
