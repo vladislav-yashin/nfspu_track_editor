@@ -564,7 +564,10 @@ impl Editor {
         cancelled: Option<&dyn Fn() -> bool>,
         locked: Option<&mut Option<Document>>,
     ) -> Result<serde_json::Value> {
-        ensure_open_not_cancelled(cancelled)?;
+        if let Err(error) = ensure_open_not_cancelled(cancelled) {
+            destroy_preview(&preview, gl);
+            return Err(error);
+        }
         let PreparedTrack {
             mut document,
             render_track,
@@ -4169,6 +4172,39 @@ mod tests {
         let active = editor.document.lock().unwrap();
         assert_eq!(Document::context(active.as_ref()).document_id, document_id);
         assert_eq!(active.as_ref().unwrap().track_id(), "coastal");
+        assert_eq!(active.as_ref().unwrap().revision(), 0);
+    }
+
+    #[test]
+    fn cancellation_after_preview_preparation_destroys_the_unused_preview() {
+        let old = crate::textures::test_support::document(Path::new("old"));
+        let old_id = Document::context(Some(&old)).document_id;
+        let mut editor = test_editor(old);
+        let preview = Arc::new(Preview::stub());
+
+        // The preview is already built when the commit observes cancellation,
+        // so it must take the same destroy path as a failed target check.
+        let error = editor
+            .commit_prepared_preview(
+                prepared_track(
+                    crate::textures::test_support::document(Path::new("new")),
+                    [1.0, 2.0, 3.0],
+                ),
+                preview.clone(),
+                None,
+                None,
+                Some(&|| true),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(ui_failure_code(error), "cancelled");
+        assert!(
+            preview.is_destroyed(),
+            "a cancelled commit must destroy the prepared viewport"
+        );
+        assert!(editor.preview.is_none());
+        let active = editor.document.lock().unwrap();
+        assert_eq!(Document::context(active.as_ref()).document_id, old_id);
         assert_eq!(active.as_ref().unwrap().revision(), 0);
     }
 

@@ -174,6 +174,8 @@ Retry rules:
 - `editor_busy`: an edit, dialog, or another MCP change is pending. Finish or cancel it, then read the context and retry.
 - `recovery_pending`: a previous save left a recovery journal. The read-only open did not run recovery and did not change any file. The error contains the `journal` path and the current `catalogue_token`. Resolve the journal by opening the affected track in the desktop editor or by completing recovery, then retry; repeating the call without resolving it returns the same error.
 - `no_installation`: select a game installation in the editor first.
+- `invalid_target`: supply both `document_id` and `expected_revision`, or omit both when no document is open.
+- `cannot_open_track`: the editor could not complete the open, for example when viewport preparation failed. The previous document and files are unchanged; resolve the cause and retry.
 - `cancelled`: no document was replaced. Read `get_editor_context` before retrying; if a timeout left the outcome unknown, the context shows which document is active.
 
 Call `get_editor_context` after selecting a camera. Copy its `document_id`, `revision`, and `selected_camera.id` to the following `move_camera` arguments. Replace the sample position with game-space coordinates for the intended camera.
