@@ -3139,22 +3139,23 @@ fn paint_viewport_help(
 }
 
 impl eframe::App for Editor {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(request) = self.mcp.as_ref().and_then(Endpoint::take_open_request)
             && !request.result.is_closed()
         {
             let result = self.open_circuit(&request.package, frame.gl().map(Arc::as_ref));
             let _ = request.result.send(result);
         }
-        if let Some(request) = self.mcp.as_ref().and_then(Endpoint::take_history_request)
-            && !request.is_cancelled()
-        {
+        if let Some(request) = self.mcp.as_ref().and_then(Endpoint::take_history_request) {
             let result = request.execute(&self.document);
             if result.as_ref().is_ok_and(|result| result.changed) {
                 self.clear_history_drafts();
             }
             request.respond(result);
         }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.refresh_import_meshes(frame.gl().map(Arc::as_ref));
         let palette = Palette::of(ui.ctx().theme());
         let compact = ui.available_width() < COMPACT_WIDTH;
@@ -3370,6 +3371,92 @@ mod tests {
         assert!(!editor.apply_history(HistoryAction::Redo));
         assert!(editor.draft.is_some());
         assert_eq!(history_context(&editor), (Some(0), false, false));
+    }
+
+    #[test]
+    fn logic_drains_history_requests_while_the_ui_is_hidden() {
+        use crate::mcp::history_command_for_test;
+
+        let mut document = crate::textures::test_support::document(Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let mut editor = test_editor(document);
+        fill_history_drafts(&mut editor);
+        let (document_id, revision) = {
+            let active = editor.document.lock().expect("editor state");
+            let document = active.as_ref().unwrap();
+            (
+                Document::context(Some(document)).document_id.unwrap(),
+                document.revision(),
+            )
+        };
+        let endpoint = Endpoint::start(editor.document.clone(), Default::default(), None).unwrap();
+        let (command, mut receive) = history_command_for_test(
+            HistoryAction::Undo,
+            document_id,
+            revision,
+            Arc::new(|| false),
+        );
+        endpoint.queue_history_for_test(command);
+        editor.mcp = Some(endpoint);
+
+        let context = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::logic(&mut editor, &context, &mut frame);
+
+        let result = receive.try_recv().unwrap().unwrap();
+        assert_eq!(result.revision, 2);
+        assert!(result.changed);
+        assert!(!result.can_undo);
+        assert!(result.can_redo);
+        assert_history_drafts_cleared(&editor);
+        assert_eq!(history_context(&editor), (Some(2), false, true));
+        assert!(!editor.mcp.as_ref().unwrap().has_pending_history());
+    }
+
+    #[test]
+    fn logic_discards_a_cancelled_history_request_and_preserves_drafts() {
+        use crate::mcp::history_command_for_test;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let mut document = crate::textures::test_support::document(Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let mut editor = test_editor(document);
+        fill_history_drafts(&mut editor);
+        let (document_id, revision) = {
+            let active = editor.document.lock().expect("editor state");
+            let document = active.as_ref().unwrap();
+            (
+                Document::context(Some(document)).document_id.unwrap(),
+                document.revision(),
+            )
+        };
+        let endpoint = Endpoint::start(editor.document.clone(), Default::default(), None).unwrap();
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let (command, mut receive) =
+            history_command_for_test(HistoryAction::Undo, document_id, revision, {
+                let cancelled = cancelled.clone();
+                Arc::new(move || cancelled.load(Ordering::SeqCst))
+            });
+        endpoint.queue_history_for_test(command);
+        editor.mcp = Some(endpoint);
+
+        let context = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::logic(&mut editor, &context, &mut frame);
+
+        let error = receive.try_recv().unwrap().unwrap_err();
+        assert!(error.is::<crate::mcp::HistoryCancelled>(), "{error:#}");
+        assert!(editor.draft.is_some());
+        assert!(editor.edge_draft.is_some());
+        assert!(editor.object_draft.is_some());
+        assert!(editor.object_drag.is_some());
+        assert_eq!(editor.delete_request, Some(0));
+        assert_eq!(history_context(&editor), (Some(1), true, false));
+        assert!(!editor.mcp.as_ref().unwrap().has_pending_history());
     }
 
     #[test]
