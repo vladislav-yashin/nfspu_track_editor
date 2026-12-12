@@ -8,6 +8,7 @@ use crate::{
     },
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     textures::MAX_PNG_BYTES,
+    track_geometry::{self, SliceAvailability, SliceSource, TrackSnapshot},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -31,7 +32,7 @@ use rmcp::{
     },
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     net::{Ipv4Addr, TcpListener},
     path::PathBuf,
@@ -190,6 +191,19 @@ struct OpenCircuitRequest {
 struct HistoryTarget {
     document_id: String,
     expected_revision: u64,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct TrackGeometryRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// One of `slices`, `vertices`, `polygons` or `instances`.
+    section: String,
+    /// Zero-based entry index within the section.
+    offset: u64,
+    /// Number of entries to return, from 1 to 256.
+    limit: u64,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -492,6 +506,225 @@ fn path_import_error(error: anyhow::Error, path: &std::path::Path) -> CallToolRe
         "glb_path": path,
         "max_glb_bytes": crate::object_import::MAX_PATH_GLB_BYTES,
     }))
+}
+
+const MAX_GEOMETRY_PAGE_ENTRIES: u64 = 256;
+const MAX_GEOMETRY_PAGE_BYTES: usize = 256 * 1024;
+const GEOMETRY_METADATA_RESERVE: usize = 4 * 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GeometrySection {
+    Slices,
+    Vertices,
+    Polygons,
+    Instances,
+}
+
+impl GeometrySection {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "slices" => Some(Self::Slices),
+            "vertices" => Some(Self::Vertices),
+            "polygons" => Some(Self::Polygons),
+            "instances" => Some(Self::Instances),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Slices => "slices",
+            Self::Vertices => "vertices",
+            Self::Polygons => "polygons",
+            Self::Instances => "instances",
+        }
+    }
+
+    fn total(self, snapshot: &TrackSnapshot) -> usize {
+        match self {
+            Self::Slices => snapshot.slices.len(),
+            Self::Vertices => snapshot.projection.vertices.len(),
+            Self::Polygons => snapshot.projection.polygons.len(),
+            Self::Instances => snapshot.projection.instances.len(),
+        }
+    }
+
+    fn complete(self, snapshot: &TrackSnapshot) -> bool {
+        let diagnostics = snapshot.projection.diagnostics;
+        match self {
+            Self::Slices => snapshot.slice_availability != SliceAvailability::Unavailable,
+            Self::Vertices => diagnostics.skipped_primitives == 0,
+            Self::Polygons => {
+                diagnostics.skipped_primitives == 0
+                    && diagnostics.omitted_corners == 0
+                    && diagnostics.omitted_uv_polygons == 0
+            }
+            Self::Instances => diagnostics.missing_instances == 0,
+        }
+    }
+}
+
+fn geometry_error(code: &str, message: impl Into<String>) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": code,
+        "message": message.into(),
+    }))
+}
+
+fn geometry_entry(section: GeometrySection, snapshot: &TrackSnapshot, index: usize) -> Value {
+    match section {
+        GeometrySection::Slices => {
+            let slice = &snapshot.slices[index];
+            let source = match slice.source {
+                SliceSource::Authored => "authored",
+                SliceSource::Native => "native",
+            };
+            json!({
+                "source": source,
+                "source_index": slice.source_index,
+                "crp_index": slice.crp_index,
+                "center": slice.center.to_array(),
+                "left_edge": slice.left_edge.to_array(),
+                "right_edge": slice.right_edge.to_array(),
+                "width": slice.width,
+                "elevation": slice.elevation,
+            })
+        }
+        GeometrySection::Vertices => {
+            let vertex = &snapshot.projection.vertices[index];
+            json!({
+                "mesh_id": vertex.mesh_id,
+                "vertex_id": vertex.vertex_id,
+                "position": vertex.position.to_array(),
+            })
+        }
+        GeometrySection::Polygons => {
+            let polygon = &snapshot.projection.polygons[index];
+            json!({
+                "mesh_id": polygon.mesh_id,
+                "polygon_id": polygon.polygon_id,
+                "vertex_ids": polygon.vertex_ids,
+                "uvs": polygon.uvs,
+                "material": polygon.material,
+                "primitive_id": polygon.primitive_index,
+                "visual": polygon.visual,
+                "collision": polygon.collision,
+            })
+        }
+        GeometrySection::Instances => {
+            let instance = &snapshot.projection.instances[index];
+            json!({
+                "object_id": instance.object_id,
+                "mesh_id": instance.mesh_id,
+                "transform": instance.transform.to_cols_array(),
+            })
+        }
+    }
+}
+
+fn geometry_diagnostics(section: GeometrySection, snapshot: &TrackSnapshot) -> Value {
+    let diagnostics = snapshot.projection.diagnostics;
+    let (slice_source, derived_edges, reason) = match snapshot.slice_availability {
+        SliceAvailability::Authored => ("authored", false, None),
+        SliceAvailability::Native => ("native", true, None),
+        SliceAvailability::Unavailable => (
+            "unavailable",
+            false,
+            Some("The track has no authored circuit route or native SimD slice table"),
+        ),
+    };
+    json!({
+        "slices": {
+            "source": slice_source,
+            "derived_edges": derived_edges,
+            "reason": reason,
+        },
+        "geometry": {
+            "complete": diagnostics.is_complete(),
+            "skipped_primitives": diagnostics.skipped_primitives,
+            "missing_instances": diagnostics.missing_instances,
+            "omitted_corners": diagnostics.omitted_corners,
+            "omitted_uv_polygons": diagnostics.omitted_uv_polygons,
+        },
+        "complete": section.complete(snapshot),
+    })
+}
+
+fn next_geometry_offset(offset: usize, page: usize, total: usize) -> Option<u64> {
+    let next = offset.checked_add(page)?;
+    if next >= total {
+        return None;
+    }
+    u64::try_from(next).ok()
+}
+
+struct GeometryPage<'a> {
+    document_id: &'a str,
+    track_id: &'a str,
+    revision: u64,
+    section: GeometrySection,
+    offset: u64,
+    limit: u64,
+    snapshot: &'a TrackSnapshot,
+}
+
+fn geometry_page(page: GeometryPage<'_>) -> Result<Value> {
+    let GeometryPage {
+        document_id,
+        track_id,
+        revision,
+        section,
+        offset,
+        limit,
+        snapshot,
+    } = page;
+    let total = section.total(snapshot);
+    let offset = usize::try_from(offset).context("Page offset is not addressable")?;
+    let limit = usize::try_from(limit).context("Page limit is not addressable")?;
+    let end = total.min(offset.saturating_add(limit));
+    let mut entries = Vec::new();
+    let mut entry_bytes = 0usize;
+    for index in offset..end {
+        let entry = geometry_entry(section, snapshot, index);
+        let size = serde_json::to_vec(&entry)
+            .context("Cannot size a geometry entry")?
+            .len();
+        if !entries.is_empty()
+            && entry_bytes.saturating_add(size)
+                > MAX_GEOMETRY_PAGE_BYTES - GEOMETRY_METADATA_RESERVE
+        {
+            break;
+        }
+        entry_bytes = entry_bytes.saturating_add(size);
+        entries.push(entry);
+    }
+    loop {
+        let response = json!({
+            "document_id": document_id,
+            "track_id": track_id,
+            "revision": revision,
+            "section": section.name(),
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "entries": entries,
+            "next_offset": next_geometry_offset(offset, entries.len(), total),
+            "max_limit": MAX_GEOMETRY_PAGE_ENTRIES,
+            "max_bytes": MAX_GEOMETRY_PAGE_BYTES,
+            "complete": section.complete(snapshot),
+            "diagnostics": geometry_diagnostics(section, snapshot),
+        });
+        let bytes = serde_json::to_vec(&response).context("Cannot size a geometry page")?;
+        if bytes.len() <= MAX_GEOMETRY_PAGE_BYTES {
+            return Ok(response);
+        }
+        if entries.len() <= 1 {
+            anyhow::bail!(
+                "Geometry entry exceeds the {MAX_GEOMETRY_PAGE_BYTES}-byte page limit; request a smaller section"
+            );
+        }
+        entries.pop();
+    }
 }
 
 fn inspection(document: &Document, prepared: &Prepared, bindings: &Bindings) -> serde_json::Value {
@@ -953,6 +1186,86 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "Read one bounded page of track slices, vertices, polygons or instances. Requires the active document ID and revision and does not change editor state."
+    )]
+    fn get_track_geometry(
+        &self,
+        Parameters(request): Parameters<TrackGeometryRequest>,
+    ) -> CallToolResult {
+        let Some(section) = GeometrySection::parse(&request.section) else {
+            return geometry_error(
+                "invalid_section",
+                "Use one of: slices, vertices, polygons, instances",
+            );
+        };
+        if request.limit == 0 {
+            return geometry_error("invalid_bounds", "limit must be at least 1");
+        }
+        if request.limit > MAX_GEOMETRY_PAGE_ENTRIES {
+            return geometry_error(
+                "limit_exceeded",
+                format!("limit must not exceed {MAX_GEOMETRY_PAGE_ENTRIES} entries per page"),
+            );
+        }
+        let active = self.document.lock().expect("editor state");
+        let Some(document) = active.as_ref() else {
+            return geometry_error("no_document", "Open a track first");
+        };
+        if let Err(error) = document.check_revision(&request.document_id, request.expected_revision)
+        {
+            return geometry_error("conflict", error.to_string());
+        }
+        let Some(document_id) = Document::context(Some(document)).document_id else {
+            return geometry_error("no_document", "Open a track first");
+        };
+        let track_id = document.track_id().to_owned();
+        let revision = document.revision();
+        let (geometry, circuit) = match document.geometry_read_snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return geometry_error("geometry_unavailable", format!("{error:#}"));
+            }
+        };
+        let objects: Vec<_> = document.objects().collect();
+        let snapshot = match track_geometry::project_track(circuit.as_deref(), &geometry, &objects)
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                return geometry_error("geometry_unavailable", format!("{error:#}"));
+            }
+        };
+        let total = section.total(&snapshot);
+        let total_u64 = match u64::try_from(total) {
+            Ok(total) => total,
+            Err(_) => {
+                return geometry_error("invalid_bounds", "The section total is not addressable");
+            }
+        };
+        if request.offset > total_u64 {
+            return geometry_error(
+                "invalid_bounds",
+                format!(
+                    "offset {} is outside the {total_u64} entries in {}",
+                    request.offset,
+                    section.name()
+                ),
+            );
+        }
+        match geometry_page(GeometryPage {
+            document_id: &document_id,
+            track_id: &track_id,
+            revision,
+            section,
+            offset: request.offset,
+            limit: request.limit,
+            snapshot: &snapshot,
+        }) {
+            Ok(page) => CallToolResult::structured(page),
+            Err(error) => geometry_error("page_too_large", format!("{error:#}")),
+        }
+    }
+
+    #[tool(
         description = "Undo the latest edit in the same history as the toolbar. Pass the current document ID and revision. An empty Undo stack succeeds with changed=false; a stale target returns conflict."
     )]
     async fn undo(
@@ -1394,6 +1707,7 @@ impl Drop for Endpoint {
 mod tests {
     use super::*;
     use std::{
+        collections::HashSet,
         io::{BufRead, BufReader, Read, Write},
         net::TcpStream,
         time::Duration,
@@ -2036,6 +2350,478 @@ mod tests {
                 "selected_camera": null
             }),
         );
+    }
+
+    fn geometry_document(root: &std::path::Path) -> Document {
+        const CAMERAS: &str = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nCamera one\n";
+        let mut document = Document::new(
+            root.to_owned(),
+            crate::document::track_fixture(),
+            CAMERAS.as_bytes().to_vec(),
+            &nfs_formats::scn::Scene::parse(CAMERAS).unwrap(),
+        )
+        .unwrap();
+        let mut material = vec![0; 76];
+        material[0..4].copy_from_slice(&1u32.to_le_bytes());
+        material[4..8].copy_from_slice(&4u32.to_le_bytes());
+        material[16..22].copy_from_slice(b"Opaque");
+        material[40..44].copy_from_slice(b"base");
+        let template = crate::crp_export::write_circuit(
+            vec![vec![crate::crp_export::NewPart::level(
+                nfs_formats::crp::tags::NAME,
+                b"Template\0".to_vec(),
+            )]],
+            vec![
+                crate::crp_export::NewPart::part(nfs_formats::crp::tags::MT, 0, 1, material),
+                crate::crp_export::NewPart::part(
+                    nfs_formats::crp::tags::SN,
+                    0,
+                    1,
+                    b"template.fsh\0".to_vec(),
+                ),
+            ],
+        )
+        .unwrap();
+        let mut circuit = crate::circuit::tests::oval();
+        circuit.id = "coastal".to_owned();
+        let slices = circuit.slices().unwrap();
+        assert!(slices.len() > 20);
+        let route_start = slices.len() / 3 + 1;
+        circuit.gameplay.start_position = Some(slices[route_start].center.to_array());
+        assert_eq!(circuit.gameplay.start_slice(&slices), route_start);
+        let geometry = crate::circuit::road_crp(
+            &template,
+            &slices,
+            &circuit.id,
+            &vec![1; slices.len()],
+            route_start,
+        )
+        .unwrap();
+        let marker = root.join(crate::circuit::marker(&circuit.id));
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, serde_json::to_vec(&circuit).unwrap()).unwrap();
+
+        let source = nfs_formats::refpack::maybe_decompress(&geometry).unwrap();
+        let crp = nfs_formats::crp::Crp::parse(&source).unwrap();
+        let articles = crp.articles(&source).unwrap();
+        let mut world = Vec::new();
+        let mut library = Vec::new();
+        let mut skipped = 0usize;
+        for (index, article) in articles.iter().enumerate() {
+            let article_geometry = crp.article_geometry(&source, article).unwrap();
+            let mut lod_numbers: Vec<u8> = article_geometry
+                .primitives
+                .iter()
+                .map(|primitive| primitive.lod)
+                .collect();
+            lod_numbers.sort_unstable();
+            lod_numbers.dedup();
+            let lods: Vec<_> = lod_numbers
+                .into_iter()
+                .map(|lod| {
+                    (
+                        lod,
+                        nfs_assets::mesh::article_parts(&article_geometry, lod, &mut skipped),
+                    )
+                })
+                .collect();
+            let decoded = nfs_assets::track::ArticleMeshes {
+                name: article_geometry.name.clone(),
+                lods,
+                transform: article_geometry
+                    .transform
+                    .map(|matrix| glam::Mat4::from_cols_array(&matrix))
+                    .unwrap_or(glam::Mat4::IDENTITY),
+                tag: article_geometry
+                    .base
+                    .as_ref()
+                    .map_or(0, |base| base.tag_u32()),
+                animation: None,
+                index,
+                collides: true,
+            };
+            if article_geometry
+                .base
+                .as_ref()
+                .is_some_and(|base| base.is_library())
+            {
+                library.push(decoded);
+            } else {
+                world.push(decoded);
+            }
+        }
+        let decoded = nfs_assets::track::TrackGeometry {
+            world,
+            library,
+            instances: Vec::new(),
+            skipped_primitives: skipped,
+        };
+        let mut objects = Vec::new();
+        crate::objects::read_crp(&crp, &source, &decoded, &mut objects).unwrap();
+        assert!(!objects.is_empty());
+        document.load_objects(objects, None, geometry);
+        document
+    }
+
+    fn geometry_request(
+        context: &Value,
+        section: &str,
+        offset: u64,
+        limit: u64,
+    ) -> serde_json::Value {
+        json!({
+            "document_id": context["document_id"],
+            "expected_revision": context["revision"],
+            "section": section,
+            "offset": offset,
+            "limit": limit,
+        })
+    }
+
+    #[test]
+    fn track_geometry_pages_every_section_in_order() {
+        let root = tempfile::tempdir().unwrap();
+        let document = geometry_document(root.path());
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let mut next_id = 3;
+        let mut known_vertices = HashSet::new();
+        let mut mesh_ids = HashSet::new();
+        for section in ["slices", "vertices", "polygons", "instances"] {
+            let mut offset = 0u64;
+            let mut expected_total = None;
+            let mut seen = HashSet::new();
+            loop {
+                let response = tool(
+                    next_id,
+                    "get_track_geometry",
+                    geometry_request(&context, section, offset, 2),
+                );
+                next_id += 1;
+                assert_ne!(response["isError"], true, "{response:#}");
+                let page = &response["structuredContent"];
+                assert_eq!(page["section"], section);
+                assert_eq!(page["offset"], offset);
+                assert_eq!(page["limit"], 2);
+                assert_eq!(page["max_limit"], 256);
+                assert_eq!(page["max_bytes"], 256 * 1024);
+                assert_eq!(page["revision"], 0);
+                let total = page["total"].as_u64().unwrap();
+                if let Some(expected) = expected_total {
+                    assert_eq!(total, expected);
+                } else {
+                    assert!(
+                        total > 2,
+                        "{section} has {total} entries and needs no second page"
+                    );
+                    expected_total = Some(total);
+                }
+                let entries = page["entries"].as_array().unwrap();
+                assert!(!entries.is_empty());
+                assert!(entries.len() <= 2);
+                assert_eq!(page["complete"], true, "{page:#}");
+                assert_eq!(page["diagnostics"]["slices"]["source"], "authored");
+                assert!(serde_json::to_vec(page).unwrap().len() <= 256 * 1024);
+                for entry in entries {
+                    let key = match section {
+                        "slices" => {
+                            assert_eq!(entry["source"], "authored");
+                            assert_eq!(entry["source_index"], seen.len());
+                            let center = entry["center"].as_array().unwrap();
+                            assert_eq!(center.len(), 3);
+                            assert_eq!(entry["elevation"], center[1]);
+                            assert!(entry["width"].as_f64().unwrap() > 0.0);
+                            let source_index = entry["source_index"].as_u64().unwrap();
+                            let crp_index = entry["crp_index"].as_u64().unwrap();
+                            assert!(crp_index < total);
+                            (source_index, crp_index)
+                        }
+                        "vertices" => {
+                            let mesh_id = entry["mesh_id"].as_u64().unwrap();
+                            let vertex_id = entry["vertex_id"].as_u64().unwrap();
+                            assert_eq!(entry["position"].as_array().unwrap().len(), 3);
+                            mesh_ids.insert(mesh_id);
+                            known_vertices.insert((mesh_id, vertex_id));
+                            (mesh_id, vertex_id)
+                        }
+                        "polygons" => {
+                            let mesh_id = entry["mesh_id"].as_u64().unwrap();
+                            let polygon_vertices = entry["vertex_ids"].as_array().unwrap();
+                            assert!([3, 4].contains(&polygon_vertices.len()));
+                            for vertex_id in polygon_vertices {
+                                assert!(
+                                    known_vertices
+                                        .contains(&(mesh_id, vertex_id.as_u64().unwrap())),
+                                    "polygon references a vertex from another page"
+                                );
+                            }
+                            (mesh_id, entry["polygon_id"].as_u64().unwrap())
+                        }
+                        "instances" => {
+                            assert_eq!(entry["transform"].as_array().unwrap().len(), 16);
+                            assert!(mesh_ids.contains(&entry["mesh_id"].as_u64().unwrap()));
+                            (entry["object_id"].as_u64().unwrap(), 0)
+                        }
+                        _ => unreachable!(),
+                    };
+                    assert!(seen.insert(key), "duplicate {section} identity {key:?}");
+                }
+                match page["next_offset"].as_u64() {
+                    Some(next) => {
+                        assert!(next > offset);
+                        offset = next;
+                    }
+                    None => break,
+                }
+            }
+            assert_eq!(seen.len() as u64, expected_total.unwrap());
+        }
+    }
+
+    #[test]
+    fn track_geometry_reports_native_derived_and_unavailable_slices() {
+        let root = tempfile::tempdir().unwrap();
+        let document = geometry_document(root.path());
+        std::fs::remove_file(root.path().join(crate::circuit::marker("coastal"))).unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let native = tool(
+            3,
+            "get_track_geometry",
+            geometry_request(&context, "slices", 0, 1),
+        );
+        assert_ne!(native["isError"], true, "{native:#}");
+        let native = &native["structuredContent"];
+        assert_eq!(native["diagnostics"]["slices"]["source"], "native");
+        assert_eq!(native["diagnostics"]["slices"]["derived_edges"], true);
+        assert_eq!(native["complete"], true);
+        assert_eq!(native["entries"][0]["source"], "native");
+
+        {
+            let mut active = shared.lock().expect("editor state");
+            let document = active.as_mut().unwrap();
+            document.load_objects(Vec::new(), None, crate::document::tests::minimal_crp());
+        }
+        let unavailable = tool(
+            4,
+            "get_track_geometry",
+            geometry_request(&context, "slices", 0, 1),
+        );
+        assert_ne!(unavailable["isError"], true, "{unavailable:#}");
+        let unavailable = &unavailable["structuredContent"];
+        assert_eq!(unavailable["total"], 0);
+        assert_eq!(unavailable["complete"], false);
+        assert_eq!(
+            unavailable["diagnostics"]["slices"]["source"],
+            "unavailable"
+        );
+        assert!(
+            unavailable["diagnostics"]["slices"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("SimD")
+        );
+    }
+
+    #[test]
+    fn track_geometry_rejects_invalid_bounds_and_stale_pages() {
+        let root = tempfile::tempdir().unwrap();
+        let document = geometry_document(root.path());
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let first = tool(
+            3,
+            "get_track_geometry",
+            geometry_request(&context, "vertices", 0, 2),
+        );
+        assert_ne!(first["isError"], true, "{first:#}");
+        let first = &first["structuredContent"];
+        let total = first["total"].as_u64().unwrap();
+        assert_eq!(first["next_offset"], 2);
+
+        for (id, request, code) in [
+            (
+                4,
+                geometry_request(&context, "vertices", 0, 0),
+                "invalid_bounds",
+            ),
+            (
+                5,
+                geometry_request(&context, "vertices", 0, 257),
+                "limit_exceeded",
+            ),
+            (
+                6,
+                geometry_request(&context, "vertices", total + 1, 2),
+                "invalid_bounds",
+            ),
+            (
+                7,
+                geometry_request(&context, "edges", 0, 2),
+                "invalid_section",
+            ),
+        ] {
+            let response = tool(id, "get_track_geometry", request);
+            assert_eq!(response["isError"], true, "{response:#}");
+            assert_eq!(response["structuredContent"]["code"], code, "{response:#}");
+        }
+        let out_of_range = tool(
+            8,
+            "get_track_geometry",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 99,
+                "section": "vertices",
+                "offset": 0,
+                "limit": 2,
+            }),
+        );
+        assert_eq!(out_of_range["structuredContent"]["code"], "conflict");
+
+        let empty = tool(
+            9,
+            "get_track_geometry",
+            geometry_request(&context, "vertices", total, 2),
+        );
+        assert_ne!(empty["isError"], true, "{empty:#}");
+        assert_eq!(empty["structuredContent"]["entries"], serde_json::json!([]));
+        assert_eq!(empty["structuredContent"]["next_offset"], Value::Null);
+
+        let moved = tool(
+            10,
+            "move_object",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": context["revision"],
+                "object_id": 0,
+                "position": [4.0, 5.0, 6.0],
+            }),
+        );
+        assert_ne!(moved["isError"], true, "{moved:#}");
+        assert_eq!(moved["structuredContent"]["revision"], 1);
+
+        let stale = tool(
+            11,
+            "get_track_geometry",
+            geometry_request(&context, "vertices", 2, 2),
+        );
+        assert_eq!(stale["structuredContent"]["code"], "conflict", "{stale:#}");
+        let resumed = tool(
+            12,
+            "get_track_geometry",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 1,
+                "section": "vertices",
+                "offset": 2,
+                "limit": 2,
+            }),
+        );
+        assert_ne!(resumed["isError"], true, "{resumed:#}");
+        assert_eq!(resumed["structuredContent"]["revision"], 1);
+        assert_eq!(resumed["structuredContent"]["offset"], 2);
+
+        let tools = EditorTools {
+            document: Default::default(),
+            pending_open: Default::default(),
+            pending_history: Default::default(),
+            ui: Default::default(),
+            tool_router: EditorTools::tool_router(),
+        };
+        let no_document = tools.get_track_geometry(Parameters(TrackGeometryRequest {
+            document_id: "missing".into(),
+            expected_revision: 0,
+            section: "slices".into(),
+            offset: 0,
+            limit: 1,
+        }));
+        assert_eq!(
+            no_document.structured_content.unwrap()["code"],
+            "no_document"
+        );
+    }
+
+    #[test]
+    fn track_geometry_reads_preserve_editor_state() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = geometry_document(root.path());
+        document.select(0);
+        document.set_objects_mode(true);
+        document.selected_object_id = Some(0);
+        document
+            .edit_object(0, ObjectEdit::Move([7.0, 8.0, 9.0]))
+            .unwrap();
+        assert!(document.has_unsaved_changes());
+        assert!(document.can_undo());
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let capture = || {
+            let active = shared.lock().expect("editor state");
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.has_unsaved_changes(),
+                document.can_undo(),
+                document.can_redo(),
+                document.selected,
+                document.selected_object_id,
+                document.object(0).map(|object| object.transform),
+            )
+        };
+        let before = capture();
+        for (index, section) in ["slices", "vertices", "polygons", "instances"]
+            .into_iter()
+            .enumerate()
+        {
+            let response = tool(
+                3 + index as u32,
+                "get_track_geometry",
+                geometry_request(&context, section, 0, 5),
+            );
+            assert_ne!(response["isError"], true, "{section}: {response:#}");
+            assert_eq!(response["structuredContent"]["revision"], 1);
+        }
+        assert_eq!(capture(), before);
     }
 
     fn run_history_requests(

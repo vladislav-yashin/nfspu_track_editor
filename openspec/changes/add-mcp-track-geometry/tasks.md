@@ -7,7 +7,7 @@
 
 ## 2. MCP pages
 
-- [ ] 2.1 Expose bounded pages and test complete traversal, invalid bounds, edits between pages and read-only state.
+- [x] 2.1 Expose bounded pages and test complete traversal, invalid bounds, edits between pages and read-only state.
 - [ ] 2.2 Document coordinate spaces, IDs and limits in the README and replay the example against a fixture.
 
 ## 3. Integration

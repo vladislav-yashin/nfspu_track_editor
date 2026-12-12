@@ -299,6 +299,15 @@ impl Document {
         self.track_geometry = track_geometry;
     }
 
+    /// Effective geometry bytes and the authored route for a read-only
+    /// projection. Pending gameplay and object edits are included without
+    /// touching the document state.
+    pub(crate) fn geometry_read_snapshot(
+        &self,
+    ) -> Result<(Vec<u8>, Option<Arc<crate::circuit::Circuit>>)> {
+        Ok((self.gameplay_geometry_bytes()?, self.generated_circuit()?))
+    }
+
     pub fn load_assets(&mut self, assets: Vec<LibraryAsset>) {
         self.assets = assets;
     }

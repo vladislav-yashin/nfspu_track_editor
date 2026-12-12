@@ -19,9 +19,10 @@ use glam::{Mat4, Vec3};
 use nfs_formats::{
     bytes::read_f32,
     crp::{
-        Article, ArticleGeometry, Crp, NO_SLOT, Primitive, PrimitiveRecord, prim_type, stream_kind,
-        tags,
+        Article, ArticleGeometry, BundleKind, Crp, NO_SLOT, Primitive, PrimitiveRecord, prim_type,
+        stream_kind, tags,
     },
+    refpack::maybe_decompress,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -315,6 +316,112 @@ pub(crate) struct GeometryProjection {
     pub diagnostics: ProjectionDiagnostics,
 }
 
+/// Where the slice table in a [`TrackSnapshot`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SliceAvailability {
+    /// Route order from a generated circuit.
+    Authored,
+    /// Native `SimD` order with edges derived from the side widths.
+    Native,
+    /// Neither an authored route nor a native slice table is present.
+    Unavailable,
+}
+
+/// Every effective geometry section from one document revision.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TrackSnapshot {
+    pub slices: Vec<SliceProjection>,
+    pub slice_availability: SliceAvailability,
+    pub projection: GeometryProjection,
+}
+
+/// Projects the effective slices, meshes and object placements from one
+/// snapshot. Generated circuits keep their route order; installed tracks use
+/// the native table. Missing native slices are reported as unavailable rather
+/// than confused with an empty track.
+pub(crate) fn project_track<'a>(
+    route: Option<&Circuit>,
+    geometry: &[u8],
+    objects: &'a [&'a Object],
+) -> Result<TrackSnapshot> {
+    let source = if geometry.is_empty() {
+        None
+    } else {
+        Some(maybe_decompress(geometry).context("Cannot decompress track geometry")?)
+    };
+    let (slices, slice_availability) = match route {
+        Some(route) => {
+            let slices = route.slices()?;
+            let start = route.gameplay.start_slice(&slices);
+            (project_authored(route, start)?, SliceAvailability::Authored)
+        }
+        None => match source.as_deref() {
+            None => (Vec::new(), SliceAvailability::Unavailable),
+            Some(data) => {
+                let crp = Crp::parse(data).context("Cannot parse track geometry")?;
+                if crp.level.iter().any(|entry| entry.is_level(b"SimD")) {
+                    (project_native(&crp, data)?, SliceAvailability::Native)
+                } else {
+                    (Vec::new(), SliceAvailability::Unavailable)
+                }
+            }
+        },
+    };
+    let projection = match source.as_deref() {
+        Some(data) => project_source_geometry(data, objects)?,
+        None => project_geometry(&[], objects.iter().copied())?,
+    };
+    Ok(TrackSnapshot {
+        slices,
+        slice_availability,
+        projection,
+    })
+}
+
+fn project_source_geometry<'a>(
+    data: &[u8],
+    objects: &'a [&'a Object],
+) -> Result<GeometryProjection> {
+    let crp = Crp::parse(data).context("Cannot parse track geometry")?;
+    let articles = crp.articles(data).context("Cannot list track articles")?;
+    let mut geometries = Vec::with_capacity(articles.len());
+    let mut vertex_parts = Vec::with_capacity(articles.len());
+    let mut metadata = Vec::with_capacity(articles.len());
+    for (article_index, article) in articles.iter().enumerate() {
+        let geometry = crp
+            .article_geometry(data, article)
+            .context("Cannot decode a track article")?;
+        let parts = article_vertex_parts(&crp, data, article)?;
+        let source = if geometry.base.as_ref().is_some_and(|base| base.is_library()) {
+            MeshSource::Library
+        } else {
+            MeshSource::World
+        };
+        let collides = !matches!(
+            crp.bundle_of(data, article)
+                .context("Cannot classify a track article")?,
+            BundleKind::Anim | BundleKind::MidGround
+        );
+        geometries.push(geometry);
+        vertex_parts.push(parts);
+        metadata.push((source, article_index, collides));
+    }
+    let sources: Vec<_> = metadata
+        .iter()
+        .enumerate()
+        .map(
+            |(index, &(source, article_index, collides))| SourceArticle {
+                source,
+                article_index,
+                collides,
+                geometry: &geometries[index],
+                vertex_parts: &vertex_parts[index],
+            },
+        )
+        .collect();
+    project_geometry(&sources, objects.iter().copied())
+}
+
 /// Projects the effective source meshes and every committed object placement.
 ///
 /// Mesh IDs follow the source order: world articles first, then library
@@ -323,9 +430,9 @@ pub(crate) struct GeometryProjection {
 /// meshes are stored once and referenced by every placed instance. Repeated
 /// library tags resolve to the first article that actually carries polygons,
 /// mirroring [`crate::import::drawable_articles`].
-pub(crate) fn project_geometry(
+pub(crate) fn project_geometry<'a>(
     articles: &[SourceArticle<'_>],
-    objects: &[Object],
+    objects: impl IntoIterator<Item = &'a Object>,
 ) -> Result<GeometryProjection> {
     let mut meshes = Vec::with_capacity(articles.len());
     let mut vertices = Vec::new();
@@ -366,7 +473,7 @@ pub(crate) fn project_geometry(
         }
     }
     let mut instances = Vec::new();
-    for object in objects.iter().filter(|object| !object.deleted) {
+    for object in objects.into_iter().filter(|object| !object.deleted) {
         let mesh_id = match object.source {
             MeshKey::Crp(article_index) => world_meshes.get(&article_index).copied(),
             MeshKey::Scn(tag) => library_meshes.get(&tag).copied(),
