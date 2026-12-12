@@ -17,6 +17,24 @@ pub struct PendingWrite {
     pub bytes: Vec<u8>,
 }
 
+/// A save journal that still needs the recovery writer.
+#[derive(Debug)]
+pub struct RecoveryPending {
+    pub journal: PathBuf,
+}
+
+impl std::fmt::Display for RecoveryPending {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "A previous save of this track was interrupted. Open it in the desktop editor to restore the previous files before retrying: {}",
+            self.journal.display()
+        )
+    }
+}
+
+impl std::error::Error for RecoveryPending {}
+
 #[derive(Deserialize, Serialize)]
 struct Journal {
     version: u32,
@@ -209,6 +227,46 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("Cannot write {}", path.display()))?;
     file.sync_all()
         .with_context(|| format!("Cannot flush {}", path.display()))
+}
+
+/// Reports a save journal without restoring it or removing any staging data.
+pub fn pending_recovery(track_dir: &Path) -> Result<Option<RecoveryPending>> {
+    let track_dir = track_dir
+        .canonicalize()
+        .with_context(|| format!("Cannot open {}", track_dir.display()))?;
+    let mut journals = Vec::new();
+    for entry in
+        fs::read_dir(&track_dir).with_context(|| format!("Cannot list {}", track_dir.display()))?
+    {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir()
+            || !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(STAGING_PREFIX)
+        {
+            continue;
+        }
+        let journal = entry.path().join(JOURNAL_NAME);
+        if inspect_journal(&journal)? {
+            journals.push(journal);
+        }
+    }
+    journals.sort();
+    Ok(journals
+        .into_iter()
+        .next()
+        .map(|journal| RecoveryPending { journal }))
+}
+
+/// A missing journal is absent; any other inspection failure must surface so the
+/// probe cannot silently treat an unreadable journal as a safe state.
+fn inspect_journal(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Cannot inspect {}", path.display())),
+    }
 }
 
 pub fn recover(installation: &Path, track_dir: &Path) -> Result<bool> {
@@ -424,5 +482,21 @@ mod tests {
         fs::create_dir_all(&staging).unwrap();
         assert!(!recover(root.path(), &track).unwrap());
         assert!(!staging.exists());
+    }
+
+    #[test]
+    fn probing_ignores_staging_without_a_journal_and_removes_nothing() {
+        let root = setup();
+        let track = root.path().join("GameData/Track");
+        let staging = track.join(format!("{STAGING_PREFIX}test"));
+        fs::create_dir_all(&staging).unwrap();
+        assert!(pending_recovery(&track).unwrap().is_none());
+        assert!(staging.exists());
+    }
+
+    #[test]
+    fn probing_surfaces_inspection_errors_instead_of_treating_them_as_absence() {
+        let error = inspect_journal(Path::new("unreadable\0journal.json")).unwrap_err();
+        assert!(format!("{error:#}").contains("Cannot inspect"), "{error:#}");
     }
 }
