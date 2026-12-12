@@ -14,9 +14,16 @@
 //! positions and omitted otherwise, matching the private writer's no-fabricated-
 //! attributes rule.
 //!
+//! `edit_uv` rewrites corner UVs in the decoded mesh's corner order. Position
+//! and normal indices are never rebuilt; when a changed corner shares its UV
+//! index with another corner, the UV stream gains a new entry for the changed
+//! corner so every other corner keeps its value. Absolute values are stored
+//! unchanged, including coordinates outside `[0, 1]` that tile a repeating
+//! material.
+//!
 //! Only placed visual library articles are addressable, through the same
-//! revision-scoped snapshot as `mesh_edit`. The module is the resolution and
-//! partition layer: corner UV edits, viewport binding refresh, object texture
+//! revision-scoped snapshot as `mesh_edit`. The module is the resolution,
+//! partition and UV-edit layer: viewport binding refresh, object texture
 //! discovery, MCP tools and staging build on it later.
 
 use crate::{
@@ -47,6 +54,9 @@ const MAX_PRIMITIVE_CORNERS: usize = 4_096;
 /// Material slots are addressed by a `u16`, so the table can hold this many
 /// records before `crp_export` cannot allocate another index.
 const MAX_MATERIAL_SLOTS: usize = u16::MAX as usize + 1;
+/// Largest number of corner UV changes accepted in one batch, matching the
+/// mesh edit operation bound.
+pub const MAX_UV_EDITS: usize = crate::mesh_edit::MAX_MESH_OPERATIONS;
 const CORNERS_PER_POLYGON: usize = 3;
 /// Byte range of the texture FourCC inside a `mt` record.
 const TEXTURE_START: usize = 40;
@@ -67,6 +77,8 @@ pub struct SurfaceError {
     pub mesh_id: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub polygon_id: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corner: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub article_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -93,6 +105,7 @@ impl SurfaceError {
             object_id: None,
             mesh_id: None,
             polygon_id: None,
+            corner: None,
             article_index: None,
             primitive_index: None,
             material: None,
@@ -293,6 +306,36 @@ pub struct SurfaceAssignment {
     pub changed_faces: usize,
     pub runs: Vec<SurfaceRun>,
     pub material_copies: Vec<SurfaceMaterialCopy>,
+    #[serde(skip)]
+    pub mesh: Option<DecodedMesh>,
+    #[serde(skip)]
+    pub geometry: Option<ArticleGeometry>,
+}
+
+/// One absolute UV0 update for an ordered polygon corner.
+///
+/// The address follows the decoded mesh: `polygon_id` is the inspected polygon
+/// ID and `corner` is its ordered corner index 0 through 2. Values outside
+/// `[0, 1]` are kept, so a repeating material keeps its tiling coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct UvEdit {
+    pub polygon_id: usize,
+    pub corner: usize,
+    pub uv: [f32; 2],
+}
+
+/// Result of one corner UV batch.
+///
+/// `mesh` and `geometry` are absent for a no-op, so an unchanged request never
+/// runs article decoding or budget checks. A changed corner that shared its UV
+/// index receives a new entry in the primitive UV stream; other corners keep
+/// their index and value.
+#[derive(Debug, Serialize)]
+pub struct SurfaceUvEdit {
+    pub object_id: usize,
+    pub mesh_id: usize,
+    pub changed: bool,
+    pub changed_corners: usize,
     #[serde(skip)]
     pub mesh: Option<DecodedMesh>,
     #[serde(skip)]
@@ -1048,6 +1091,573 @@ fn material_entry<'a>(source: &'a SurfaceSource<'_>, slot: u16) -> Option<&'a Cr
         .iter()
         .filter(|entry| entry.is_part(tags::MT))
         .nth(usize::from(slot))
+}
+
+/// Rewrites corner UVs of one placement.
+///
+/// Edits are validated against the decoded mesh before any article geometry is
+/// decoded: the corner order is the inspected polygon order (primitive order,
+/// then triangle order inside each primitive), a repeated or missing corner is
+/// rejected, and every requested value must be finite. Absolute values are
+/// stored unchanged, including coordinates outside `[0, 1]`.
+///
+/// Only the UV streams change. A changed corner that shares its UV index with
+/// another corner gets a new entry in the primitive's UV array, so every other
+/// corner keeps its value; a corner with an exclusive index is updated in
+/// place. Positions, normals, colours, flags and material slots are copied
+/// through, and the final UV count is checked against the per-primitive import
+/// limit before any output is built.
+pub fn edit_uv(
+    source: &SurfaceSource<'_>,
+    placement: &PlacementMesh,
+    mesh_id: usize,
+    edits: &[UvEdit],
+) -> Result<SurfaceUvEdit> {
+    let mesh = single_mesh(placement)?;
+    if mesh_id != mesh.mesh_id {
+        return Err(SurfaceError {
+            mesh_id: Some(mesh_id),
+            ..SurfaceError::for_mesh(
+                "invalid_reference",
+                placement,
+                mesh,
+                "mesh_id",
+                format!(
+                    "Object {} has no mesh {mesh_id}; its only decoded mesh is {}",
+                    placement.object_id, mesh.mesh_id
+                ),
+            )
+        }
+        .into());
+    }
+    if edits.len() > MAX_UV_EDITS {
+        return Err(SurfaceError::for_limit(
+            placement,
+            mesh,
+            0,
+            "edits",
+            MAX_UV_EDITS,
+            edits.len(),
+        )
+        .into());
+    }
+    validate_uv_edits(placement, mesh, edits)?;
+    let changing: Vec<&UvEdit> = edits
+        .iter()
+        .filter(|edit| {
+            !mesh.polygons[edit.polygon_id]
+                .uvs
+                .as_ref()
+                .is_some_and(|uvs| uvs[edit.corner] == edit.uv)
+        })
+        .collect();
+    if changing.is_empty() {
+        return Ok(SurfaceUvEdit {
+            object_id: placement.object_id,
+            mesh_id: mesh.mesh_id,
+            changed: false,
+            changed_corners: 0,
+            mesh: None,
+            geometry: None,
+        });
+    }
+    if let Some((reason, primitive_index)) = mesh.write_blocker() {
+        return Err(SurfaceError {
+            primitive_index,
+            ..SurfaceError::for_mesh(
+                "unsupported_layout",
+                placement,
+                mesh,
+                reason,
+                "Corner UV edits need per-corner UVs on every polygon in the placement",
+            )
+        }
+        .into());
+    }
+
+    let article = article_geometry(source, placement, mesh)?;
+    let addresses = uv_corner_addresses(placement, mesh, &article)?;
+    let mut changes = BTreeMap::<usize, BTreeMap<usize, [f32; 2]>>::new();
+    for edit in &changing {
+        let primitive_index = mesh.polygons[edit.polygon_id].primitive_index;
+        let source_corner = addresses[edit.polygon_id][edit.corner];
+        changes
+            .entry(primitive_index)
+            .or_default()
+            .insert(source_corner, edit.uv);
+    }
+    let plans = plan_uv_primitives(placement, mesh, &article, &changes)?;
+    check_uv_budgets(source, placement, mesh, &article, &plans)?;
+    let geometry = build_uv_geometry(&article, &plans)?;
+
+    let mut updated = mesh.clone();
+    for edit in &changing {
+        let uvs = updated.polygons[edit.polygon_id]
+            .uvs
+            .as_mut()
+            .expect("the write blocker checked every polygon");
+        uvs[edit.corner] = edit.uv;
+    }
+    Ok(SurfaceUvEdit {
+        object_id: placement.object_id,
+        mesh_id: mesh.mesh_id,
+        changed: true,
+        changed_corners: changing.len(),
+        mesh: Some(updated),
+        geometry: Some(geometry),
+    })
+}
+
+fn validate_uv_edits(
+    placement: &PlacementMesh,
+    mesh: &DecodedMesh,
+    edits: &[UvEdit],
+) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for edit in edits {
+        if edit.corner >= CORNERS_PER_POLYGON {
+            return Err(SurfaceError {
+                corner: Some(edit.corner),
+                ..SurfaceError::for_polygon(
+                    "invalid_reference",
+                    placement,
+                    mesh,
+                    edit.polygon_id,
+                    "corner_id",
+                    format!(
+                        "Corner {} of polygon {} is outside the ordered range 0 through {}",
+                        edit.corner,
+                        edit.polygon_id,
+                        CORNERS_PER_POLYGON - 1
+                    ),
+                )
+            }
+            .into());
+        }
+        if mesh.polygons.get(edit.polygon_id).is_none() {
+            return Err(SurfaceError {
+                corner: Some(edit.corner),
+                ..SurfaceError::for_polygon(
+                    "invalid_reference",
+                    placement,
+                    mesh,
+                    edit.polygon_id,
+                    "polygon_id",
+                    format!(
+                        "Polygon {} is outside the {} polygons of mesh {}",
+                        edit.polygon_id,
+                        mesh.polygons.len(),
+                        mesh.mesh_id
+                    ),
+                )
+            }
+            .into());
+        }
+        if !seen.insert((edit.polygon_id, edit.corner)) {
+            return Err(SurfaceError {
+                corner: Some(edit.corner),
+                ..SurfaceError::for_polygon(
+                    "duplicate_corner",
+                    placement,
+                    mesh,
+                    edit.polygon_id,
+                    "corner_id",
+                    format!(
+                        "Corner {} of polygon {} appears more than once in the batch",
+                        edit.corner, edit.polygon_id
+                    ),
+                )
+            }
+            .into());
+        }
+        if !edit.uv.iter().all(|value| value.is_finite()) {
+            return Err(SurfaceError {
+                corner: Some(edit.corner),
+                ..SurfaceError::for_polygon(
+                    "invalid_uv",
+                    placement,
+                    mesh,
+                    edit.polygon_id,
+                    "value",
+                    format!(
+                        "Corner {} of polygon {} needs a finite UV0 pair, found {:?}",
+                        edit.corner, edit.polygon_id, edit.uv
+                    ),
+                )
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Maps every decoded polygon corner to its source corner.
+///
+/// The decoded mesh is built primitive by primitive and triangle by triangle,
+/// so walking the polygons in order while advancing one cursor per primitive
+/// reproduces the inspected corner sequence. Positions and UV values must
+/// match the decoded snapshot; a mismatch means the address map is stale and
+/// no edit is allowed.
+fn uv_corner_addresses(
+    placement: &PlacementMesh,
+    mesh: &DecodedMesh,
+    article: &ArticleGeometry,
+) -> Result<Vec<[usize; CORNERS_PER_POLYGON]>> {
+    let mut counts = vec![0usize; article.primitives.len()];
+    for polygon in &mesh.polygons {
+        let Some(count) = counts.get_mut(polygon.primitive_index) else {
+            return Err(SurfaceError::for_polygon(
+                "unsupported_layout",
+                placement,
+                mesh,
+                polygon.polygon_id,
+                "primitive_runs",
+                format!(
+                    "Polygon {} references source primitive {}, outside the {} primitive records",
+                    polygon.polygon_id,
+                    polygon.primitive_index,
+                    article.primitives.len()
+                ),
+            )
+            .into());
+        };
+        *count += 1;
+    }
+    for (index, primitive) in article.primitives.iter().enumerate() {
+        let corners = stream_corners(primitive).map_err(|reason| SurfaceError {
+            primitive_index: Some(index),
+            ..SurfaceError::for_mesh(
+                "unsupported_layout",
+                placement,
+                mesh,
+                reason,
+                format!("Source primitive {index} is not an editable indexed triangle list"),
+            )
+        })?;
+        if corners / CORNERS_PER_POLYGON != counts[index] {
+            return Err(SurfaceError {
+                primitive_index: Some(index),
+                ..SurfaceError::for_mesh(
+                    "unsupported_layout",
+                    placement,
+                    mesh,
+                    "primitive_runs",
+                    format!(
+                        "Source primitive {index} has {} triangles, but the decoded mesh addresses {}",
+                        corners / CORNERS_PER_POLYGON,
+                        counts[index]
+                    ),
+                )
+            }
+            .into());
+        }
+    }
+
+    let mut cursors = vec![0usize; article.primitives.len()];
+    let mut addresses = Vec::with_capacity(mesh.polygons.len());
+    for polygon in &mesh.polygons {
+        let primitive = &article.primitives[polygon.primitive_index];
+        let triangle = cursors[polygon.primitive_index];
+        let uvs = polygon.uvs.as_ref().ok_or_else(|| {
+            SurfaceError::for_polygon(
+                "unsupported_layout",
+                placement,
+                mesh,
+                polygon.polygon_id,
+                "no_uvs",
+                "A decoded polygon lost its corner UVs before the edit",
+            )
+        })?;
+        let mut corners = [0usize; CORNERS_PER_POLYGON];
+        for corner in 0..CORNERS_PER_POLYGON {
+            let source_corner = triangle * CORNERS_PER_POLYGON + corner;
+            let source_vertex = corner_vertex(primitive, source_corner);
+            let Some(decoded) = mesh.vertices.get(polygon.vertex_ids[corner]) else {
+                return Err(SurfaceError::for_polygon(
+                    "unsupported_layout",
+                    placement,
+                    mesh,
+                    polygon.polygon_id,
+                    "vertex_id",
+                    format!(
+                        "Polygon {} references vertex {}, outside the decoded position list",
+                        polygon.polygon_id, polygon.vertex_ids[corner]
+                    ),
+                )
+                .into());
+            };
+            if Vec3::from_array(primitive.positions[source_vertex]) != decoded.position {
+                return Err(SurfaceError {
+                    primitive_index: Some(polygon.primitive_index),
+                    ..SurfaceError::for_polygon(
+                        "unsupported_layout",
+                        placement,
+                        mesh,
+                        polygon.polygon_id,
+                        "primitive_runs",
+                        format!(
+                            "Decoded polygon {} does not match triangle {triangle} of source primitive {}",
+                            polygon.polygon_id, polygon.primitive_index
+                        ),
+                    )
+                }
+                .into());
+            }
+            let Some((uv, _)) = corner_uv(primitive, source_corner) else {
+                return Err(SurfaceError::for_polygon(
+                    "unsupported_layout",
+                    placement,
+                    mesh,
+                    polygon.polygon_id,
+                    "no_uvs",
+                    "A source corner lost its UV before the edit",
+                )
+                .into());
+            };
+            if uv.map(f32::to_bits) != uvs[corner].map(f32::to_bits) {
+                return Err(SurfaceError {
+                    primitive_index: Some(polygon.primitive_index),
+                    ..SurfaceError::for_polygon(
+                        "unsupported_layout",
+                        placement,
+                        mesh,
+                        polygon.polygon_id,
+                        "corner_uvs",
+                        format!(
+                            "Decoded corner {corner} of polygon {} does not match source corner {source_corner}",
+                            polygon.polygon_id
+                        ),
+                    )
+                }
+                .into());
+            }
+            corners[corner] = source_corner;
+        }
+        addresses.push(corners);
+        cursors[polygon.primitive_index] += 1;
+    }
+    for (index, &cursor) in cursors.iter().enumerate() {
+        if cursor != counts[index] {
+            return Err(SurfaceError {
+                primitive_index: Some(index),
+                ..SurfaceError::for_mesh(
+                    "unsupported_layout",
+                    placement,
+                    mesh,
+                    "primitive_runs",
+                    format!(
+                        "Source primitive {index} contributed {cursor} of {} triangles to the decoded mesh",
+                        counts[index]
+                    ),
+                )
+            }
+            .into());
+        }
+    }
+    Ok(addresses)
+}
+
+/// One primitive's UV stream after applying the requested corner changes.
+///
+/// Index vectors stay in `usize` until the budget checks have passed; only
+/// then are they narrowed to the writer's `u8` addressing.
+struct PrimitiveUvPlan {
+    first_polygon: usize,
+    corners: usize,
+    vertices: usize,
+    uvs: Vec<[f32; 2]>,
+    uv_indices: Vec<usize>,
+    vertex_indices: Vec<usize>,
+}
+
+fn plan_uv_primitives(
+    placement: &PlacementMesh,
+    mesh: &DecodedMesh,
+    article: &ArticleGeometry,
+    changes: &BTreeMap<usize, BTreeMap<usize, [f32; 2]>>,
+) -> Result<Vec<PrimitiveUvPlan>> {
+    let mut first_polygons = vec![None; article.primitives.len()];
+    for polygon in &mesh.polygons {
+        if first_polygons[polygon.primitive_index].is_none() {
+            first_polygons[polygon.primitive_index] = Some(polygon.polygon_id);
+        }
+    }
+    let mut plans = Vec::with_capacity(article.primitives.len());
+    for (primitive_index, primitive) in article.primitives.iter().enumerate() {
+        let corners = stream_corners(primitive).map_err(|reason| SurfaceError {
+            primitive_index: Some(primitive_index),
+            ..SurfaceError::for_mesh(
+                "unsupported_layout",
+                placement,
+                mesh,
+                reason,
+                format!(
+                    "Source primitive {primitive_index} is not an editable indexed triangle list"
+                ),
+            )
+        })?;
+        let mut uvs = primitive.uvs.clone();
+        let mut uv_indices: Vec<usize> = if primitive.uv_indices.is_empty() {
+            (0..corners).collect()
+        } else {
+            primitive
+                .uv_indices
+                .iter()
+                .map(|&index| usize::from(index))
+                .collect()
+        };
+        if let Some(changes) = changes.get(&primitive_index) {
+            for (&corner, &uv) in changes {
+                let current = uv_indices[corner];
+                let shared = uv_indices
+                    .iter()
+                    .enumerate()
+                    .any(|(other, &index)| other != corner && index == current);
+                if shared {
+                    let new_index = uvs.len();
+                    uvs.push(uv);
+                    uv_indices[corner] = new_index;
+                } else {
+                    uvs[current] = uv;
+                }
+            }
+        }
+        let (vertex_indices, vertices) = if primitive.vertex_indices.is_empty() {
+            let indices: Vec<usize> = (0..corners).collect();
+            (indices, corners)
+        } else {
+            let indices: Vec<usize> = primitive
+                .vertex_indices
+                .iter()
+                .map(|&index| usize::from(index))
+                .collect();
+            let used: BTreeSet<usize> = indices.iter().copied().collect();
+            (indices, used.len())
+        };
+        plans.push(PrimitiveUvPlan {
+            first_polygon: first_polygons[primitive_index].unwrap_or(0),
+            corners,
+            vertices,
+            uvs,
+            uv_indices,
+            vertex_indices,
+        });
+    }
+    Ok(plans)
+}
+
+fn check_uv_budgets(
+    source: &SurfaceSource<'_>,
+    placement: &PlacementMesh,
+    mesh: &DecodedMesh,
+    article: &ArticleGeometry,
+    plans: &[PrimitiveUvPlan],
+) -> Result<()> {
+    if article.primitives.len() > MAX_SURFACE_PRIMITIVES {
+        return Err(SurfaceError::for_limit(
+            placement,
+            mesh,
+            0,
+            "primitives",
+            MAX_SURFACE_PRIMITIVES,
+            article.primitives.len(),
+        )
+        .into());
+    }
+    if source.materials.len() > MAX_MATERIAL_SLOTS {
+        return Err(SurfaceError::for_limit(
+            placement,
+            mesh,
+            0,
+            "materials",
+            MAX_MATERIAL_SLOTS,
+            source.materials.len(),
+        )
+        .into());
+    }
+    for plan in plans {
+        if plan.corners > MAX_PRIMITIVE_CORNERS {
+            return Err(SurfaceError::for_limit(
+                placement,
+                mesh,
+                plan.first_polygon,
+                "corners",
+                MAX_PRIMITIVE_CORNERS,
+                plan.corners,
+            )
+            .into());
+        }
+        if plan.vertices > MAX_PRIMITIVE_VERTICES {
+            return Err(SurfaceError::for_limit(
+                placement,
+                mesh,
+                plan.first_polygon,
+                "vertices",
+                MAX_PRIMITIVE_VERTICES,
+                plan.vertices,
+            )
+            .into());
+        }
+        if plan.uvs.len() > MAX_PRIMITIVE_UVS {
+            return Err(SurfaceError::for_limit(
+                placement,
+                mesh,
+                plan.first_polygon,
+                "uvs",
+                MAX_PRIMITIVE_UVS,
+                plan.uvs.len(),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Builds the private-article geometry for the edited UV plans.
+///
+/// Every source primitive is copied field for field; only the UV stream and
+/// its indices differ. Implicit source index streams are materialized to the
+/// indexed `vI` + `uI` shape the private writer emits, preserving the corner
+/// order and values.
+fn build_uv_geometry(
+    article: &ArticleGeometry,
+    plans: &[PrimitiveUvPlan],
+) -> Result<ArticleGeometry> {
+    let mut primitives = Vec::with_capacity(plans.len());
+    for (source, plan) in article.primitives.iter().zip(plans) {
+        let vertex_indices = plan
+            .vertex_indices
+            .iter()
+            .map(|&index| u8::try_from(index).context("Edited vertex index is not addressable"))
+            .collect::<Result<Vec<_>>>()?;
+        let uv_indices = plan
+            .uv_indices
+            .iter()
+            .map(|&index| u8::try_from(index).context("Edited UV index is not addressable"))
+            .collect::<Result<Vec<_>>>()?;
+        primitives.push(Primitive {
+            lod: source.lod,
+            prim_type: source.prim_type,
+            flags: source.flags,
+            material: source.material,
+            key_hi: source.key_hi,
+            sphere: source.sphere,
+            positions: source.positions.clone(),
+            normals: source.normals.clone(),
+            uvs: plan.uvs.clone(),
+            colors: source.colors.clone(),
+            vertex_indices,
+            uv_indices,
+            vt_first: source.vt_first,
+        });
+    }
+    Ok(ArticleGeometry {
+        name: article.name.clone(),
+        base: None,
+        transform: Some(glam::Mat4::IDENTITY.to_cols_array()),
+        transforms: Vec::new(),
+        primitives,
+    })
 }
 
 /// Number of corners in a validated triangle-list primitive.
@@ -2089,5 +2699,779 @@ mod tests {
         assert_eq!(error.code, "invalid_reference");
         assert_eq!(error.reason, Some("mesh_id"));
         assert_eq!(error.mesh_id, Some(9));
+    }
+
+    fn two_triangle_primitive() -> Primitive {
+        let mut primitive = triangle_primitive(0, 2);
+        primitive.uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];
+        primitive.uv_indices = vec![0, 1, 2, 2, 3, 3];
+        primitive
+    }
+
+    fn repeated_triangle_primitive(triangles: usize) -> Primitive {
+        let corners = triangles * CORNERS_PER_POLYGON;
+        Primitive {
+            lod: 0,
+            prim_type: prim_type::LIST,
+            flags: 0x0202,
+            material: 0,
+            key_hi: 0x8000,
+            sphere: [0.0; 4],
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            normals: Vec::new(),
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            colors: vec![u32::MAX; corners],
+            vertex_indices: (0..corners).map(|corner| (corner % 3) as u8).collect(),
+            uv_indices: (0..corners).map(|corner| (corner % 3) as u8).collect(),
+            vt_first: 0,
+        }
+    }
+
+    fn distinct_vertex_primitive(triangles: usize) -> Primitive {
+        let corners = triangles * CORNERS_PER_POLYGON;
+        Primitive {
+            lod: 0,
+            prim_type: prim_type::LIST,
+            flags: 0x0202,
+            material: 0,
+            key_hi: 0x8000,
+            sphere: [0.0; 4],
+            positions: (0..256).map(|index| [index as f32, 0.0, 0.0]).collect(),
+            normals: Vec::new(),
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            colors: vec![u32::MAX; corners],
+            vertex_indices: (0..corners).map(|corner| (corner % 256) as u8).collect(),
+            uv_indices: (0..corners).map(|corner| (corner % 3) as u8).collect(),
+            vt_first: 0,
+        }
+    }
+
+    fn seam_primitive(flags: u16, key_hi: u16, uv_offset: u32) -> Vec<u8> {
+        let mut data = vec![0; 48];
+        data[0..2].copy_from_slice(&prim_type::LIST.to_le_bytes());
+        data[2..4].copy_from_slice(&flags.to_le_bytes());
+        data[4..6].copy_from_slice(&0u16.to_le_bytes());
+        data[6..8].copy_from_slice(&key_hi.to_le_bytes());
+        data[40..44].copy_from_slice(&2u32.to_le_bytes());
+        data[44..48].copy_from_slice(&2u32.to_le_bytes());
+        for (slot, offset, size, kind, format) in [
+            (11u32, 0u32, 48u16, 0u16, 0u16),
+            (10u32, uv_offset, 24u16, 2u16, 1u16),
+        ] {
+            data.extend(slot.to_le_bytes());
+            data.extend(offset.to_le_bytes());
+            data.extend(size.to_le_bytes());
+            data.extend(kind.to_le_bytes());
+            data.extend(0u16.to_le_bytes());
+            data.extend(format.to_le_bytes());
+        }
+        data.extend(b"\x01\x00vI\0\0\0\0");
+        data.extend(b"\x01\x00uI");
+        data.extend(3u32.to_le_bytes());
+        data.extend([0u8, 1, 2]);
+        data.extend([0u8, 1, 2]);
+        data
+    }
+
+    /// Two primitives that address one shared `vt` window and separate `uv`
+    /// windows, so both decoded polygons use the same vertex IDs but keep
+    /// distinct seam values.
+    fn seam_library_parts(tag: &[u8; 4], uvs: [[f32; 2]; 6]) -> Vec<NewPart> {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let vertices = floats(
+            positions
+                .into_iter()
+                .flat_map(|position| [position[0], position[1], position[2], 1.0]),
+        );
+        let uvs = floats(uvs.into_iter().flat_map(|uv| [uv[0], uv[1]]));
+        let mut parts = vec![
+            NewPart::level(tags::BASE, base_data(0x8000, tag)),
+            NewPart::level(tags::NAME, b"Seam fixture\0".to_vec()),
+            NewPart::part(tags::TR, 0, 1, floats(Mat4::IDENTITY.to_cols_array())),
+            NewPart::part(tags::PR, 0, 3, seam_primitive(0x1234, 0x0101, 0)),
+            NewPart::part(tags::PR, 1, 3, seam_primitive(0x5678, 0x0202, 24)),
+            NewPart::part(tags::VT, 0, 3, vertices),
+            NewPart::part(tags::UV, 0, 6, uvs),
+        ];
+        sort_parts(&mut parts[2..]);
+        parts
+    }
+
+    /// One triangle list with a `vI` array only: no `uv` stream at all.
+    fn uvless_primitive() -> Vec<u8> {
+        let mut data = vec![0; 48];
+        data[0..2].copy_from_slice(&prim_type::LIST.to_le_bytes());
+        data[2..4].copy_from_slice(&0x0202u16.to_le_bytes());
+        data[40..44].copy_from_slice(&1u32.to_le_bytes());
+        data[44..48].copy_from_slice(&1u32.to_le_bytes());
+        data.extend(11u32.to_le_bytes());
+        data.extend(0u32.to_le_bytes());
+        data.extend(48u16.to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend(b"\x01\x00vI\0\0\0\0");
+        data.extend([0u8, 1, 2]);
+        data
+    }
+
+    fn uvless_library_parts(tag: &[u8; 4]) -> Vec<NewPart> {
+        let positions = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let vertices = floats(
+            positions
+                .into_iter()
+                .flat_map(|position| [position[0], position[1], position[2], 1.0]),
+        );
+        let mut parts = vec![
+            NewPart::level(tags::BASE, base_data(0x8000, tag)),
+            NewPart::level(tags::NAME, b"Uvless fixture\0".to_vec()),
+            NewPart::part(tags::TR, 0, 1, floats(Mat4::IDENTITY.to_cols_array())),
+            NewPart::part(tags::PR, 0, 3, uvless_primitive()),
+            NewPart::part(tags::VT, 0, 3, vertices),
+        ];
+        sort_parts(&mut parts[2..]);
+        parts
+    }
+
+    #[test]
+    fn shared_uv_index_is_separated_for_one_corner() {
+        let bytes = circuit(
+            vec![library_parts(b"TS15", &[two_triangle_primitive()])],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let original = crp
+            .article_geometry(&bytes, &crp.articles(&bytes).unwrap()[0])
+            .unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS15", &bytes);
+        let edit = edit_uv(
+            &source,
+            &placement,
+            0,
+            &[UvEdit {
+                polygon_id: 0,
+                corner: 2,
+                uv: [1.5, 0.25],
+            }],
+        )
+        .unwrap();
+
+        assert!(edit.changed);
+        assert_eq!(edit.changed_corners, 1);
+        let mesh = edit.mesh.as_ref().unwrap();
+        assert_eq!(
+            mesh.polygons[0].uvs.unwrap(),
+            [[0.0, 0.0], [1.0, 0.0], [1.5, 0.25]]
+        );
+        assert_eq!(
+            mesh.polygons[1].uvs.unwrap(),
+            [[0.0, 1.0], [1.0, 1.0], [1.0, 1.0]]
+        );
+        assert_eq!(
+            mesh.polygons[0].vertex_ids,
+            placement.meshes[0].polygons[0].vertex_ids
+        );
+
+        let geometry = edit.geometry.as_ref().unwrap();
+        let primitive = &geometry.primitives[0];
+        assert_eq!(
+            primitive.uvs,
+            vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.5, 0.25]]
+        );
+        assert_eq!(primitive.uv_indices, [0, 1, 4, 2, 3, 3]);
+        assert_eq!(primitive.vertex_indices, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(primitive.positions, original.primitives[0].positions);
+        assert_eq!(primitive.normals, original.primitives[0].normals);
+        assert_eq!(primitive.colors, original.primitives[0].colors);
+        assert_eq!(primitive.flags, original.primitives[0].flags);
+        assert_eq!(primitive.key_hi, original.primitives[0].key_hi);
+        assert_eq!(primitive.vt_first, original.primitives[0].vt_first);
+        assert_eq!(bytes, snapshot);
+
+        let parts = crate::crp_export::private_article_parts(
+            u32::from_le_bytes(*b"ts15"),
+            &geometry.name,
+            geometry,
+        )
+        .unwrap();
+        let output = write_circuit(vec![parts], Vec::new()).unwrap();
+        let staged_crp = Crp::parse(&output).unwrap();
+        let staged_articles = staged_crp.articles(&output).unwrap();
+        let staged = staged_crp
+            .article_geometry(&output, &staged_articles[0])
+            .unwrap();
+        assert_eq!(staged.primitives[0].uvs, primitive.uvs);
+        assert_eq!(staged.primitives[0].uv_indices, primitive.uv_indices);
+        assert_eq!(staged.primitives[0].positions, primitive.positions);
+        assert_eq!(
+            staged.primitives[0].vertex_indices,
+            primitive.vertex_indices
+        );
+    }
+
+    #[test]
+    fn repeat_coordinates_update_in_place() {
+        let mut primitive = triangle_primitive(0, 1);
+        primitive.uvs[2] = [3.5, -2.0];
+        let bytes = circuit(
+            vec![library_parts(b"TS16", &[primitive])],
+            Vec::new(),
+            &[(b"base", b"Opaque", [1, 1])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS16", &bytes);
+        let edit = edit_uv(
+            &source,
+            &placement,
+            0,
+            &[UvEdit {
+                polygon_id: 0,
+                corner: 0,
+                uv: [-1.5, 4.25],
+            }],
+        )
+        .unwrap();
+
+        assert!(edit.changed);
+        let mesh = edit.mesh.as_ref().unwrap();
+        assert_eq!(mesh.polygons[0].uvs.unwrap()[0], [-1.5, 4.25]);
+        assert_eq!(mesh.polygons[0].uvs.unwrap()[2], [3.5, -2.0]);
+        let primitive = &edit.geometry.as_ref().unwrap().primitives[0];
+        assert_eq!(primitive.uvs, vec![[-1.5, 4.25], [1.0, 0.0], [3.5, -2.0]]);
+        assert_eq!(primitive.uv_indices, [0, 1, 2]);
+        assert_eq!(bytes, snapshot);
+    }
+
+    #[test]
+    fn seam_corner_across_primitives_changes_only_its_primitive() {
+        let bytes = circuit(
+            vec![seam_library_parts(
+                b"TS17",
+                [
+                    [0.0, 0.0],
+                    [1.0, 0.0],
+                    [0.0, 1.0],
+                    [0.5, 0.5],
+                    [1.0, 0.0],
+                    [0.0, 1.0],
+                ],
+            )],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let original = crp
+            .article_geometry(&bytes, &crp.articles(&bytes).unwrap()[0])
+            .unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS17", &bytes);
+        let decoded = &placement.meshes[0];
+        assert_eq!(decoded.vertices.len(), 3);
+        assert_eq!(
+            decoded.polygons[0].vertex_ids,
+            decoded.polygons[1].vertex_ids
+        );
+        assert_eq!(decoded.polygons[1].uvs.unwrap()[0], [0.5, 0.5]);
+
+        let edit = edit_uv(
+            &source,
+            &placement,
+            0,
+            &[UvEdit {
+                polygon_id: 0,
+                corner: 0,
+                uv: [0.25, 2.0],
+            }],
+        )
+        .unwrap();
+
+        let geometry = edit.geometry.as_ref().unwrap();
+        assert_eq!(
+            geometry.primitives[0].uvs,
+            vec![[0.25, 2.0], [1.0, 0.0], [0.0, 1.0]]
+        );
+        assert_eq!(geometry.primitives[0].uv_indices, [0, 1, 2]);
+        assert_eq!(
+            geometry.primitives[0].positions,
+            original.primitives[0].positions
+        );
+        assert_eq!(geometry.primitives[0].flags, 0x1234);
+        assert_eq!(geometry.primitives[0].key_hi, 0x0101);
+        assert_eq!(geometry.primitives[1], original.primitives[1]);
+        assert_eq!(geometry.primitives[1].flags, 0x5678);
+        assert_eq!(geometry.primitives[1].key_hi, 0x0202);
+        let mesh = edit.mesh.as_ref().unwrap();
+        assert_eq!(mesh.polygons[1], placement.meshes[0].polygons[1]);
+        assert_eq!(bytes, snapshot);
+    }
+
+    #[test]
+    fn equal_uv_values_are_not_merged_after_separation() {
+        let mut primitive = triangle_primitive(0, 2);
+        primitive.uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.5, 0.5]];
+        primitive.uv_indices = vec![0, 1, 2, 3, 1, 2];
+        let bytes = circuit(
+            vec![library_parts(b"TS18", &[primitive])],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS18", &bytes);
+        let edit = edit_uv(
+            &source,
+            &placement,
+            0,
+            &[UvEdit {
+                polygon_id: 0,
+                corner: 1,
+                uv: [0.5, 0.5],
+            }],
+        )
+        .unwrap();
+
+        let primitive = &edit.geometry.as_ref().unwrap().primitives[0];
+        assert_eq!(
+            primitive.uvs,
+            vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.5, 0.5], [0.5, 0.5]]
+        );
+        assert_eq!(primitive.uv_indices, [0, 4, 2, 3, 1, 2]);
+        assert_eq!(primitive.uv_indices[1], 4);
+        assert_eq!(primitive.uv_indices[4], 1);
+        assert_eq!(primitive.uv_indices[3], 3);
+        let mesh = edit.mesh.as_ref().unwrap();
+        assert_eq!(
+            mesh.polygons[0].uvs.unwrap(),
+            [[0.0, 0.0], [0.5, 0.5], [0.0, 1.0]]
+        );
+        assert_eq!(
+            mesh.polygons[1].uvs.unwrap(),
+            [[0.5, 0.5], [1.0, 0.0], [0.0, 1.0]]
+        );
+        assert_eq!(bytes, snapshot);
+    }
+
+    #[test]
+    fn unchanged_uv_edits_are_no_ops() {
+        let bytes = circuit(
+            vec![library_parts(b"TS19", &[two_triangle_primitive()])],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS19", &bytes);
+        let edit = edit_uv(
+            &source,
+            &placement,
+            0,
+            &[UvEdit {
+                polygon_id: 1,
+                corner: 0,
+                uv: [0.0, 1.0],
+            }],
+        )
+        .unwrap();
+        assert!(!edit.changed);
+        assert_eq!(edit.changed_corners, 0);
+        assert!(edit.mesh.is_none());
+        assert!(edit.geometry.is_none());
+    }
+
+    #[test]
+    fn invalid_uv_edits_report_structured_errors() {
+        let bytes = circuit(
+            vec![library_parts(b"TS20", &[two_triangle_primitive()])],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS20", &bytes);
+
+        let error = edit_uv(
+            &source,
+            &placement,
+            0,
+            &[UvEdit {
+                polygon_id: 0,
+                corner: 3,
+                uv: [0.1, 0.2],
+            }],
+        )
+        .unwrap_err();
+        let error = surface_error(error);
+        assert_eq!(error.code, "invalid_reference");
+        assert_eq!(error.reason, Some("corner_id"));
+        assert_eq!(error.corner, Some(3));
+
+        let error = edit_uv(
+            &source,
+            &placement,
+            0,
+            &[UvEdit {
+                polygon_id: 9,
+                corner: 0,
+                uv: [0.1, 0.2],
+            }],
+        )
+        .unwrap_err();
+        let error = surface_error(error);
+        assert_eq!(error.code, "invalid_reference");
+        assert_eq!(error.reason, Some("polygon_id"));
+
+        let error = edit_uv(
+            &source,
+            &placement,
+            0,
+            &[
+                UvEdit {
+                    polygon_id: 0,
+                    corner: 0,
+                    uv: [0.1, 0.2],
+                },
+                UvEdit {
+                    polygon_id: 0,
+                    corner: 0,
+                    uv: [0.3, 0.4],
+                },
+            ],
+        )
+        .unwrap_err();
+        let error = surface_error(error);
+        assert_eq!(error.code, "duplicate_corner");
+        assert_eq!(error.reason, Some("corner_id"));
+
+        for uv in [[f32::NAN, 0.0], [0.0, f32::INFINITY]] {
+            let error = edit_uv(
+                &source,
+                &placement,
+                0,
+                &[UvEdit {
+                    polygon_id: 0,
+                    corner: 0,
+                    uv,
+                }],
+            )
+            .unwrap_err();
+            let error = surface_error(error);
+            assert_eq!(error.code, "invalid_uv");
+            assert_eq!(error.reason, Some("value"));
+        }
+
+        let error = edit_uv(
+            &source,
+            &placement,
+            9,
+            &[UvEdit {
+                polygon_id: 0,
+                corner: 0,
+                uv: [0.1, 0.2],
+            }],
+        )
+        .unwrap_err();
+        let error = surface_error(error);
+        assert_eq!(error.code, "invalid_reference");
+        assert_eq!(error.reason, Some("mesh_id"));
+        assert_eq!(bytes, snapshot);
+    }
+
+    #[test]
+    fn uv_edits_reject_untextured_layouts() {
+        let bytes = circuit(
+            vec![uvless_library_parts(b"TS21")],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS21", &bytes);
+        let error = edit_uv(
+            &source,
+            &placement,
+            0,
+            &[UvEdit {
+                polygon_id: 0,
+                corner: 0,
+                uv: [0.1, 0.2],
+            }],
+        )
+        .unwrap_err();
+        let error = surface_error(error);
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("no_uvs"));
+        assert_eq!(bytes, snapshot);
+    }
+
+    #[test]
+    fn uv_budget_overflow_rejects_without_side_effects() {
+        let triangles = 85;
+        let corners = triangles * CORNERS_PER_POLYGON;
+        let primitive = Primitive {
+            lod: 0,
+            prim_type: prim_type::LIST,
+            flags: 0x0202,
+            material: 0,
+            key_hi: 0x8000,
+            sphere: [0.0; 4],
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            normals: Vec::new(),
+            uvs: (0..255).map(|index| [index as f32 / 255.0, 0.25]).collect(),
+            colors: vec![u32::MAX; corners],
+            vertex_indices: (0..corners).map(|corner| (corner % 3) as u8).collect(),
+            uv_indices: {
+                let mut indices: Vec<u8> = (0..corners).map(|corner| corner as u8).collect();
+                indices[1] = 0;
+                indices
+            },
+            vt_first: 0,
+        };
+        let bytes = circuit(
+            vec![library_parts(b"TS22", &[primitive])],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS22", &bytes);
+        let error = edit_uv(
+            &source,
+            &placement,
+            0,
+            &[UvEdit {
+                polygon_id: 0,
+                corner: 0,
+                uv: [1.5, 0.25],
+            }],
+        )
+        .unwrap_err();
+        let error = surface_error(error);
+        assert_eq!(error.code, "limit_exceeded");
+        assert_eq!(error.limit, Some("uvs"));
+        assert_eq!(error.max, Some(MAX_PRIMITIVE_UVS as u64));
+        assert_eq!(error.found, Some(256));
+        assert_eq!(bytes, snapshot);
+    }
+
+    #[test]
+    fn uv_edit_corner_and_vertex_budgets_reject_without_side_effects() {
+        let bytes = circuit(
+            vec![library_parts(
+                b"TS23",
+                &[repeated_triangle_primitive(1_366)],
+            )],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS23", &bytes);
+        let error = edit_uv(
+            &source,
+            &placement,
+            0,
+            &[UvEdit {
+                polygon_id: 0,
+                corner: 0,
+                uv: [0.25, 0.75],
+            }],
+        )
+        .unwrap_err();
+        let error = surface_error(error);
+        assert_eq!(error.code, "limit_exceeded");
+        assert_eq!(error.limit, Some("corners"));
+        assert_eq!(error.max, Some(MAX_PRIMITIVE_CORNERS as u64));
+        assert_eq!(error.found, Some(4_098));
+        assert_eq!(bytes, snapshot);
+
+        let bytes = circuit(
+            vec![library_parts(b"TS24", &[distinct_vertex_primitive(86)])],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS24", &bytes);
+        let error = edit_uv(
+            &source,
+            &placement,
+            0,
+            &[UvEdit {
+                polygon_id: 0,
+                corner: 0,
+                uv: [0.25, 0.75],
+            }],
+        )
+        .unwrap_err();
+        let error = surface_error(error);
+        assert_eq!(error.code, "limit_exceeded");
+        assert_eq!(error.limit, Some("vertices"));
+        assert_eq!(error.max, Some(MAX_PRIMITIVE_VERTICES as u64));
+        assert_eq!(error.found, Some(256));
+        assert_eq!(bytes, snapshot);
+    }
+
+    #[test]
+    fn existing_identical_material_slot_is_reused() {
+        let bytes = circuit(
+            vec![
+                library_parts(b"TS25", &[triangle_primitive(0, 1)]),
+                library_parts(b"TS26", &[triangle_primitive(0, 1)]),
+            ],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0]), (b"othr", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS25", &bytes);
+        let sibling = placement_of(b"TS26", &bytes);
+        let assignment = assign_texture(
+            &source,
+            &placement,
+            &catalog(),
+            &Replacements::new(),
+            SurfaceTarget::Placement,
+            "othr",
+        )
+        .unwrap();
+
+        assert!(assignment.changed);
+        assert_eq!(assignment.changed_faces, 1);
+        assert!(assignment.material_copies.is_empty());
+        assert_eq!(assignment.runs.len(), 1);
+        assert_eq!(assignment.runs[0].material, 1);
+        let mesh = assignment.mesh.as_ref().unwrap();
+        assert_eq!(mesh.polygons[0].material, 1);
+        assert_eq!(
+            mesh.materials.get(&0).and_then(Option::as_deref),
+            Some("base")
+        );
+        assert_eq!(
+            mesh.materials.get(&1).and_then(Option::as_deref),
+            Some("othr")
+        );
+        assert_eq!(source.materials[0].texture, *b"base");
+        assert_eq!(source.materials[1].texture, *b"othr");
+        assert_eq!(placement_of(b"TS26", &bytes), sibling);
+        assert_eq!(bytes, snapshot);
+    }
+
+    #[test]
+    fn split_preserves_parallel_vertex_normals() {
+        let mut primitive = triangle_primitive(0, 2);
+        primitive.normals = primitive
+            .positions
+            .iter()
+            .map(|position| [position[0], 1.0, position[2]])
+            .collect();
+        let expected = primitive.normals.clone();
+        let bytes = circuit(
+            vec![library_parts(b"TS27", &[primitive])],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS27", &bytes);
+        let assignment = assign_texture(
+            &source,
+            &placement,
+            &catalog(),
+            &Replacements::new(),
+            SurfaceTarget::Polygon {
+                mesh_id: 0,
+                polygon_id: 0,
+            },
+            "othr",
+        )
+        .unwrap();
+
+        let geometry = assignment.geometry.as_ref().unwrap();
+        assert_eq!(geometry.primitives.len(), 2);
+        for primitive in &geometry.primitives {
+            assert_eq!(primitive.normals.len(), primitive.positions.len());
+        }
+        assert_eq!(
+            geometry
+                .primitives
+                .iter()
+                .flat_map(|primitive| primitive.normals.clone())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(bytes, snapshot);
+    }
+
+    #[test]
+    fn corner_budget_rejects_without_side_effects() {
+        let bytes = circuit(
+            vec![library_parts(
+                b"TS28",
+                &[repeated_triangle_primitive(1_366)],
+            )],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS28", &bytes);
+        let error = assign_texture(
+            &source,
+            &placement,
+            &catalog(),
+            &Replacements::new(),
+            SurfaceTarget::Placement,
+            "othr",
+        )
+        .unwrap_err();
+        let error = surface_error(error);
+        assert_eq!(error.code, "limit_exceeded");
+        assert_eq!(error.limit, Some("corners"));
+        assert_eq!(error.max, Some(MAX_PRIMITIVE_CORNERS as u64));
+        assert_eq!(error.found, Some(4_098));
+        assert_eq!(bytes, snapshot);
+    }
+
+    #[test]
+    fn vertex_budget_rejects_without_side_effects() {
+        let bytes = circuit(
+            vec![library_parts(b"TS29", &[distinct_vertex_primitive(86)])],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS29", &bytes);
+        let error = assign_texture(
+            &source,
+            &placement,
+            &catalog(),
+            &Replacements::new(),
+            SurfaceTarget::Placement,
+            "othr",
+        )
+        .unwrap_err();
+        let error = surface_error(error);
+        assert_eq!(error.code, "limit_exceeded");
+        assert_eq!(error.limit, Some("vertices"));
+        assert_eq!(error.max, Some(MAX_PRIMITIVE_VERTICES as u64));
+        assert_eq!(error.found, Some(256));
+        assert_eq!(bytes, snapshot);
     }
 }
