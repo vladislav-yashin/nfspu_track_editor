@@ -34,7 +34,7 @@
 - **WHEN** no patch or drawable bounds exist, or the prop already rests at the target height
 - **THEN** the first two cases return an error and the last reports unchanged, with no revision or history change in any case
 
-#### Scenario: Reject an unstable numerical contact
+#### Scenario: Reject an unsupported numerical contact
 
-- **WHEN** finite `f32` placements cannot represent one rigid vertical group translation and an immediate repeated snap at the same contact because of overflow, lost pivot-relative offsets, or member divergence
+- **WHEN** a member pivot, contact, drawable lower bound or proposed placement has absolute Y greater than 256 metres, or finite `f32` placements within that range cannot preserve one rigid vertical group translation and an immediate repeated snap without lost offsets, member divergence or buried geometry
 - **THEN** the response identifies the unsupported numerical configuration and leaves selection, revision, placements and history intact
