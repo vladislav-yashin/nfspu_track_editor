@@ -157,7 +157,7 @@ impl std::error::Error for SnapError {}
 
 /// Height change at or below this many metres counts as resting already.
 #[cfg(test)]
-const SNAP_EPSILON: f32 = 1e-4;
+pub(crate) const SNAP_EPSILON: f32 = 1e-4;
 
 #[derive(Serialize)]
 pub struct TextureEditResult<'a> {
@@ -941,13 +941,21 @@ impl Document {
                 .iter()
                 .find(|instance| instance.object_id == id)
                 .ok_or(SnapError::NoBounds)?;
-            let mut member_lowest = f32::INFINITY;
-            for vertex in projection
+            // The projection pushes every position of an effective-LOD
+            // primitive's vertex window, including positions no complete
+            // drawable polygon references. Bounds must follow the actual
+            // geometry, or an unused stray vertex could lift the whole group.
+            let referenced: std::collections::HashSet<_> = projection
                 .projection
-                .vertices
+                .polygons
                 .iter()
-                .filter(|vertex| vertex.mesh_id == instance.mesh_id)
-            {
+                .filter(|polygon| polygon.mesh_id == instance.mesh_id && polygon.visual)
+                .flat_map(|polygon| polygon.vertex_ids.iter().copied())
+                .collect();
+            let mut member_lowest = f32::INFINITY;
+            for vertex in projection.projection.vertices.iter().filter(|vertex| {
+                vertex.mesh_id == instance.mesh_id && referenced.contains(&vertex.vertex_id)
+            }) {
                 member_lowest =
                     member_lowest.min(instance.transform.transform_point3(vertex.position).y);
             }
@@ -3821,6 +3829,225 @@ pub(crate) mod tests {
         assert_eq!(document.object(0).unwrap().placement(), before);
         assert!(!document.can_undo());
         assert!(!document.can_redo());
+    }
+
+    #[test]
+    fn snapping_twice_with_non_exact_decimals_keeps_the_contact() {
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        // 2.49 is not binary exact, so its first snap leaves the pivot one ULP
+        // below the patch. 2.5 is the review's decimal example; both must keep
+        // the contact on the repeated snap without creating another edit.
+        for height in [2.5, 2.49] {
+            let source = tempfile::tempdir().unwrap();
+            let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 17.63, 0.0], "Decimal")]);
+            let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+            let grid = ground_grid(&[(height, 1, 4, 3)]);
+
+            let first = document.snap_object_to_ground(0, &grid).unwrap();
+            assert!(first.changed);
+            assert_eq!(first.revision, 1);
+            assert_eq!(first.contact_height, height);
+            let snapped = document.object(0).unwrap().transform.position[1];
+            assert!((snapped - height).abs() < 1e-4, "{snapped}");
+            let history = document.undo.len();
+
+            let second = document.snap_object_to_ground(0, &grid).unwrap();
+            assert!(!second.changed);
+            assert_eq!(second.revision, 1);
+            assert_eq!(second.contact_height, height);
+            assert_eq!(document.undo.len(), history);
+            assert_eq!(document.object(0).unwrap().transform.position[1], snapped);
+
+            document.undo();
+            assert_eq!(document.object(0).unwrap().transform.position[1], 17.63);
+            assert!(!document.can_undo());
+        }
+    }
+
+    #[test]
+    fn repeated_snapping_does_not_fall_through_stacked_surfaces() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 17.63, 0.0], "Decimal")]);
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        // The non-exact upper height puts the rounded pivot below the patch,
+        // so an exact at-or-below filter would silently pick the lower patch.
+        let grid = ground_grid(&[(0.0, 0, 1, 3), (2.49, 1, 4, 3)]);
+
+        let first = document.snap_object_to_ground(0, &grid).unwrap();
+        assert!(first.changed);
+        assert_eq!(first.contact_height, 2.49);
+        let snapped = document.object(0).unwrap().transform.position[1];
+        let revision = document.revision();
+        let history = document.undo.len();
+
+        let second = document.snap_object_to_ground(0, &grid).unwrap();
+        assert!(!second.changed);
+        assert_eq!(second.revision, revision);
+        assert_eq!(second.contact_height, 2.49);
+        assert_eq!((second.article_id, second.primitive_id), (Some(1), Some(4)));
+        assert_eq!(document.undo.len(), history);
+        assert_eq!(document.object(0).unwrap().transform.position[1], snapped);
+        assert!((snapped - 2.49).abs() < 1e-4, "{snapped}");
+    }
+
+    #[test]
+    fn snapping_rejects_crp_world_placements_without_side_effects() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 10.0, 0.0], "World")]);
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        document.objects[0].source = MeshKey::Crp(0);
+        let before = document.object(0).unwrap().placement();
+        let grid = ground_grid(&[(2.5, 1, 4, 3)]);
+
+        let error = document.snap_object_to_ground(0, &grid).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SnapError>(),
+            Some(&SnapError::Unsupported)
+        );
+        assert_eq!(document.revision(), 0);
+        assert!(!document.can_undo());
+        assert!(!document.can_redo());
+        assert_eq!(document.object(0).unwrap().placement(), before);
+    }
+
+    #[test]
+    fn snapping_rejects_stale_or_deleted_ids_without_side_effects() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 10.0, 0.0], "Gone")]);
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        let before = document.objects[0].placement();
+        let grid = ground_grid(&[(2.5, 1, 4, 3)]);
+
+        let stale = document.snap_object_to_ground(7, &grid).unwrap_err();
+        assert!(stale.to_string().contains("Object does not exist"));
+
+        document.objects[0].deleted = true;
+        let deleted = document.snap_object_to_ground(0, &grid).unwrap_err();
+        assert!(deleted.to_string().contains("Object does not exist"));
+
+        assert_eq!(document.revision(), 0);
+        assert!(!document.can_undo());
+        assert!(!document.can_redo());
+        assert_eq!(document.objects[0].placement(), before);
+    }
+
+    #[test]
+    fn snapping_keeps_heterogeneous_group_member_scales() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[
+            ("1 0 0 0 1 0 0 0 1", [0.0, 10.0, 0.0], "Wide"),
+            ("1 0 0 0 1 0 0 0 1", [4.0, 10.0, 0.0], "Tall"),
+        ]);
+        let vertices = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+        let placement = document.objects[1].placement();
+        document.objects[1].set_placement(ObjectTransform {
+            scale: ObjectScale::from_multiplier(glam::Vec3::new(1.5, 2.0, 0.75)).unwrap(),
+            ..placement
+        });
+        let before = [
+            document.objects[0].placement(),
+            document.objects[1].placement(),
+        ];
+        let grid = ground_grid(&[(2.5, 1, 4, 3)]);
+
+        let result = document.snap_object_to_ground(0, &grid).unwrap();
+        assert!(result.changed);
+        assert_eq!(result.revision, 1);
+        assert_eq!(result.object_ids, [0, 1]);
+        assert_eq!(
+            result
+                .placements
+                .iter()
+                .map(|placement| placement.scale)
+                .collect::<Vec<_>>(),
+            [[1.0, 1.0, 1.0], [1.5, 2.0, 0.75]]
+        );
+        assert_eq!(
+            document
+                .objects
+                .iter()
+                .map(|object| object.placement().scale)
+                .collect::<Vec<_>>(),
+            before
+                .iter()
+                .map(|placement| placement.scale)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(document.object(0).unwrap().transform.position[1], 4.5);
+        assert_eq!(document.object(1).unwrap().transform.position[1], 4.5);
+        assert_eq!(document.objects[1].placement().scale, before[1].scale);
+        assert!((model_lowest_y(&document, &[0, 1], &vertices) - 2.5).abs() < 1e-4);
+
+        document.undo();
+        assert_eq!(document.objects[0].placement(), before[0]);
+        assert_eq!(document.objects[1].placement(), before[1]);
+    }
+
+    #[test]
+    fn snapping_at_the_rest_epsilon_boundary_is_unchanged() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, SNAP_EPSILON, 0.0], "Boundary")]);
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        let grid = ground_grid(&[(0.0, 1, 4, 3)]);
+
+        let result = document.snap_object_to_ground(0, &grid).unwrap();
+        assert!(!result.changed);
+        assert_eq!(result.revision, 0);
+        assert_eq!(result.contact_height, 0.0);
+        assert_eq!(
+            document.object(0).unwrap().transform.position[1],
+            SNAP_EPSILON
+        );
+        assert!(!document.can_undo());
+
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[(
+            "1 0 0 0 1 0 0 0 1",
+            [0.0, 2.0 * SNAP_EPSILON, 0.0],
+            "Just above",
+        )]);
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        let result = document.snap_object_to_ground(0, &grid).unwrap();
+        assert!(result.changed);
+        assert_eq!(result.revision, 1);
+        assert_eq!(document.object(0).unwrap().transform.position[1], 0.0);
+    }
+
+    #[test]
+    fn snapping_ignores_stray_vertex_positions_outside_drawable_polygons() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 10.0, 0.0], "Stray")]);
+        // The first position belongs to the primitive's vertex window but no
+        // complete triangle references it, so it must not define the bounds.
+        let vertices = [
+            [0.0, -100.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[1, 2, 3]);
+        let before = document.object(0).unwrap().placement();
+        let grid = ground_grid(&[(2.5, 1, 4, 3)]);
+
+        let result = document.snap_object_to_ground(0, &grid).unwrap();
+        assert!(result.changed);
+        assert_eq!(result.contact_height, 2.5);
+        let position = document.object(0).unwrap().transform.position;
+        assert!((position[1] - 2.5).abs() < 1e-4, "{position:?}");
+        assert_eq!(
+            (position[0], position[2]),
+            (before.transform.position[0], before.transform.position[2])
+        );
+
+        document.undo();
+        assert_eq!(document.object(0).unwrap().placement(), before);
     }
 
     #[test]

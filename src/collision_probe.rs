@@ -1,3 +1,5 @@
+#[cfg(test)]
+use crate::document::SNAP_EPSILON;
 use crate::{
     circuit_gameplay::GameplayError,
     collision_edges::{self, CollisionEdges, EffectiveEdge},
@@ -296,7 +298,11 @@ impl Collision {
 /// Snap placement needs every patch under the pivot, unlike
 /// [`Collision::patch`], which picks the patch whose centre is nearest the
 /// query height. Equal heights are ordered by patch source so overlapping
-/// patches resolve deterministically.
+/// patches resolve deterministically. A patch within [`SNAP_EPSILON`] above
+/// the pivot is still accepted: snapping rounds the pivot by a few ULPs below
+/// the contact, and rejecting those patches would make a repeated snap miss
+/// the surface or fall through to a lower one. Non-finite patch heights are
+/// ignored so a degenerate triangle cannot outrank valid drivable geometry.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub(crate) struct GroundHit {
@@ -316,7 +322,7 @@ pub(crate) fn ground_hit(grid: &TriangleGrid, pivot: Vec3) -> Option<GroundHit> 
     }
     let mut best: Option<(&Triangle, f32)> = None;
     for (triangle, height) in grid.patches_at(pivot) {
-        if height > pivot.y {
+        if !height.is_finite() || height > pivot.y + SNAP_EPSILON {
             continue;
         }
         let replace =
@@ -555,5 +561,48 @@ mod tests {
         let grid = TriangleGrid::build(triangles, 5.0);
         let hit = ground_hit(&grid, Vec3::new(0.0, 4.0, 0.0)).unwrap();
         assert_eq!((hit.article_id, hit.primitive_id), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn ground_hit_accepts_rounding_below_the_contact_but_not_above_pivots() {
+        let mut triangles = patch(0.0, 0, 0, 3);
+        triangles.extend(patch(2.5, 1, 4, 3));
+        let grid = TriangleGrid::build(triangles, 5.0);
+
+        let rounded = Vec3::new(0.0, 2.5 - 1e-6, 0.0);
+        let hit = ground_hit(&grid, rounded).unwrap();
+        assert_eq!(hit.height, 2.5);
+
+        let boundary = Vec3::new(0.0, 2.5 - SNAP_EPSILON, 0.0);
+        assert_eq!(ground_hit(&grid, boundary).unwrap().height, 2.5);
+
+        let above = Vec3::new(0.0, 2.5 - 2.0 * SNAP_EPSILON, 0.0);
+        assert_eq!(ground_hit(&grid, above).unwrap().height, 0.0);
+    }
+
+    #[test]
+    fn ground_hit_ignores_non_finite_candidate_heights() {
+        let mut triangles = patch(2.5, 1, 4, 3);
+        triangles.push(Triangle {
+            source: Some(PatchSource {
+                article: 9,
+                primitive: 9,
+                kind: PatchKind::Triangle,
+            }),
+            ..Triangle::new(
+                Vec3::new(-10.0, f32::NAN, -10.0),
+                Vec3::new(10.0, f32::NAN, -10.0),
+                Vec3::new(10.0, f32::NAN, 10.0),
+                3,
+            )
+        });
+        let grid = TriangleGrid::build(triangles, 5.0);
+
+        let hit = ground_hit(&grid, Vec3::new(0.0, 10.0, 0.0)).unwrap();
+        assert!(hit.height.is_finite());
+        assert_eq!(
+            (hit.height, hit.article_id, hit.primitive_id),
+            (2.5, Some(1), Some(4))
+        );
     }
 }
