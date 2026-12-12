@@ -127,6 +127,12 @@ For example, in a local MCP client that reads MCP server JSON, use this configur
 
 No credential is required. The endpoint accepts connections only from loopback, and browser-origin requests are rejected.
 
+### Edit contract
+
+Document-changing tools require the current `document_id` and `expected_revision` from a read such as `get_editor_context` or `list_objects`. A stale target, another open document or a missing document returns `conflict` without changing the revision, history, selection, pending editor input or dirty state.
+
+Every successful edit creates exactly one entry in the same Undo and Redo history as the toolbar, increments the revision once and clears Redo. Read-only inspection and probe tools leave the revision and history unchanged. MCP edits change the in-memory document only; use **Save changes** or an export or staging tool to write files. `get_editor_context` reports `can_undo` and `can_redo`; both are false when no track is open.
+
 Call `get_editor_context` after selecting a camera. Copy its `document_id`, `revision`, and `selected_camera.id` to the following `move_camera` arguments. Replace the sample position with game-space coordinates for the intended camera.
 
 ```json

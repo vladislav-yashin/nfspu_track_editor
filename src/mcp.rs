@@ -1822,7 +1822,14 @@ mod tests {
         };
         assert_eq!(
             tools.get_editor_context().structured_content.unwrap(),
-            json!({ "document_id": null, "track_id": null, "revision": null, "selected_camera": null }),
+            json!({
+                "document_id": null,
+                "track_id": null,
+                "revision": null,
+                "can_undo": false,
+                "can_redo": false,
+                "selected_camera": null
+            }),
         );
     }
 

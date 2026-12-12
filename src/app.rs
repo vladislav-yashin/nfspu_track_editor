@@ -57,6 +57,21 @@ enum GizmoMode {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HistoryAction {
+    Undo,
+    Redo,
+}
+
+impl HistoryAction {
+    fn status(self) -> &'static str {
+        match self {
+            Self::Undo => "Edit undone",
+            Self::Redo => "Edit redone",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum GizmoAxis {
     X,
     Y,
@@ -656,6 +671,39 @@ impl Editor {
         self.report(outcome);
     }
 
+    /// Runs one shared history transition for toolbar clicks and MCP requests.
+    fn apply_history(&mut self, action: HistoryAction) -> bool {
+        let changed = {
+            let mut active = self.document.lock().expect("editor state");
+            let Some(document) = active.as_mut() else {
+                return false;
+            };
+            let changed = match action {
+                HistoryAction::Undo => document.can_undo(),
+                HistoryAction::Redo => document.can_redo(),
+            };
+            if changed {
+                match action {
+                    HistoryAction::Undo => document.undo(),
+                    HistoryAction::Redo => document.redo(),
+                }
+            }
+            changed
+        };
+        if changed {
+            self.clear_history_drafts();
+        }
+        changed
+    }
+
+    fn clear_history_drafts(&mut self) {
+        self.draft = None;
+        self.object_draft = None;
+        self.edge_draft = None;
+        self.object_drag = None;
+        self.delete_request = None;
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, palette: Palette) {
         ui.horizontal(|ui| {
             let (track_id, undo, redo) =
@@ -740,24 +788,14 @@ impl Editor {
             let undo_clicked = ui.add_enabled(undo, egui::Button::new("Undo")).clicked();
             let redo_clicked = ui.add_enabled(redo, egui::Button::new("Redo")).clicked();
             if undo_clicked || redo_clicked {
-                if let Some(document) = self.document.lock().expect("editor state").as_mut() {
-                    if undo_clicked {
-                        document.undo();
-                    } else {
-                        document.redo();
-                    }
-                }
-                self.draft = None;
-                self.object_draft = None;
-                self.edge_draft = None;
-                self.object_drag = None;
-                self.delete_request = None;
-                let status = if undo_clicked {
-                    "Edit undone"
+                let action = if undo_clicked {
+                    HistoryAction::Undo
                 } else {
-                    "Edit redone"
+                    HistoryAction::Redo
                 };
-                self.report(Ok(status.to_owned()));
+                if self.apply_history(action) {
+                    self.report(Ok(action.status().to_owned()));
+                }
             }
             let (can_save, can_export, can_stage) =
                 self.document.lock().expect("editor state").as_ref().map_or(
@@ -3186,6 +3224,150 @@ fn parse_fields(fields: &[String; 3]) -> Result<Position> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_editor(document: Document) -> Editor {
+        Editor {
+            installation: None,
+            pending_track_open: None,
+            document: Arc::new(std::sync::Mutex::new(Some(document))),
+            preview: None,
+            render_track: None,
+            rendered_import_generation: 0,
+            glb_import: GlbImportDialog::default(),
+            view: View::near([0.0; 3]),
+            draft: None,
+            scene_tab: SceneTab::Objects,
+            selected_edge: None,
+            edge_draft: None,
+            edge_diagnostics_only: false,
+            edge_filter: String::new(),
+            object_draft: None,
+            create_object_draft: None,
+            object_filter: String::new(),
+            reveal_selection: false,
+            compact_inspector_open: false,
+            gizmo_mode: GizmoMode::Move,
+            object_drag: None,
+            delete_request: None,
+            enhanced_export: None,
+            texture_import: None,
+            texture_previews: TexturePreviews::default(),
+            mcp: None,
+            mcp_port: String::new(),
+            settings: Settings::default(),
+            status: String::new(),
+            error: false,
+            missing_enhanced: false,
+        }
+    }
+
+    fn fill_history_drafts(editor: &mut Editor) {
+        editor.draft = Some(Draft {
+            revision: 0,
+            position: [1.0, 2.0, 3.0],
+            fields: ["1".into(), "2".into(), "3".into()],
+        });
+        editor.edge_draft = Some(EdgeDraft {
+            fields: [
+                ["1".into(), "2".into(), "3".into()],
+                ["4".into(), "5".into(), "6".into()],
+            ],
+            material: Some(0),
+        });
+        editor.object_draft = Some(ObjectDraft::new(0, Transform::new([1.0, 2.0, 3.0])));
+        editor.object_drag = Some(ObjectDrag {
+            id: 0,
+            revision: 0,
+            mode: GizmoMode::Move,
+            axis: GizmoAxis::X,
+            start_pointer: egui::Pos2::ZERO,
+            viewport: egui::Rect::ZERO,
+            start_transform: Transform::new([1.0, 2.0, 3.0]),
+            preview: Transform::new([2.0, 2.0, 3.0]),
+            active: true,
+            last_angle: 0.0,
+            angle_delta: 0.0,
+        });
+        editor.delete_request = Some(0);
+    }
+
+    fn assert_history_drafts_cleared(editor: &Editor) {
+        assert!(editor.draft.is_none());
+        assert!(editor.edge_draft.is_none());
+        assert!(editor.object_draft.is_none());
+        assert!(editor.object_drag.is_none());
+        assert!(editor.delete_request.is_none());
+    }
+
+    fn history_context(editor: &Editor) -> (Option<u64>, bool, bool) {
+        let active = editor.document.lock().expect("editor state");
+        let context = Document::context(active.as_ref());
+        (context.revision, context.can_undo, context.can_redo)
+    }
+
+    #[test]
+    fn history_transitions_clear_drafts_and_report_flags_for_local_and_remote_changes() {
+        let mut document = crate::textures::test_support::document(Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let mut editor = test_editor(document);
+
+        fill_history_drafts(&mut editor);
+        assert!(editor.apply_history(HistoryAction::Undo));
+        assert_history_drafts_cleared(&editor);
+        assert_eq!(history_context(&editor), (Some(2), false, true));
+
+        fill_history_drafts(&mut editor);
+        assert!(editor.apply_history(HistoryAction::Redo));
+        assert_history_drafts_cleared(&editor);
+        assert_eq!(history_context(&editor), (Some(3), true, false));
+
+        let (document_id, revision) = {
+            let active = editor.document.lock().expect("editor state");
+            let document = active.as_ref().unwrap();
+            (
+                Document::context(Some(document)).document_id.unwrap(),
+                document.revision(),
+            )
+        };
+        {
+            let mut active = editor.document.lock().expect("editor state");
+            let document = active.as_mut().unwrap();
+            document.check_revision(&document_id, revision).unwrap();
+            document
+                .edit_object(0, ObjectEdit::Move([7.0, 8.0, 9.0]))
+                .unwrap();
+        }
+        fill_history_drafts(&mut editor);
+        assert!(editor.apply_history(HistoryAction::Undo));
+        assert_history_drafts_cleared(&editor);
+        assert_eq!(history_context(&editor), (Some(5), true, true));
+
+        fill_history_drafts(&mut editor);
+        assert!(editor.apply_history(HistoryAction::Redo));
+        assert_history_drafts_cleared(&editor);
+        assert_eq!(history_context(&editor), (Some(6), true, false));
+    }
+
+    #[test]
+    fn history_boundary_preserves_drafts_and_revision() {
+        let document = crate::textures::test_support::document(Path::new(""));
+        let mut editor = test_editor(document);
+        fill_history_drafts(&mut editor);
+
+        assert!(!editor.apply_history(HistoryAction::Undo));
+        assert!(editor.draft.is_some());
+        assert!(editor.edge_draft.is_some());
+        assert!(editor.object_draft.is_some());
+        assert!(editor.object_drag.is_some());
+        assert_eq!(editor.delete_request, Some(0));
+        assert_eq!(history_context(&editor), (Some(0), false, false));
+
+        assert!(!editor.apply_history(HistoryAction::Redo));
+        assert!(editor.draft.is_some());
+        assert_eq!(history_context(&editor), (Some(0), false, false));
+    }
 
     #[test]
     fn a_new_enhanced_export_draft_enables_acceleration() {

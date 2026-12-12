@@ -157,6 +157,8 @@ pub struct EditorContext<'a> {
     pub document_id: Option<String>,
     pub track_id: Option<&'a str>,
     pub revision: Option<u64>,
+    pub can_undo: bool,
+    pub can_redo: bool,
     selected_camera: Option<Camera>,
 }
 
@@ -642,6 +644,8 @@ impl Document {
             document_id: document.map(|document| document.id.to_string()),
             track_id: document.map(Self::track_id),
             revision: document.map(|document| document.revision),
+            can_undo: document.is_some_and(Self::can_undo),
+            can_redo: document.is_some_and(Self::can_redo),
             selected_camera: document.and_then(Self::selected_camera).cloned(),
         }
     }
@@ -1789,6 +1793,31 @@ pub(crate) mod tests {
         document.undo();
         document.move_selected([5.0, 2.0, 3.0]).unwrap();
         assert!(!document.can_redo());
+    }
+
+    #[test]
+    fn context_reports_history_availability() {
+        let empty = Document::context(None);
+        assert!(empty.document_id.is_none());
+        assert!(empty.revision.is_none());
+        assert!(!empty.can_undo && !empty.can_redo);
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        document.select(0);
+        let context = Document::context(Some(&document));
+        assert_eq!(context.revision, Some(0));
+        assert!(!context.can_undo && !context.can_redo);
+
+        document.move_selected([2.0, 2.0, 3.0]).unwrap();
+        let context = Document::context(Some(&document));
+        assert_eq!(context.revision, Some(1));
+        assert!(context.can_undo && !context.can_redo);
+
+        document.undo();
+        let context = Document::context(Some(&document));
+        assert_eq!(context.revision, Some(2));
+        assert!(!context.can_undo && context.can_redo);
     }
 
     #[test]
