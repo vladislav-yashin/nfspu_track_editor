@@ -1120,6 +1120,11 @@ impl Document {
         }
     }
 
+    /// Compares only the effective geometry bytes, which is all the current
+    /// allowlist can change. Racing lines, the exact start position and the
+    /// race direction are not compared: any future union operation that
+    /// touches them must extend [`WorkingState::differs_from`] as well, or a
+    /// net cancellation would silently discard a real change.
     fn gameplay_differs(&self, other: &Self) -> bool {
         if Arc::ptr_eq(&self.gameplay, &other.gameplay) {
             return false;

@@ -1971,7 +1971,10 @@ impl EditorTools {
             }));
         }
 
-        // Recheck the target and every required camera selection at publication.
+        // These rechecks are defense-in-depth, not live race handling: the
+        // handler holds the document mutex from the revision check through
+        // commit, so the target and selected cameras cannot change between
+        // preparation and publication. Keep them if the lock scope narrows.
         if let Err(error) = document.check_revision(&request.document_id, request.expected_revision)
         {
             return texture_error(error, "invalid_batch");
@@ -3245,6 +3248,738 @@ mod tests {
         assert_eq!(document.selected.unwrap(), 0);
         assert_eq!(document.selected_camera().unwrap().position, camera_before);
         assert_eq!(document.object(0).unwrap().transform, object_before);
+    }
+
+    const TWO_CAMERA_SCENE: &str = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nFirst\n\nCAMERA_ELEMENT 4\n7 8 9\n1 0 0 0 1 0 0 0 1\nSecond";
+
+    fn scene_document(
+        root: &std::path::Path,
+        scene: &str,
+        objects: Vec<crate::objects::Object>,
+    ) -> Document {
+        use nfs_formats::scn::Scene;
+        let mut document = Document::new(
+            root.to_owned(),
+            crate::document::track_fixture(),
+            scene.as_bytes().to_vec(),
+            &Scene::parse(scene).unwrap(),
+        )
+        .unwrap();
+        document.load_objects(objects, Some(Vec::new()), Vec::new());
+        document.select(0);
+        document
+    }
+
+    fn batch_group_document(root: &std::path::Path) -> Document {
+        use crate::objects::{Object, Transform};
+        const SCENE: &str = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nFirst";
+        let placement = |id, name: &str| {
+            Object::scene_placement(
+                id,
+                name.into(),
+                name.into(),
+                1,
+                Transform::new([10.0, 0.0, 10.0]),
+            )
+        };
+        let mut first = placement(0, "Linked A");
+        let mut second = placement(1, "Linked B");
+        first.model_group = Some(7);
+        second.model_group = Some(7);
+        scene_document(root, SCENE, vec![first, second])
+    }
+
+    fn batch_camera_document(root: &std::path::Path) -> Document {
+        use crate::objects::{Object, Transform};
+        let object = Object::scene_placement(
+            0,
+            "Placement".into(),
+            "Placement".into(),
+            1,
+            Transform::new([10.0, 0.0, 10.0]),
+        );
+        scene_document(root, TWO_CAMERA_SCENE, vec![object])
+    }
+
+    fn call_in_background(
+        host: &str,
+        session: &str,
+        id: u32,
+        name: &str,
+        arguments: Value,
+    ) -> std::thread::JoinHandle<Value> {
+        let host = host.to_owned();
+        let session = session.to_owned();
+        let name = name.to_owned();
+        std::thread::spawn(move || {
+            send_http(
+                &host,
+                &session,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .1
+        })
+    }
+
+    #[test]
+    fn batch_edit_applies_repeated_targets_in_order_over_http() {
+        let root = tempfile::tempdir().unwrap();
+        let document = batch_document(root.path());
+        let object_before = document.object(0).unwrap().transform;
+        let edge_before = document.edges.as_ref().unwrap().serialize().unwrap();
+        let original_surface = document
+            .surface_map()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.section == Some(1))
+            .unwrap()
+            .surface_type;
+        let first_surface = if original_surface == 5 { 6 } else { 5 };
+        let second_surface = if first_surface == 7 { 8 } else { 7 };
+        let surfaces_before = serde_json::to_value(document.surface_map().unwrap()).unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let response = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": [
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [10.0, 0.0, 10.0]}
+                    },
+                    {
+                        "tool": "rotate_object",
+                        "arguments": {"object_id": 0, "rotation_degrees": [0.0, 45.0, 0.0]}
+                    },
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [20.0, 0.0, 20.0]}
+                    },
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [20.0, 0.0, 20.0]}
+                    },
+                    {
+                        "tool": "replace_collision_edges",
+                        "arguments": {"replacements": [{"id": 0, "material": 32}]}
+                    },
+                    {
+                        "tool": "replace_collision_edges",
+                        "arguments": {"replacements": [{"id": 0, "material": 48}]}
+                    },
+                    {
+                        "tool": "assign_surfaces",
+                        "arguments": {
+                            "sections": [
+                                {"first_section": 1, "end_section": 2, "surface_type": first_surface}
+                            ]
+                        }
+                    },
+                    {
+                        "tool": "assign_surfaces",
+                        "arguments": {
+                            "sections": [
+                                {"first_section": 1, "end_section": 2, "surface_type": second_surface}
+                            ]
+                        }
+                    },
+                    {"tool": "delete_object", "arguments": {"object_id": 0}}
+                ]
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let result = &response["structuredContent"];
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["changed"], true);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 9);
+        for (index, step) in steps.iter().enumerate() {
+            assert_eq!(step["index"], json!(index));
+        }
+        assert_eq!(steps[0]["object"]["position"], json!([10.0, 0.0, 10.0]));
+        assert_eq!(steps[1]["object"]["position"], json!([10.0, 0.0, 10.0]));
+        assert_eq!(
+            steps[1]["object"]["rotation_degrees"],
+            json!([0.0, 45.0, 0.0])
+        );
+        assert_eq!(steps[2]["object"]["position"], json!([20.0, 0.0, 20.0]));
+        assert_eq!(
+            steps[2]["object"]["rotation_degrees"],
+            json!([0.0, 45.0, 0.0])
+        );
+        assert_eq!(steps[3]["changed"], false);
+        assert_eq!(steps[4]["affected_ids"], json!([0]));
+        assert_eq!(steps[5]["affected_ids"], json!([0]));
+        for (index, expected) in [(6, first_surface), (7, second_surface)] {
+            assert!(
+                steps[index]["surfaces"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["section"] == 1 && entry["surface_type"] == json!(expected)),
+                "{:#}",
+                steps[index]
+            );
+        }
+        assert_eq!(steps[8]["changed"], true);
+        assert_eq!(steps[8]["object"], Value::Null);
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert!(document.object(0).is_none());
+        let mut edge_after = edge_before.clone();
+        edge_after[4] = 48;
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            edge_after
+        );
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(8));
+        document.undo();
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            edge_before
+        );
+        assert_eq!(
+            serde_json::to_value(document.surface_map().unwrap()).unwrap(),
+            surfaces_before
+        );
+    }
+
+    #[test]
+    fn batch_edit_moves_linked_groups_and_member_edits_over_http() {
+        let root = tempfile::tempdir().unwrap();
+        let document = batch_group_document(root.path());
+        let first_before = document.object(0).unwrap().transform;
+        let second_before = document.object(1).unwrap().transform;
+        assert_eq!(first_before, second_before);
+        assert_eq!(document.object(0).unwrap().model_group, Some(7));
+        assert_eq!(document.object(1).unwrap().model_group, Some(7));
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let response = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": [
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [20.0, 0.0, 20.0]}
+                    },
+                    {
+                        "tool": "rotate_object",
+                        "arguments": {"object_id": 1, "rotation_degrees": [0.0, 90.0, 0.0]}
+                    },
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [30.0, 0.0, 30.0]}
+                    }
+                ]
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let result = &response["structuredContent"];
+        assert_eq!(result["revision"], 1);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["object"]["position"], json!([20.0, 0.0, 20.0]));
+        assert_eq!(steps[1]["object"]["position"], json!([20.0, 0.0, 20.0]));
+        assert_eq!(
+            steps[1]["object"]["rotation_degrees"],
+            json!([0.0, 90.0, 0.0])
+        );
+        assert_eq!(steps[2]["object"]["position"], json!([30.0, 0.0, 30.0]));
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        let first = document.object(0).unwrap().transform;
+        assert_eq!(first.position, [30.0, 0.0, 30.0]);
+        assert_eq!(first.rotation_degrees, [0.0, 90.0, 0.0]);
+        assert_eq!(document.object(1).unwrap().transform, first);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(3));
+        document.undo();
+        assert_eq!(document.object(0).unwrap().transform, first_before);
+        assert_eq!(document.object(1).unwrap().transform, second_before);
+    }
+
+    #[test]
+    fn batch_edit_rejects_a_camera_selection_changed_in_flight_over_http() {
+        let root = tempfile::tempdir().unwrap();
+        let document = batch_camera_document(root.path());
+        assert_eq!(document.cameras.len(), 2);
+        let camera_before = document.cameras[0].position;
+        let object_before = document.object(0).unwrap().transform;
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(context["revision"], 0);
+        assert_eq!(context["selected_camera"]["id"], 0);
+        let request = json!({
+            "document_id": context["document_id"],
+            "expected_revision": 0,
+            "operations": [
+                {
+                    "tool": "move_object",
+                    "arguments": {"object_id": 0, "position": [5.0, 0.0, 5.0]}
+                },
+                {
+                    "tool": "move_camera",
+                    "arguments": {"camera_id": 0, "position": [10.0, 2.0, -15.0]}
+                }
+            ]
+        });
+
+        let rejected = {
+            let mut active = shared.lock().unwrap();
+            active.as_mut().unwrap().select(0);
+            let caller = call_in_background(&host, &session, 20, "batch_edit", request.clone());
+            std::thread::sleep(Duration::from_millis(100));
+            active.as_mut().unwrap().select(1);
+            drop(active);
+            caller.join().unwrap()
+        };
+        assert_eq!(rejected["result"]["isError"], true, "{rejected:#}");
+        let error = &rejected["result"]["structuredContent"];
+        assert_eq!(error["code"], "conflict", "{rejected:#}");
+        assert_eq!(error["index"], 1, "{rejected:#}");
+        assert_eq!(error["tool"], "move_camera", "{rejected:#}");
+        assert_eq!(error["cause"]["code"], "conflict", "{rejected:#}");
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.revision(), 0);
+            assert_eq!(document.history_lengths(), (0, 0));
+            assert_eq!(document.selected, Some(1));
+            assert_eq!(document.object(0).unwrap().transform, object_before);
+            assert_eq!(document.cameras[0].position, camera_before);
+        }
+
+        shared.lock().unwrap().as_mut().unwrap().select(0);
+        let committed = tool(3, "batch_edit", request);
+        assert_ne!(committed["isError"], true, "{committed:#}");
+        assert_eq!(committed["structuredContent"]["revision"], 1);
+        let steps = committed["structuredContent"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["object"]["position"], json!([5.0, 0.0, 5.0]));
+        assert_eq!(steps[1]["position"], json!([10.0, 2.0, -15.0]));
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.selected, Some(0));
+            assert_eq!(document.cameras[0].position, [10.0, 2.0, -15.0]);
+            assert_eq!(document.cameras[1].position, [7.0, 8.0, 9.0]);
+            assert_eq!(document.history_lengths(), (1, 0));
+        }
+
+        let rejected = {
+            let mut active = shared.lock().unwrap();
+            active.as_mut().unwrap().select(0);
+            let caller = call_in_background(
+                &host,
+                &session,
+                21,
+                "batch_edit",
+                json!({
+                    "document_id": context["document_id"],
+                    "expected_revision": 1,
+                    "operations": [
+                        {
+                            "tool": "move_object",
+                            "arguments": {"object_id": 0, "position": [30.0, 0.0, 30.0]}
+                        },
+                        {
+                            "tool": "move_camera",
+                            "arguments": {"camera_id": 0, "position": [1.0, 1.0, 1.0]}
+                        }
+                    ]
+                }),
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            active.as_mut().unwrap().select(1);
+            drop(active);
+            caller.join().unwrap()
+        };
+        assert_eq!(rejected["result"]["isError"], true, "{rejected:#}");
+        let error = &rejected["result"]["structuredContent"];
+        assert_eq!(error["index"], 1, "{rejected:#}");
+        assert_eq!(error["tool"], "move_camera", "{rejected:#}");
+        {
+            let mut active = shared.lock().unwrap();
+            let document = active.as_mut().unwrap();
+            assert_eq!(document.revision(), 1);
+            assert_eq!(document.history_lengths(), (1, 0));
+            assert_eq!(document.selected, Some(1));
+            assert_eq!(
+                document.object(0).unwrap().transform.position,
+                [5.0, 0.0, 5.0]
+            );
+            assert_eq!(document.cameras[0].position, [10.0, 2.0, -15.0]);
+            document.undo();
+            assert_eq!(document.object(0).unwrap().transform, object_before);
+            assert_eq!(document.cameras[0].position, camera_before);
+            assert_eq!(document.selected, Some(1));
+        }
+    }
+
+    #[test]
+    fn batch_edit_failure_preserves_a_pending_redo_stack_over_http() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = batch_document(root.path());
+        let object_before = document.object(0).unwrap().transform;
+        let moved = [20.0, 0.0, 20.0];
+        document.edit_object(0, ObjectEdit::Move(moved)).unwrap();
+        document.undo();
+        let revision = document.revision();
+        assert_eq!(revision, 2);
+        assert_eq!(document.history_lengths(), (0, 1));
+        let dirty_before = document.has_unsaved_changes();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(context["revision"], json!(revision));
+        assert_eq!(context["can_redo"], true);
+        let response = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": revision,
+                "operations": [
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [30.0, 0.0, 30.0]}
+                    },
+                    {"tool": "delete_object", "arguments": {"object_id": 999}}
+                ]
+            }),
+        );
+        assert_eq!(response["isError"], true, "{response:#}");
+        let error = &response["structuredContent"];
+        assert_eq!(error["index"], 1, "{response:#}");
+        assert_eq!(error["tool"], "delete_object", "{response:#}");
+        assert!(
+            error["cause"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Object does not exist"),
+            "{response:#}"
+        );
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (0, 1));
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+        assert_eq!(document.selected, Some(0));
+        assert_eq!(document.has_unsaved_changes(), dirty_before);
+        document.redo();
+        assert_eq!(document.revision(), revision + 1);
+        assert_eq!(document.object(0).unwrap().transform.position, moved);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert!(!document.can_redo());
+    }
+
+    #[test]
+    fn batch_edit_cancels_net_zero_and_preserves_a_pending_redo_over_http() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = batch_document(root.path());
+        let object_before = document.object(0).unwrap().transform;
+        document
+            .edit_object(0, ObjectEdit::Move([20.0, 0.0, 0.0]))
+            .unwrap();
+        document.undo();
+        let revision = document.revision();
+        assert_eq!(document.history_lengths(), (0, 1));
+        let mut temporary = object_before.position;
+        temporary[0] += 1.0;
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let response = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": revision,
+                "operations": [
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": temporary}
+                    },
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": object_before.position}
+                    }
+                ]
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let result = &response["structuredContent"];
+        assert_eq!(result["revision"], json!(revision));
+        assert_eq!(result["changed"], false);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert!(
+            steps.iter().all(|step| step["changed"] == true),
+            "{steps:#?}"
+        );
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (0, 1));
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+        document.redo();
+        assert_eq!(
+            document.object(0).unwrap().transform.position,
+            [20.0, 0.0, 0.0]
+        );
+        assert_eq!(document.history_lengths(), (1, 0));
+    }
+
+    #[test]
+    fn batch_edit_accepts_256_operations_and_rejects_257_over_http() {
+        let root = tempfile::tempdir().unwrap();
+        let document = batch_document(root.path());
+        let object_before = document.object(0).unwrap().transform;
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let operations = |count: usize| {
+            Value::Array(
+                (1..=count)
+                    .map(|index| {
+                        json!({
+                            "tool": "move_object",
+                            "arguments": {
+                                "object_id": 0,
+                                "position": [index as f32, 0.0, 0.0]
+                            }
+                        })
+                    })
+                    .collect(),
+            )
+        };
+
+        let oversized = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": operations(257),
+            }),
+        );
+        let error = &oversized["structuredContent"];
+        assert_eq!(error["code"], "invalid_batch", "{oversized:#}");
+        assert!(
+            error["message"].as_str().unwrap().contains("257"),
+            "{oversized:#}"
+        );
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.revision(), 0);
+            assert_eq!(document.history_lengths(), (0, 0));
+            assert_eq!(document.object(0).unwrap().transform, object_before);
+        }
+
+        let committed = tool(
+            4,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": operations(256),
+            }),
+        );
+        assert_ne!(committed["isError"], true, "{committed:#}");
+        let result = &committed["structuredContent"];
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["changed"], true);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 256);
+        assert_eq!(steps[0]["index"], 0);
+        assert_eq!(steps[0]["tool"], "move_object");
+        assert_eq!(steps[0]["object"]["position"], json!([1.0, 0.0, 0.0]));
+        assert_eq!(steps[255]["index"], 255);
+        assert_eq!(steps[255]["object"]["position"], json!([256.0, 0.0, 0.0]));
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(
+            document.object(0).unwrap().transform.position,
+            [256.0, 0.0, 0.0]
+        );
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(256));
+        document.undo();
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+        assert_eq!(document.history_lengths(), (0, 1));
+        document.redo();
+        assert_eq!(
+            document.object(0).unwrap().transform.position,
+            [256.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn batch_edit_rejects_unsafe_tools_without_side_effects_over_http() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let document = batch_document(root.path());
+        let object_before = document.object(0).unwrap().transform;
+        let camera_before = document.selected_camera().unwrap().position;
+        let edge_before = document.edges.as_ref().unwrap().serialize().unwrap();
+        let surfaces_before = serde_json::to_value(document.surface_map().unwrap()).unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let rejected = [
+            ("not_a_tool", json!({})),
+            (
+                "batch_edit",
+                json!({
+                    "operations": [
+                        {"tool": "delete_object", "arguments": {"object_id": 0}}
+                    ]
+                }),
+            ),
+            ("save_changes", json!({})),
+            (
+                "export_enhanced_package",
+                json!({"staging_directory": staging.path(), "name": "Rejected"}),
+            ),
+            ("import_object", json!({})),
+            ("replace_track_texture", json!({})),
+            ("undo", json!({})),
+            ("redo", json!({})),
+        ];
+        for (offset, (tool_name, arguments)) in rejected.into_iter().enumerate() {
+            let response = tool(
+                3 + offset as u32,
+                "batch_edit",
+                json!({
+                    "document_id": context["document_id"],
+                    "expected_revision": 0,
+                    "operations": [
+                        {
+                            "tool": "move_object",
+                            "arguments": {"object_id": 0, "position": [20.0, 0.0, 20.0]}
+                        },
+                        {"tool": tool_name, "arguments": arguments}
+                    ]
+                }),
+            );
+            assert_eq!(response["isError"], true, "{response:#}");
+            let error = &response["structuredContent"];
+            assert_eq!(error["code"], "invalid_batch", "{response:#}");
+            assert_eq!(error["index"], 1, "{response:#}");
+            assert_eq!(error["tool"], tool_name, "{response:#}");
+            assert!(
+                error["message"].as_str().unwrap().contains("Allowed tools"),
+                "{response:#}"
+            );
+        }
+        assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
+        assert!(!endpoint.has_pending_history());
+        assert!(endpoint.take_open_request().is_none());
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.revision(), 0);
+        assert_eq!(document.history_lengths(), (0, 0));
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+        assert_eq!(document.selected_camera().unwrap().position, camera_before);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            edge_before
+        );
+        assert_eq!(
+            serde_json::to_value(document.surface_map().unwrap()).unwrap(),
+            surfaces_before
+        );
     }
 
     #[test]
