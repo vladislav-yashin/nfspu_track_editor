@@ -562,7 +562,9 @@ Failed preflight returns `isError: true` and a `structuredContent` object with `
 | `invalid_racing_line`, `off_road_start` | Supply one racing-line point per new slice within the new road corridor or clear the authored line. For an off-road start, move it onto the road or clear it. Look for `point_index` or `position`. |
 | `circuit_edge_override` | Restore the generated EDG if it is missing or directly edited. When a record differs, `edge_id` can identify it. Use route barrier settings to carry the intended change. |
 | `circuit_mesh_override`, `circuit_primitive_surface_override` | Restore the generated road geometry or express a primitive surface edit as a route section assignment. Look for `article_id` and, when available, `primitive_id`. |
-| `circuit_visual_road`, `circuit_article_id_conflict` | Placed GLB road geometry must cover the replacement ribbon. In the imported-road starter workflow, resizing can also fail closed with `circuit_article_id_conflict` when authored articles follow generated starter visuals and removing those runs would shift an authored `article_id`. |
+| `circuit_visual_road` | The visual road could not be read or prepared, or no GLB visual road is imported and placed. Import and place a GLB visual road if one is missing. |
+| `circuit_visual_coverage` | Placed GLB road geometry does not cover the replacement ribbon. Align the visual road or revise the proposed ribbon. |
+| `circuit_article_id_conflict` | Shrinking would remove generated articles and shift an authored `article_id`. Widening appends extra generated articles after authored articles without shifting their IDs. |
 
 `update_circuit` edits the active document only. Map bytes are replaced with the generator's fixed map content during staging; the map bytes are not derived from the route shape. Save is disabled while a route update is pending, and direct save callers get `Stage the regenerated circuit to save its changes`. Use **Stage track…** or `stage_track` with the resulting revision and a separate staging directory to build and validate the updated package; the source package stays intact.
 

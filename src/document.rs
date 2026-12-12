@@ -4516,6 +4516,7 @@ pub(crate) mod tests {
     fn shrinking_a_generated_circuit_remaps_surviving_objects_and_retires_excess_runs() {
         use crate::{
             circuit::{self, tests::oval},
+            crp_export::{copy_parts, write_circuit},
             document::circuit_update::tests::resized,
         };
         use nfs_formats::crp::Crp;
@@ -4530,7 +4531,7 @@ pub(crate) mod tests {
         let source = with_unchanged_sources(&[template.path()], || {
             circuit::generate(&larger, template.path(), "coastal", packages.path(), &[]).unwrap()
         });
-        seed_circuit_scenery(&source, id);
+        let scenery = seed_circuit_scenery(&source, id);
         let roots = [template.path(), source.as_path()];
         let mut document = with_unchanged_sources(&roots, || reopen_circuit(&source, id));
         let scenery_id = circuit_scenery(&document).id;
@@ -4587,6 +4588,12 @@ pub(crate) mod tests {
         let bytes = &reopened.track_geometry;
         let crp = Crp::parse(bytes).unwrap();
         let articles = crp.articles(bytes).unwrap();
+        // Compare the authored article independently of its offsets in the staged CRP.
+        let staged_scenery = copy_parts(&crp, bytes, &articles[0].parts).unwrap();
+        assert_eq!(
+            write_circuit(vec![staged_scenery], vec![]).unwrap(),
+            write_circuit(vec![scenery], vec![]).unwrap()
+        );
         let mut reopened_objects = generated_objects(&reopened)
             .into_values()
             .collect::<Vec<_>>();
