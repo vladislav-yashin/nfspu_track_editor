@@ -10,10 +10,12 @@ use crate::{
     collision_edges::{self, EdgeAddition, EdgeEditError, EdgeReplacement, EffectiveEdge},
     collision_probe::CarBox,
     document::{
-        Document, EditConflict, HistoryAction, HistoryResult, MoveRequest, ObjectEdit, Position,
+        Document, EditConflict, HistoryAction, HistoryResult, InvalidObjectEdit, MissingObject,
+        MoveRequest, ObjectEdit, Position, SnapError,
         circuit_update::{CircuitUpdateGameplay, IndexedReplacements},
     },
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
+    objects::ScaleError,
     textures::MAX_PNG_BYTES,
     track_geometry::{self, SliceAvailability, SliceSource, TrackSnapshot},
     viewport::{
@@ -1109,6 +1111,25 @@ struct RotateObjectRequest {
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+struct ScaleObjectRequest {
+    #[serde(flatten)]
+    target: ObjectTarget,
+    /// Absolute local XYZ scale multiplier. Every value must be finite and positive.
+    scale: Position,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct DuplicateObjectRequest {
+    #[serde(flatten)]
+    target: ObjectTarget,
+    /// World-space XYZ offset applied to every clone. Defaults to zero.
+    #[serde(default)]
+    offset: Position,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct ObjectTexturesRequest {
     document_id: String,
     object_id: usize,
@@ -2003,6 +2024,39 @@ pub(crate) fn object_edit_for_test(
         ObjectEdit::Move(position),
     )
     .0
+}
+
+/// Maps object transform failures onto the structured error codes documented
+/// for the placement tools.
+fn object_transform_error(error: anyhow::Error, fallback: &'static str) -> CallToolResult {
+    let code = if error.is::<EditConflict>() {
+        "conflict"
+    } else if error.is::<MissingObject>() {
+        "invalid_object"
+    } else if error.is::<InvalidObjectEdit>() {
+        "invalid_object_edit"
+    } else if let Some(scale) = error.downcast_ref::<ScaleError>() {
+        if *scale == ScaleError::Unsupported {
+            "unsupported_target"
+        } else {
+            "invalid_scale"
+        }
+    } else if let Some(snap) = error.downcast_ref::<SnapError>() {
+        match snap {
+            SnapError::Unsupported => "unsupported_target",
+            SnapError::NoSurface => "no_surface",
+            SnapError::NoBounds => "no_bounds",
+            SnapError::UnsupportedNumericalConfiguration => "unsupported_numerical_configuration",
+        }
+    } else if let Some(gameplay) = error.downcast_ref::<crate::circuit_gameplay::GameplayError>() {
+        return CallToolResult::structured_error(json!(gameplay));
+    } else {
+        fallback
+    };
+    CallToolResult::structured_error(json!({
+        "code": code,
+        "message": error.to_string(),
+    }))
 }
 
 #[tool_router]
@@ -3061,6 +3115,81 @@ impl EditorTools {
     )]
     fn delete_object(&self, Parameters(target): Parameters<ObjectTarget>) -> CallToolResult {
         self.apply_object_edit(target, ObjectEdit::Delete)
+    }
+
+    #[tool(
+        description = "Set the absolute local XYZ scale multiplier of a forward scene placement. Every live member of a split model changes in one Undo step; values must be finite and positive."
+    )]
+    fn scale_object(&self, Parameters(request): Parameters<ScaleObjectRequest>) -> CallToolResult {
+        let mut document = self.document.lock().expect("editor state");
+        let result = (|| {
+            let document = document.as_mut().ok_or(EditConflict)?;
+            document.check_revision(
+                &request.target.document_id,
+                request.target.expected_revision,
+            )?;
+            document
+                .scale_object(request.target.object_id, request.scale)
+                .map(|result| json!(result))
+        })();
+        match result {
+            Ok(result) => {
+                self.ui.request_repaint();
+                CallToolResult::structured(result)
+            }
+            Err(error) => object_transform_error(error, "unsupported_target"),
+        }
+    }
+
+    #[tool(
+        description = "Duplicate a forward scene placement and every live member of its split model with fresh IDs and shared assets. The optional world-space XYZ offset defaults to zero."
+    )]
+    fn duplicate_object(
+        &self,
+        Parameters(request): Parameters<DuplicateObjectRequest>,
+    ) -> CallToolResult {
+        let mut document = self.document.lock().expect("editor state");
+        let result = (|| {
+            let document = document.as_mut().ok_or(EditConflict)?;
+            document.check_revision(
+                &request.target.document_id,
+                request.target.expected_revision,
+            )?;
+            document
+                .duplicate_object(request.target.object_id, request.offset)
+                .map(|result| json!(result))
+        })();
+        match result {
+            Ok(result) => {
+                self.ui.request_repaint();
+                CallToolResult::structured(result)
+            }
+            Err(error) => object_transform_error(error, "unsupported_target"),
+        }
+    }
+
+    #[tool(
+        description = "Move a forward scene placement and every live member of its split model vertically onto the highest drivable collision patch at or below its pivot. Absolute Y coordinates must stay within ±256 m and the resulting contact must be a stable rigid f32 placement."
+    )]
+    fn snap_object_to_ground(
+        &self,
+        Parameters(target): Parameters<ObjectTarget>,
+    ) -> CallToolResult {
+        let mut document = self.document.lock().expect("editor state");
+        let result = (|| {
+            let document = document.as_mut().ok_or(EditConflict)?;
+            document.check_revision(&target.document_id, target.expected_revision)?;
+            document
+                .snap_object_to_active_ground(target.object_id)
+                .map(|result| json!(result))
+        })();
+        match result {
+            Ok(result) => {
+                self.ui.request_repaint();
+                CallToolResult::structured(result)
+            }
+            Err(error) => object_transform_error(error, "cannot_snap"),
+        }
     }
 
     #[tool(
@@ -9007,6 +9136,468 @@ mod tests {
             .unwrap()
             .1
         }
+    }
+
+    #[test]
+    fn readme_object_transform_examples_replay_over_http() {
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::transform_fixture(source.path());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 4);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let structured = |id, name, arguments| {
+            let response = tool(id, name, arguments);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let context = |id| structured(id, "get_editor_context", json!({}));
+
+        let tools = call(2, "tools/list", json!({}));
+        for (name, extra) in [
+            ("scale_object", Some("scale")),
+            ("duplicate_object", Some("offset")),
+            ("snap_object_to_ground", None),
+        ] {
+            let tool = tools["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is not discoverable: {tools:#}"));
+            let schema = &tool["inputSchema"];
+            let required = schema["required"].as_array().unwrap();
+            for field in ["document_id", "expected_revision", "object_id"] {
+                assert!(
+                    required.iter().any(|required| required == field),
+                    "{name} does not require {field}: {schema:#}"
+                );
+                assert!(
+                    schema["properties"][field].is_object(),
+                    "{name}: {schema:#}"
+                );
+            }
+            if let Some(extra) = extra {
+                assert!(
+                    schema["properties"][extra].is_object(),
+                    "{name} has no {extra}: {schema:#}"
+                );
+            }
+        }
+        let snap_schema = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "snap_object_to_ground")
+            .unwrap();
+        let snap_required = snap_schema["inputSchema"]["required"].as_array().unwrap();
+        assert_eq!(snap_required.len(), 3);
+
+        let target = |revision| {
+            json!({
+                "document_id": document_id,
+                "expected_revision": revision,
+                "object_id": 0,
+            })
+        };
+        let mut scale = target(0);
+        scale["scale"] = json!([2.0, 1.0, 0.5]);
+        let scaled = structured(3, "scale_object", scale.clone());
+        assert_eq!(scaled["revision"], 1, "{scaled:#}");
+        assert_eq!(scaled["changed"], true);
+        assert_eq!(scaled["object_ids"], json!([0, 1]));
+        assert_eq!(scaled["placements"].as_array().unwrap().len(), 2);
+        for placement in scaled["placements"].as_array().unwrap() {
+            assert_eq!(placement["scale"], json!([2.0, 1.0, 0.5]));
+            let expected_x = if placement["object_id"].as_u64() == Some(0) {
+                0.0
+            } else {
+                4.0
+            };
+            assert_eq!(placement["position"], json!([expected_x, 10.0, 0.0]));
+        }
+
+        let stale_revision = tool(4, "scale_object", scale.clone());
+        assert_eq!(
+            stale_revision["structuredContent"]["code"], "conflict",
+            "{stale_revision:#}"
+        );
+        let mut stale_document = target(1);
+        stale_document["document_id"] = json!("00000000-0000-0000-0000-000000000000");
+        stale_document["scale"] = json!([2.0, 1.0, 0.5]);
+        let stale = tool(5, "scale_object", stale_document);
+        assert_eq!(stale["structuredContent"]["code"], "conflict", "{stale:#}");
+
+        let mut unchanged_scale = target(1);
+        unchanged_scale["scale"] = json!([2.0, 1.0, 0.5]);
+        let unchanged = structured(6, "scale_object", unchanged_scale);
+        assert_eq!(unchanged["revision"], 1);
+        assert_eq!(unchanged["changed"], false);
+
+        let mut duplicate = target(1);
+        duplicate["offset"] = json!([12.0, 0.0, -3.0]);
+        let duplicated = structured(7, "duplicate_object", duplicate);
+        assert_eq!(duplicated["revision"], 2, "{duplicated:#}");
+        assert_eq!(duplicated["changed"], true);
+        assert_eq!(duplicated["object_ids"], json!([2, 3]));
+        assert_eq!(duplicated["model_group"], 2);
+        for (index, placement) in duplicated["placements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let target_x = [0.0, 4.0][index];
+            assert_eq!(placement["position"], json!([target_x + 12.0, 10.0, -3.0]));
+            assert_eq!(placement["scale"], json!([2.0, 1.0, 0.5]));
+        }
+        let clone_placements = duplicated["placements"].clone();
+
+        let duplicate_target = |revision| {
+            json!({
+                "document_id": document_id,
+                "expected_revision": revision,
+            })
+        };
+        let undo_duplicate = structured(8, "undo", duplicate_target(2));
+        assert_eq!(undo_duplicate["revision"], 3);
+        assert_eq!(undo_duplicate["changed"], true);
+        let hidden = structured(9, "list_objects", json!({}));
+        assert_eq!(hidden["objects"].as_array().unwrap().len(), 2);
+        assert!(
+            hidden["objects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|object| object["id"] != 2 && object["id"] != 3)
+        );
+        let redo_duplicate = structured(10, "redo", duplicate_target(3));
+        assert_eq!(redo_duplicate["revision"], 4);
+        let restored = structured(11, "list_objects", json!({}));
+        let restored_clones: Vec<_> = restored["objects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|object| object["id"] == 2 || object["id"] == 3)
+            .cloned()
+            .collect();
+        assert_eq!(restored_clones.len(), 2);
+        for (index, object) in restored_clones.iter().enumerate() {
+            assert_eq!(object["position"], clone_placements[index]["position"]);
+            assert_eq!(
+                object["rotation_degrees"],
+                clone_placements[index]["rotation_degrees"]
+            );
+        }
+
+        let snapped = structured(12, "snap_object_to_ground", target(4));
+        assert_eq!(snapped["revision"], 5, "{snapped:#}");
+        assert_eq!(snapped["changed"], true);
+        assert_eq!(snapped["object_ids"], json!([0, 1]));
+        assert_eq!(snapped["contact_height"], 2.5);
+        assert_eq!(snapped["article_id"], 0);
+        for (index, placement) in snapped["placements"].as_array().unwrap().iter().enumerate() {
+            let expected_x = [0.0, 4.0][index];
+            assert_eq!(placement["position"], json!([expected_x, 22.5, 0.0]));
+            assert_eq!(placement["scale"], json!([2.0, 1.0, 0.5]));
+        }
+        let snapped_placements = snapped["placements"].clone();
+
+        let noop = structured(13, "snap_object_to_ground", target(5));
+        assert_eq!(noop["revision"], 5);
+        assert_eq!(noop["changed"], false);
+        assert_eq!(noop["placements"], snapped_placements);
+
+        let undo_snap = structured(14, "undo", duplicate_target(5));
+        assert_eq!(undo_snap["revision"], 6);
+        let unsnapped = structured(15, "list_objects", json!({}));
+        for object in unsnapped["objects"].as_array().unwrap() {
+            if object["id"].as_u64() == Some(0) || object["id"].as_u64() == Some(1) {
+                let expected_x = if object["id"].as_u64() == Some(0) {
+                    0.0
+                } else {
+                    4.0
+                };
+                assert_eq!(object["position"], json!([expected_x, 10.0, 0.0]));
+            }
+        }
+        let redo_snap = structured(16, "redo", duplicate_target(6));
+        assert_eq!(redo_snap["revision"], 7);
+        let resnapped = structured(17, "list_objects", json!({}));
+        for object in resnapped["objects"].as_array().unwrap() {
+            if object["id"].as_u64() == Some(0) || object["id"].as_u64() == Some(1) {
+                let expected_x = if object["id"].as_u64() == Some(0) {
+                    0.0
+                } else {
+                    4.0
+                };
+                assert_eq!(object["position"], json!([expected_x, 22.5, 0.0]));
+            }
+        }
+
+        // Invalid operations and stale targets leave revision, history,
+        // placements and selection untouched.
+        let before_invalid = structured(18, "list_objects", json!({}));
+        let before_context = context(19);
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.history_depths(),
+                document.selected_object_id,
+                document
+                    .objects()
+                    .map(|object| {
+                        (
+                            object.id,
+                            object.transform,
+                            object.placement().scale,
+                            object.model_group,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before_snapshot = snapshot();
+        let mut invalid_scale = target(7);
+        invalid_scale["scale"] = json!([0.0, 1.0, 1.0]);
+        let invalid_scale = tool(20, "scale_object", invalid_scale);
+        assert_eq!(
+            invalid_scale["structuredContent"]["code"], "invalid_scale",
+            "{invalid_scale:#}"
+        );
+        let mut invalid_duplicate = target(7);
+        invalid_duplicate["object_id"] = json!(99);
+        let invalid_duplicate = tool(21, "duplicate_object", invalid_duplicate);
+        assert_eq!(
+            invalid_duplicate["structuredContent"]["code"], "invalid_object",
+            "{invalid_duplicate:#}"
+        );
+        let mut missing = target(7);
+        missing["object_id"] = json!(99);
+        let missing = tool(22, "snap_object_to_ground", missing);
+        assert_eq!(
+            missing["structuredContent"]["code"], "invalid_object",
+            "{missing:#}"
+        );
+        assert_eq!(structured(23, "list_objects", json!({})), before_invalid);
+        let after_context = context(24);
+        assert_eq!(after_context["revision"], 7);
+        assert_eq!(after_context["can_undo"], before_context["can_undo"]);
+        assert_eq!(after_context["can_redo"], before_context["can_redo"]);
+        assert_eq!(snapshot(), before_snapshot);
+        let selected = structured(25, "get_selected_object", json!({}));
+        assert_eq!(selected["selected_object"]["id"], 1);
+
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn snap_rejects_a_far_xz_target_without_touching_the_document() {
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::transform_fixture(source.path());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let target = |revision| {
+            json!({
+                "document_id": document_id,
+                "expected_revision": revision,
+                "object_id": 0,
+            })
+        };
+        let mut movement = target(0);
+        movement["position"] = json!([1.0e9, 10.0, 0.0]);
+        let moved = tool(3, "move_object", movement);
+        assert_eq!(moved["structuredContent"]["revision"], 1, "{moved:#}");
+
+        let before = tool(4, "list_objects", json!({}));
+        let before_context = tool(5, "get_editor_context", json!({}));
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_depths(),
+                document.selected_object_id,
+                document.has_unsaved_changes(),
+                document
+                    .objects()
+                    .map(|object| (object.id, object.placement()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before_snapshot = snapshot();
+
+        let response = tool(6, "snap_object_to_ground", target(1));
+        assert_eq!(
+            response["structuredContent"]["code"], "unsupported_numerical_configuration",
+            "{response:#}"
+        );
+        assert_eq!(tool(7, "list_objects", json!({})), before);
+        let after_context = tool(8, "get_editor_context", json!({}));
+        assert_eq!(after_context["revision"], before_context["revision"]);
+        assert_eq!(after_context["can_undo"], before_context["can_undo"]);
+        assert_eq!(after_context["can_redo"], before_context["can_redo"]);
+        assert_eq!(snapshot(), before_snapshot);
+    }
+
+    #[test]
+    fn duplicate_resolves_revision_before_rejecting_a_nonfinite_offset() {
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::transform_fixture(source.path());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let before = tool(2, "list_objects", json!({}));
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_depths(),
+                document.selected_object_id,
+                document.has_unsaved_changes(),
+                document
+                    .objects()
+                    .map(|object| (object.id, object.placement()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before_snapshot = snapshot();
+
+        let stale = json!({
+            "document_id": document_id,
+            "expected_revision": 99,
+            "object_id": 0,
+            "offset": [3.5e38, 0.0, 0.0],
+        });
+        let response = tool(3, "duplicate_object", stale);
+        assert_eq!(
+            response["structuredContent"]["code"], "conflict",
+            "{response:#}"
+        );
+
+        let current = json!({
+            "document_id": document_id,
+            "expected_revision": 0,
+            "object_id": 0,
+            "offset": [3.5e38, 0.0, 0.0],
+        });
+        let response = tool(4, "duplicate_object", current);
+        assert_eq!(
+            response["structuredContent"]["code"], "invalid_object_edit",
+            "{response:#}"
+        );
+        assert_eq!(tool(5, "list_objects", json!({})), before);
+        assert_eq!(snapshot(), before_snapshot);
+
+        let moved = tool(
+            6,
+            "move_object",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_id": 0,
+                "position": [3.0e38, 10.0, 0.0],
+            }),
+        );
+        assert_eq!(moved["structuredContent"]["revision"], 1, "{moved:#}");
+        let before_overflow = snapshot();
+        let response = tool(
+            7,
+            "duplicate_object",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 1,
+                "object_id": 0,
+                "offset": [3.0e38, 0.0, 0.0],
+            }),
+        );
+        assert_eq!(
+            response["structuredContent"]["code"], "invalid_object_edit",
+            "{response:#}"
+        );
+        assert_eq!(snapshot(), before_overflow);
+    }
+
+    #[test]
+    fn failed_group_scale_over_http_rolls_back_every_observable_state() {
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::mixed_scale_fixture(source.path());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let before = tool(2, "list_objects", json!({}));
+        let before_context = tool(3, "get_editor_context", json!({}));
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_depths(),
+                document.selected_object_id,
+                document.has_unsaved_changes(),
+                document
+                    .objects()
+                    .map(|object| (object.id, object.placement()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before_snapshot = snapshot();
+        let request = json!({
+            "document_id": document_id,
+            "expected_revision": before["structuredContent"]["revision"].clone(),
+            "object_id": 0,
+            "scale": [2.0, 1.0, 0.5],
+        });
+        let response = tool(4, "scale_object", request);
+        assert_eq!(
+            response["structuredContent"]["code"], "invalid_scale",
+            "{response:#}"
+        );
+        assert_eq!(tool(5, "list_objects", json!({})), before);
+        let after_context = tool(6, "get_editor_context", json!({}));
+        assert_eq!(after_context["revision"], before_context["revision"]);
+        assert_eq!(after_context["can_undo"], before_context["can_undo"]);
+        assert_eq!(after_context["can_redo"], before_context["can_redo"]);
+        assert_eq!(snapshot(), before_snapshot);
     }
 
     #[test]

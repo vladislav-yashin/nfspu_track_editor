@@ -7,7 +7,7 @@ use crate::{
     collision_probe::{self, CarBox, Probe},
     crp_export::{self, PrimitiveId},
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use nfs_assets::track::TrackAssets;
 use nfs_formats::{
     crp::{Base, Crp, tags},
@@ -408,7 +408,7 @@ impl Document {
         crp_export::rotate_circuit_slices(geometry, from, to, slices.len())
     }
 
-    fn active_collision(&self) -> Result<(TrackAssets, TriangleGrid)> {
+    pub(super) fn collision_assets(&self, start_forward: Option<Scene>) -> Result<TrackAssets> {
         if self.track_geometry.is_empty() {
             return Err(GameplayError::new(
                 "no_collision_data",
@@ -420,8 +420,8 @@ impl Document {
         track.crp_data =
             nfs_formats::refpack::maybe_decompress(&self.gameplay_geometry_bytes()?)?.into_owned();
         track.crp = Crp::parse(&track.crp_data)?;
-        if self.object_scene.is_some() {
-            track.start_forward = Some(Scene::parse(std::str::from_utf8(&self.scene_bytes()?)?)?);
+        if let Some(scene) = start_forward {
+            track.start_forward = Some(scene);
         }
         if let Some(route) = self.generated_circuit()? {
             track.reverse = route.gameplay.direction == Some(Direction::Backward);
@@ -429,6 +429,16 @@ impl Document {
                 track.start_backward = track.start_forward.clone();
             }
         }
+        Ok(track)
+    }
+
+    pub(super) fn active_collision(&self) -> Result<(TrackAssets, TriangleGrid)> {
+        let start_forward = if self.object_scene.is_some() {
+            Some(Scene::parse(std::str::from_utf8(&self.scene_bytes()?)?)?)
+        } else {
+            None
+        };
+        let track = self.collision_assets(start_forward)?;
         let materials = track.materials()?;
         let geometry = track.build_geometry()?;
         let grid = geometry.collision_grid(20.0, &|material| {
@@ -437,6 +447,39 @@ impl Document {
                 .map_or(0, |material| material.flags)
         });
         Ok((track, grid))
+    }
+
+    /// Collision triangles that cover `pivot`'s plan, with the addressed
+    /// group's own scene placements left out.
+    ///
+    /// Other scene placements and the track's world collision stay in the
+    /// candidate set. Collecting only the triangles that cover the pivot keeps
+    /// the query independent of the full scene extent, so a far-away placement
+    /// cannot force a dense grid allocation.
+    pub(super) fn snap_candidates(
+        &self,
+        pivot: glam::Vec3,
+        excluded: &[usize],
+    ) -> Result<Vec<nfs_physics::collision::Triangle>> {
+        let start_forward = if self.object_scene.is_some() {
+            let source = self
+                .object_scene
+                .as_ref()
+                .context("This track has no editable forward scene")?;
+            let bytes =
+                crate::objects::write_scn_without(source, self.scene_objects(), |object| {
+                    excluded.contains(&object.id)
+                })?;
+            Some(Scene::parse(std::str::from_utf8(&bytes)?)?)
+        } else {
+            None
+        };
+        let track = self.collision_assets(start_forward)?;
+        let materials = track.materials()?;
+        let geometry = track.build_geometry()?;
+        Ok(collision_probe::collision_triangles_near(
+            &geometry, &materials, pivot,
+        ))
     }
 
     pub(crate) fn probe_collision(
