@@ -19,6 +19,9 @@ pub mod mesh_edit;
 mod object_import;
 mod objects;
 mod settings;
+// Read-only terrain eligibility layer for the `edit_terrain` tool registered in
+// a later change.
+pub mod terrain_edit;
 mod textures;
 mod theme;
 mod track_geometry;
