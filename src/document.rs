@@ -937,11 +937,12 @@ impl Document {
     /// value: the resulting group bottom may sit at most a rounding step above
     /// the contact and never below it, which keeps a repeated strict at-or-below
     /// query on the same patch. Contact, current and proposed member pivots and
-    /// current and proposed drawable bounds must stay finite and within
-    /// `[-256, 256]` on Y; anything outside is rejected as an unsupported
-    /// numerical configuration before any edit. Within that range the proposed
-    /// placements, drawable bounds, per-member realized displacement, pairwise
-    /// member-Y separations and repeated contact are validated before commit.
+    /// every member's current and proposed drawable lower bound must stay finite
+    /// and within `[-256, 256]` on Y; anything outside is rejected as an
+    /// unsupported numerical configuration before any edit. Within that range
+    /// the proposed placements, drawable bounds, per-member realized
+    /// displacement, pairwise member-Y separations and repeated contact are
+    /// validated before commit.
     /// Configurations that would lose a pivot-relative offset, diverge between
     /// members or move again on an immediate resnap fail with
     /// [`SnapError::UnsupportedNumericalConfiguration`] instead of pinning the
@@ -965,18 +966,20 @@ impl Document {
                 .collect(),
             None => vec![id],
         };
-        let contact = collision_probe::ground_hit(grid, pivot).ok_or(SnapError::NoSurface)?;
-        let epsilon = f64::from(SNAP_EPSILON);
         // The supported range keeps every f32 ULP small enough for a common
         // rounded offset to preserve the group and an exact repeated contact.
-        // Check the contact and current member pivots before computing or
-        // committing anything, then the drawable lower bound below.
-        ensure_snap_range(contact.height)?;
+        // Validate the whole current group before any collision query: every
+        // member pivot and every member drawable bound must be representable,
+        // so an out-of-range placement reports an unsupported configuration
+        // instead of a missing surface. `group_lowest_y` checks each member
+        // bound before reducing to the group minimum.
         for &member_id in &member_ids {
             ensure_snap_range(self.objects[member_id].placement().transform.position[1])?;
         }
         let bottom = self.group_lowest_y(&member_ids)?;
-        ensure_snap_range(bottom)?;
+        let contact = collision_probe::ground_hit(grid, pivot).ok_or(SnapError::NoSurface)?;
+        let epsilon = f64::from(SNAP_EPSILON);
+        ensure_snap_range(contact.height)?;
         // The resting decision follows the actual drawable bottom and is
         // one-sided: a bottom below the contact is buried geometry and must
         // move, even when the gap is smaller than the resting epsilon.
@@ -1017,8 +1020,9 @@ impl Document {
                 before.push(placement);
                 proposed.push((member_id, after));
             }
+            // Validate every proposed member bound inside the helper before it
+            // reduces to the group minimum.
             let proposed_bottom = self.group_lowest_y_with(&member_ids, &proposed)?;
-            ensure_snap_range(proposed_bottom)?;
             let target_y = proposed
                 .iter()
                 .find_map(|(member_id, placement)| {
@@ -1106,23 +1110,22 @@ impl Document {
         })
     }
 
-    /// Lowest world-space vertex across the given live placements.
+    /// Lowest drawable world-space vertex of every live placement, optionally
+    /// after substituting proposed placements.
+    ///
+    /// Each member bound is range-checked independently, before the caller
+    /// reduces the group to one minimum: an out-of-range peer can otherwise
+    /// hide behind an in-range group minimum.
     #[cfg(test)]
-    fn group_lowest_y(&self, ids: &[usize]) -> Result<f32> {
-        self.group_lowest_y_with(ids, &[])
-    }
-
-    /// Lowest drawable world-space vertex after substituting proposed placements.
-    #[cfg(test)]
-    fn group_lowest_y_with(
+    fn group_member_lowest_y(
         &self,
         ids: &[usize],
         proposed: &[(usize, ObjectTransform)],
-    ) -> Result<f32> {
+    ) -> Result<Vec<f32>> {
         let objects: Vec<_> = self.objects().collect();
         let geometry = self.gameplay_geometry_bytes()?;
         let projection = track_geometry::project_track(None, &geometry, &objects)?;
-        let mut lowest = f32::INFINITY;
+        let mut lowest = Vec::with_capacity(ids.len());
         for &id in ids {
             let instance = projection
                 .projection
@@ -1165,8 +1168,34 @@ impl Document {
                 member_lowest.is_finite(),
                 SnapError::UnsupportedNumericalConfiguration
             );
-            lowest = lowest.min(member_lowest);
+            ensure_snap_range(member_lowest)?;
+            lowest.push(member_lowest);
         }
+        Ok(lowest)
+    }
+
+    /// Lowest world-space vertex across the given live placements.
+    #[cfg(test)]
+    fn group_lowest_y(&self, ids: &[usize]) -> Result<f32> {
+        self.group_lowest_y_with(ids, &[])
+    }
+
+    /// Lowest world-space vertex after substituting proposed placements.
+    ///
+    /// Reduction happens only after [`Self::group_member_lowest_y`] validated
+    /// every member bound, so the minimum cannot mask an out-of-range peer.
+    #[cfg(test)]
+    fn group_lowest_y_with(
+        &self,
+        ids: &[usize],
+        proposed: &[(usize, ObjectTransform)],
+    ) -> Result<f32> {
+        let lowest = self
+            .group_member_lowest_y(ids, proposed)?
+            .into_iter()
+            .fold(f32::INFINITY, f32::min);
+        // Every member bound was finite above, so an empty input is the only
+        // way the reduced minimum can stay non-finite.
         ensure!(
             lowest.is_finite(),
             SnapError::UnsupportedNumericalConfiguration
@@ -4002,6 +4031,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_out_of_range_pivot_rejects_before_a_missing_surface() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, -257.0, 0.0], "Below")]);
+        let vertices = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        let before = snap_state(&document);
+        // The only patch is above the pivot, so the collision query alone would
+        // report NoSurface. The pivot range is validated first, so the
+        // unsupported configuration takes precedence and nothing changes.
+        let grid = ground_grid(&[(0.0, 1, 4, 3)]);
+
+        let error = document.snap_object_to_ground(0, &grid).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SnapError>(),
+            Some(&SnapError::UnsupportedNumericalConfiguration)
+        );
+        assert_eq!(snap_state(&document), before);
+    }
+
+    #[test]
     fn snapping_grounds_the_lowest_rotated_group_vertex() {
         let source = tempfile::tempdir().unwrap();
         let scene = snap_scene(&[
@@ -4285,6 +4334,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_out_of_range_proposed_member_bound_rejects_atomically() {
+        let source = tempfile::tempdir().unwrap();
+        let scene = snap_scene(&[
+            ("1 0 0 0 1 0 0 0 1", [0.0, 249.0, 0.0], "Low"),
+            ("1 0 0 0 1 0 0 0 1", [4.0, 249.0, 0.0], "High"),
+        ]);
+        // Both members use the same flat drawable patch seven metres below
+        // their pivots. The first member scales it to eight metres below; the
+        // second rotates it to seven metres above. Their current drawable
+        // bottoms are therefore 241 and 256, both inside the inclusive range.
+        let vertices = [[0.0, -7.0, 0.0], [1.0, -7.0, 0.0], [0.0, -7.0, 1.0]];
+        let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+        let low = document.objects[0].placement();
+        document.objects[0].set_placement(ObjectTransform {
+            scale: ObjectScale::from_multiplier(glam::Vec3::new(1.0, 8.0 / 7.0, 1.0)).unwrap(),
+            ..low
+        });
+        let mut high = document.objects[1].placement();
+        high.transform.rotation_degrees = [180.0, 0.0, 0.0];
+        document.objects[1].set_placement(high);
+        assert_eq!(model_lowest_y(&document, &[0], &vertices), 241.0);
+        assert_eq!(model_lowest_y(&document, &[1], &vertices), 256.0);
+        let before = snap_state(&document);
+        let grid = ground_grid(&[(242.0, 1, 4, 3)]);
+
+        // The common +1 translation would put the second member's drawable
+        // bottom at 257, outside the range, even though the group minimum 242
+        // is valid. Reject before commit and keep an immediate resnap a
+        // failure rather than an unchanged result.
+        for _ in 0..2 {
+            let error = document.snap_object_to_ground(0, &grid).unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<SnapError>(),
+                Some(&SnapError::UnsupportedNumericalConfiguration)
+            );
+            assert_eq!(snap_state(&document), before);
+        }
+    }
+
+    #[test]
     fn a_group_at_1040_metres_rejects_before_rigidity_checks() {
         let source = tempfile::tempdir().unwrap();
         let scene = snap_scene(&[
@@ -4310,22 +4401,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_far_buried_group_rejects_out_of_range_coordinates_atomically() {
+    fn a_buried_group_rejects_an_unrepresentable_proposed_contact_atomically() {
         let source = tempfile::tempdir().unwrap();
-        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 8192.0, 0.0], "Buried")]);
+        let scene = snap_scene(&[("1 0 0 0 1 0 0 0 1", [0.0, 16.0, 0.0], "Buried")]);
+        // This local vertex is a quarter ULP below the 16-metre pivot, so the
+        // current drawable bottom rounds back to 16 metres. Every current and
+        // proposed coordinate stays inside the support range.
         let vertices = [
-            [0.0, -2f32.powi(-14), 0.0],
+            [0.0, -2f32.powi(-21), 0.0],
             [1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0],
         ];
         let mut document = snap_document(source.path(), &scene, &vertices, &[0, 1, 2]);
-        assert_eq!(model_lowest_y(&document, &[0], &vertices), 8192.0);
+        assert_eq!(model_lowest_y(&document, &[0], &vertices), 16.0);
         let before = snap_state(&document);
-        let grid = ground_grid(&[(2.5 - 2f32.powi(-17), 1, 4, 3)]);
+        let contact = 2.5 - 2f32.powi(-17);
+        let grid = ground_grid(&[(contact, 1, 4, 3)]);
 
-        // The current and proposed Y coordinates are around 8192 metres, so
-        // the range contract rejects before the one-sided buried-bottom check
-        // can even decide the rounded placement.
+        // The rounded offset lands the pivot on the contact, but the proposed
+        // placement resolves the local vertex two ULPs below it. That tiny
+        // burial passes an absolute epsilon yet is below the patch, so the dry
+        // run must reject before commit instead of pinning the object under it.
         let error = document.snap_object_to_ground(0, &grid).unwrap_err();
         assert_eq!(
             error.downcast_ref::<SnapError>(),
@@ -4508,25 +4604,57 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             [[1.0, 1.0, 1.0], [1.5, 2.0, 0.75]]
         );
-        assert_eq!(
-            document
-                .objects
-                .iter()
-                .map(|object| object.placement().scale)
-                .collect::<Vec<_>>(),
-            before
-                .iter()
-                .map(|placement| placement.scale)
-                .collect::<Vec<_>>()
-        );
-        assert_eq!(document.object(0).unwrap().transform.position[1], 4.5);
-        assert_eq!(document.object(1).unwrap().transform.position[1], 4.5);
-        assert_eq!(document.objects[1].placement().scale, before[1].scale);
+        let after = [
+            document.objects[0].placement(),
+            document.objects[1].placement(),
+        ];
+        for (index, placement) in after.iter().enumerate() {
+            assert_eq!(
+                placement.transform.position,
+                [
+                    before[index].transform.position[0],
+                    4.5,
+                    before[index].transform.position[2],
+                ]
+            );
+            assert_eq!(
+                placement.transform.rotation_degrees,
+                before[index].transform.rotation_degrees
+            );
+            assert_eq!(placement.scale, before[index].scale);
+        }
+        for placement in &result.placements {
+            let object = document.object(placement.object_id).unwrap();
+            assert_eq!(object.transform.position, placement.position);
+            assert_eq!(
+                object.transform.rotation_degrees,
+                placement.rotation_degrees
+            );
+            assert_eq!(
+                object.placement().scale.multiplier().to_array(),
+                placement.scale
+            );
+        }
         assert!((model_lowest_y(&document, &[0, 1], &vertices) - 2.5).abs() < 1e-4);
 
         document.undo();
         assert_eq!(document.objects[0].placement(), before[0]);
         assert_eq!(document.objects[1].placement(), before[1]);
+
+        // Redo replays one rigid group edit: every member keeps its complete
+        // snapped placement and its own exact scale.
+        document.redo();
+        assert_eq!(document.objects[0].placement(), after[0]);
+        assert_eq!(document.objects[1].placement(), after[1]);
+        assert_eq!(
+            document.objects[0].placement().scale,
+            ObjectScale::identity()
+        );
+        assert_eq!(
+            document.objects[1].placement().scale,
+            ObjectScale::from_multiplier(glam::Vec3::new(1.5, 2.0, 0.75)).unwrap()
+        );
+        assert_eq!(document.revision(), 3);
     }
 
     #[test]
