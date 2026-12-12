@@ -17,6 +17,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+pub mod mcp_image;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Vertex {
@@ -426,6 +428,139 @@ impl Preview {
             }
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CaptureFailure {
+    Stale,
+    Busy(String),
+    Unavailable(String),
+}
+
+#[derive(Debug)]
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+    pub row_order: mcp_image::RowOrder,
+}
+
+/// Adds the final viewport paint callback so a capture includes the 3D scene and its overlays.
+///
+/// The callback runs during rendering, after the shapes already added to the painter.
+pub fn paint_capture(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    is_current: impl Fn() -> bool + Send + Sync + 'static,
+    deliver: impl FnOnce(Result<CapturedFrame, CaptureFailure>) + Send + 'static,
+) {
+    let deliver = Mutex::new(Some(deliver));
+    painter.add(egui::PaintCallback {
+        rect,
+        callback: Arc::new(egui_glow::CallbackFn::new(move |info, painter| {
+            let Some(deliver) = deliver.lock().expect("viewport capture").take() else {
+                return;
+            };
+            if !is_current() {
+                deliver(Err(CaptureFailure::Stale));
+                return;
+            }
+            let result = read_viewport(painter.gl(), &info);
+            deliver(result);
+        })),
+    });
+}
+
+fn read_pixels_checked(
+    mut get_error: impl FnMut() -> u32,
+    read: impl FnOnce(),
+) -> Result<(), CaptureFailure> {
+    // Rendering before the capture can leave an error flag set. Drain those
+    // errors so the check below attributes only readback failures to the frame.
+    for _ in 0..64 {
+        if get_error() == glow::NO_ERROR {
+            break;
+        }
+    }
+    read();
+    let error = get_error();
+    if error == glow::NO_ERROR {
+        Ok(())
+    } else {
+        Err(CaptureFailure::Unavailable(format!(
+            "Cannot read the viewport pixels (OpenGL error {error:#x})"
+        )))
+    }
+}
+
+fn read_viewport(
+    gl: &glow::Context,
+    info: &egui::PaintCallbackInfo,
+) -> Result<CapturedFrame, CaptureFailure> {
+    let unavailable = |message: String| CaptureFailure::Unavailable(message);
+    let Some((left, top, width, height)) = capture_bounds(info) else {
+        return Err(unavailable(
+            "The viewport has no visible pixels to capture".to_owned(),
+        ));
+    };
+    let length = mcp_image::checked_rgba_len(width, height)
+        .map_err(|error| unavailable(format!("{error:#}")))?;
+    let width_i32 = i32::try_from(width).map_err(|error| unavailable(error.to_string()))?;
+    let height_i32 = i32::try_from(height).map_err(|error| unavailable(error.to_string()))?;
+    let screen_height =
+        i32::try_from(info.screen_size_px[1]).map_err(|error| unavailable(error.to_string()))?;
+    let bottom = screen_height - top - height_i32;
+    let mut pixels = vec![0; length];
+    // The viewport and clip bounds are already screen-clamped, so this read stays
+    // inside the active scissor rectangle. Restore the pack state for egui.
+    unsafe {
+        let alignment = gl.get_parameter_i32(glow::PACK_ALIGNMENT);
+        let pack = gl.get_parameter_i32(glow::PIXEL_PACK_BUFFER_BINDING);
+        read_pixels_checked(
+            || gl.get_error(),
+            || {
+                gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+                gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+                gl.read_pixels(
+                    left,
+                    bottom,
+                    width_i32,
+                    height_i32,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut pixels)),
+                );
+                gl.pixel_store_i32(glow::PACK_ALIGNMENT, alignment);
+                if let Some(buffer) = u32::try_from(pack).ok().and_then(std::num::NonZeroU32::new) {
+                    gl.bind_buffer(glow::PIXEL_PACK_BUFFER, Some(glow::NativeBuffer(buffer)));
+                }
+            },
+        )?;
+    }
+    Ok(CapturedFrame {
+        width,
+        height,
+        pixels,
+        row_order: mcp_image::RowOrder::BottomUp,
+    })
+}
+
+fn capture_bounds(info: &egui::PaintCallbackInfo) -> Option<(i32, i32, u32, u32)> {
+    let viewport = info.viewport_in_pixels();
+    let clip = info.clip_rect_in_pixels();
+    let left = viewport.left_px.max(clip.left_px);
+    let top = viewport.top_px.max(clip.top_px);
+    let right = (viewport.left_px + viewport.width_px).min(clip.left_px + clip.width_px);
+    let bottom = (viewport.top_px + viewport.height_px).min(clip.top_px + clip.height_px);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some((
+        left,
+        top,
+        u32::try_from(right - left).ok()?,
+        u32::try_from(bottom - top).ok()?,
+    ))
 }
 
 #[cfg(test)]
@@ -938,6 +1073,94 @@ mod tests {
         let (origin, direction) = view.ray(rect, rect.center()).unwrap();
         let expected = (Vec3::new(4.0, 3.0, -2.0) - origin).normalize();
         assert!((direction - expected).length() < 1e-4);
+    }
+
+    #[test]
+    fn capture_bounds_intersect_the_viewport_with_the_visible_clip() {
+        let info = egui::PaintCallbackInfo {
+            viewport: egui::Rect::from_min_max(egui::pos2(-10.0, 20.0), egui::pos2(90.0, 80.0)),
+            clip_rect: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(50.0, 100.0)),
+            pixels_per_point: 2.0,
+            screen_size_px: [100, 100],
+        };
+        assert_eq!(capture_bounds(&info), Some((0, 40, 100, 60)));
+    }
+
+    #[test]
+    fn capture_bounds_reject_an_empty_visible_area() {
+        let info = egui::PaintCallbackInfo {
+            viewport: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(10.0, 10.0)),
+            clip_rect: egui::Rect::from_min_max(egui::pos2(20.0, 20.0), egui::pos2(30.0, 30.0)),
+            pixels_per_point: 1.0,
+            screen_size_px: [100, 100],
+        };
+        assert_eq!(capture_bounds(&info), None);
+    }
+
+    #[test]
+    fn capture_bounds_scale_fractional_dpi_and_keep_portrait_orientation() {
+        let info = egui::PaintCallbackInfo {
+            viewport: egui::Rect::from_min_max(egui::pos2(10.4, 8.8), egui::pos2(90.4, 208.8)),
+            clip_rect: egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(200.0, 400.0)),
+            pixels_per_point: 1.5,
+            screen_size_px: [200, 400],
+        };
+        // Both edges round to physical pixels; the tall viewport stays portrait.
+        assert_eq!(capture_bounds(&info), Some((16, 13, 120, 300)));
+    }
+
+    #[test]
+    fn capture_callback_is_added_after_existing_viewport_shapes() {
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0));
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            },
+            |ui| {
+                let painter = ui.painter();
+                painter.circle_filled(egui::pos2(20.0, 20.0), 6.0, egui::Color32::RED);
+                painter.circle_filled(egui::pos2(40.0, 20.0), 6.0, egui::Color32::GREEN);
+                paint_capture(painter, rect, || true, |_| {});
+            },
+        );
+        let callback = output
+            .shapes
+            .iter()
+            .position(|clipped| matches!(clipped.shape, egui::Shape::Callback(_)))
+            .expect("capture callback shape");
+        let circles = output.shapes[..callback]
+            .iter()
+            .filter(|clipped| matches!(clipped.shape, egui::Shape::Circle(_)))
+            .count();
+        assert_eq!(circles, 2, "viewport overlays must precede the capture");
+    }
+
+    #[test]
+    fn stale_gl_errors_do_not_fail_the_viewport_readback() {
+        let mut errors = std::collections::VecDeque::from([0x0502, 0x0500, glow::NO_ERROR]);
+        let mut read = false;
+        assert!(
+            read_pixels_checked(
+                || errors.pop_front().unwrap_or(glow::NO_ERROR),
+                || read = true
+            )
+            .is_ok()
+        );
+        assert!(read);
+        assert!(errors.is_empty());
+    }
+
+    #[test]
+    fn readback_gl_errors_remain_structured_failures() {
+        let mut errors = std::collections::VecDeque::from([glow::NO_ERROR, 0x0505]);
+        let failure = read_pixels_checked(|| errors.pop_front().unwrap_or(glow::NO_ERROR), || {})
+            .expect_err("readback error");
+        assert!(
+            matches!(&failure, CaptureFailure::Unavailable(message) if message.contains("0x505")),
+            "{failure:?}"
+        );
     }
 
     #[test]

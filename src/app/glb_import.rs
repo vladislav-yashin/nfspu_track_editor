@@ -30,6 +30,30 @@ impl GlbImportDialog {
         self.requested || self.draft.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) fn open_fixture(&mut self) {
+        let prepared = Arc::new(
+            object_import::Prepared::new(&object_import::tests::fixture(|_, _| {}))
+                .expect("test GLB"),
+        );
+        self.draft = Some(ImportDraft {
+            document_id: "test".into(),
+            revision: 0,
+            summary: prepared.model.summary(),
+            plan: prepared
+                .model
+                .split_plan(&Bindings::default(), Default::default()),
+            prepared,
+            bindings: Bindings::default(),
+            position: ["0".into(), "0".into(), "0".into()],
+            rotation: ["0".into(), "0".into(), "0".into()],
+            preview: None,
+            preview_dirty: false,
+            preview_error: None,
+            error: None,
+        });
+    }
+
     pub(super) fn clear_draft(&mut self, gl: &glow::Context) {
         if let Some(preview) = self.draft.take().and_then(|draft| draft.preview) {
             preview.destroy(gl);

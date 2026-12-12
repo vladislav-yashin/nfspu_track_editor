@@ -315,6 +315,24 @@ For example, a generated `test_oval` route (120 by 80 metres, 14 metres wide) wi
 }
 ```
 
+### Capture the viewport
+
+Call `get_viewport_screenshot` to receive one inline `image/png` block and structured `document_id`, `track_id`, `revision`, `width`, and `height`. The image shows the next complete active 3D viewport with the current view, selection, and viewport annotations. Panels, dialogs including the model import dialog, the narrow-window inspector, and the desktop outside the viewport are excluded.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 3,
+  "max_dimension": 1280
+}
+```
+
+`document_id` and `expected_revision` are optional. When supplied, they are checked together against the active document when the request is accepted and again before the frame is drawn and delivered. The tool leaves the view, selection, history, document, and files unchanged; a changed or replaced document returns `conflict` without an image.
+
+`max_dimension` sets the longest returned side from 1 to 2048 pixels and defaults to 1280. The image keeps the viewport aspect ratio and is never upscaled. The physical viewport readback is capped at 16 megapixels, and the encoded PNG is capped at 8 MiB; larger frames return a structured failure.
+
+The endpoint queues one capture at a time and returns `editor_busy` when another capture is queued or the previous frame is still pending. A capture waits for the next drawn frame with a five-second deadline, so a client that disconnects or cancels before the frame arrives leaves no queued capture behind; a call whose frame misses the deadline returns `timeout`. If the renderer is unavailable, a drag is active, the narrow-window inspector is open, or a panel or dialog covers the viewport, the tool returns `capture_unavailable` without an image. A client can request again after the condition clears.
+
 ### Import large GLB models
 
 Call `inspect_object_import_path` and `import_object_path` with the current `document_id`, `expected_revision` and a local `glb_path`. The loopback server reads that path with the permissions of the editor process. Inspection leaves the revision and history intact. It returns the preview fields, `max_glb_bytes`, and `split_plan` with the budget reasons, group bounds, counts, material slots, and texture usage. An invalid path response includes `glb_path` and `max_glb_bytes`. Both tools accept optional `texture_bindings` by slot and `split.max_groups` from 1 to 1024. A value of 1 requires the model to fit in a single asset. The original Base64 tools still accept GLBs up to 8 MiB.

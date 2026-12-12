@@ -12,6 +12,10 @@ use crate::{
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     textures::MAX_PNG_BYTES,
     track_geometry::{self, SliceAvailability, SliceSource, TrackSnapshot},
+    viewport::{
+        CaptureFailure, CapturedFrame,
+        mcp_image::{ImageResponse, PngImage, RgbaView, resolve_max_dimension},
+    },
 };
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -40,12 +44,18 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::runtime::{Builder, Runtime};
 
 pub type SharedDocument = Arc<Mutex<Option<Document>>>;
 type PendingUi = Arc<Mutex<Option<UiCommand>>>;
 type PendingHistory = Arc<Mutex<Option<HistoryCommand>>>;
+type PendingViewport = Arc<Mutex<Option<ViewportRequest>>>;
+pub(crate) type HistoryCancellation = Arc<dyn Fn() -> bool + Send + Sync>;
+
+const DEFAULT_VIEWPORT_MAX_DIMENSION: u32 = 1280;
+const VIEWPORT_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The projection cached for one document revision. The cache keeps exactly
 /// one slot, so reading many pages of the same revision projects the effective
@@ -58,7 +68,6 @@ struct GeometrySnapshot {
 }
 
 type GeometrySnapshotCache = Arc<Mutex<Option<GeometrySnapshot>>>;
-pub(crate) type HistoryCancellation = Arc<dyn Fn() -> bool + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct OpenTrackCommand {
@@ -191,6 +200,134 @@ pub(crate) fn history_command_for_test(
     )
 }
 
+pub(crate) struct ViewportRequest {
+    document_id: Option<String>,
+    expected_revision: Option<u64>,
+    max_dimension: u32,
+    result: tokio::sync::oneshot::Sender<Result<CapturedViewport, CaptureFailure>>,
+    cancelled: HistoryCancellation,
+    identity: Arc<()>,
+}
+
+pub(crate) struct BoundViewport {
+    document_id: String,
+    track_id: Option<String>,
+    revision: u64,
+    max_dimension: u32,
+    result: tokio::sync::oneshot::Sender<Result<CapturedViewport, CaptureFailure>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct CapturedViewport {
+    frame: CapturedFrame,
+    document_id: String,
+    track_id: Option<String>,
+    revision: u64,
+    max_dimension: u32,
+}
+
+impl ViewportRequest {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        (self.cancelled)() || self.result.is_closed()
+    }
+
+    pub(crate) fn bind(self, document: &SharedDocument) -> Option<BoundViewport> {
+        if self.is_cancelled() {
+            return None;
+        }
+        let active = document.lock().expect("editor state");
+        let Some(active) = active.as_ref() else {
+            let _ = self.result.send(Err(CaptureFailure::Unavailable(
+                "Open a track before capturing the viewport".to_owned(),
+            )));
+            return None;
+        };
+        let context = Document::context(Some(active));
+        let Some(document_id) = context.document_id else {
+            let _ = self.result.send(Err(CaptureFailure::Unavailable(
+                "Open a track before capturing the viewport".to_owned(),
+            )));
+            return None;
+        };
+        if self
+            .document_id
+            .as_deref()
+            .is_some_and(|requested| requested != document_id)
+            || self
+                .expected_revision
+                .is_some_and(|revision| revision != active.revision())
+        {
+            let _ = self.result.send(Err(CaptureFailure::Stale));
+            return None;
+        }
+        Some(BoundViewport {
+            document_id,
+            track_id: context.track_id.map(ToOwned::to_owned),
+            revision: active.revision(),
+            max_dimension: self.max_dimension,
+            result: self.result,
+        })
+    }
+
+    pub(crate) fn fail_unavailable(self, message: impl Into<String>) {
+        let _ = self
+            .result
+            .send(Err(CaptureFailure::Unavailable(message.into())));
+    }
+
+    pub(crate) fn fail_busy(self, message: impl Into<String>) {
+        let _ = self.result.send(Err(CaptureFailure::Busy(message.into())));
+    }
+}
+
+impl BoundViewport {
+    pub(crate) fn target(&self) -> (&str, u64) {
+        (&self.document_id, self.revision)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.result.is_closed()
+    }
+
+    pub(crate) fn deliver_frame(self, frame: CapturedFrame) {
+        let _ = self.result.send(Ok(CapturedViewport {
+            frame,
+            document_id: self.document_id,
+            track_id: self.track_id,
+            revision: self.revision,
+            max_dimension: self.max_dimension,
+        }));
+    }
+
+    pub(crate) fn deliver_failure(self, failure: CaptureFailure) {
+        let _ = self.result.send(Err(failure));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn viewport_request_for_test(
+    document_id: Option<String>,
+    expected_revision: Option<u64>,
+    max_dimension: u32,
+    cancelled: HistoryCancellation,
+) -> (
+    ViewportRequest,
+    tokio::sync::oneshot::Receiver<Result<CapturedViewport, CaptureFailure>>,
+) {
+    let (result, receive) = tokio::sync::oneshot::channel();
+    (
+        ViewportRequest {
+            document_id,
+            expected_revision,
+            max_dimension,
+            result,
+            cancelled,
+            identity: Arc::new(()),
+        },
+        receive,
+    )
+}
+
 #[cfg(test)]
 pub(crate) fn ui_command_for_test(
     kind: UiCommandKind,
@@ -209,6 +346,119 @@ pub(crate) fn ui_command_for_test(
         },
         receive,
     )
+}
+
+fn capture_error(code: &str, message: impl Into<String>) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": code,
+        "message": message.into(),
+    }))
+}
+
+fn complete_viewport(capture: CapturedViewport, document: &SharedDocument) -> CallToolResult {
+    let current = {
+        let active = document.lock().expect("editor state");
+        active.as_ref().is_some_and(|document| {
+            document.revision() == capture.revision
+                && Document::context(Some(document)).document_id.as_deref()
+                    == Some(capture.document_id.as_str())
+        })
+    };
+    if !current {
+        return capture_error(
+            "conflict",
+            "The document changed before the viewport frame was delivered",
+        );
+    }
+    let image = RgbaView::new(
+        capture.frame.width,
+        capture.frame.height,
+        &capture.frame.pixels,
+        capture.frame.row_order,
+    )
+    .and_then(|view| PngImage::encode(view, capture.max_dimension));
+    match image {
+        Ok(image) => ImageResponse::new(
+            image,
+            capture.document_id,
+            capture.track_id,
+            capture.revision,
+        )
+        .into_call_tool_result(),
+        Err(error) => capture_error("capture_failed", format!("{error:#}")),
+    }
+}
+
+async fn dispatch_viewport(
+    pending: PendingViewport,
+    ui: egui::Context,
+    document: SharedDocument,
+    request: ViewportRequest,
+    receive: tokio::sync::oneshot::Receiver<Result<CapturedViewport, CaptureFailure>>,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> CallToolResult {
+    let identity = request.identity.clone();
+    {
+        let mut queued = pending.lock().expect("editor state");
+        if queued.as_ref().is_some_and(ViewportRequest::is_cancelled) {
+            *queued = None;
+        }
+        if queued.is_some() {
+            return capture_error(
+                "editor_busy",
+                "Another viewport capture is queued. Wait for it to finish before retrying.",
+            );
+        }
+        *queued = Some(request);
+    }
+    ui.request_repaint();
+    let received = tokio::select! {
+        received = tokio::time::timeout(VIEWPORT_DEADLINE, receive) => Some(received),
+        _ = cancelled => None,
+    };
+    {
+        let mut queued = pending.lock().expect("editor state");
+        if queued
+            .as_ref()
+            .is_some_and(|queued| Arc::ptr_eq(&queued.identity, &identity))
+        {
+            *queued = None;
+        }
+    }
+    let received = match received {
+        None => {
+            return capture_error(
+                "cancelled",
+                "The viewport capture was cancelled before the editor produced a frame",
+            );
+        }
+        Some(Err(_)) => {
+            return capture_error(
+                "timeout",
+                "The editor did not produce a complete viewport frame within five seconds",
+            );
+        }
+        Some(Ok(received)) => received,
+    };
+    match received {
+        Ok(Ok(capture)) => complete_viewport(capture, &document),
+        Ok(Err(failure)) => capture_failure_result(failure),
+        Err(error) => capture_error(
+            "capture_unavailable",
+            format!("Editor stopped handling the viewport capture: {error}"),
+        ),
+    }
+}
+
+fn capture_failure_result(failure: CaptureFailure) -> CallToolResult {
+    match failure {
+        CaptureFailure::Stale => capture_error(
+            "conflict",
+            "The document changed before the viewport frame was captured",
+        ),
+        CaptureFailure::Busy(message) => capture_error("editor_busy", message),
+        CaptureFailure::Unavailable(message) => capture_error("capture_unavailable", message),
+    }
 }
 
 async fn dispatch_history(
@@ -338,6 +588,7 @@ struct EditorTools {
     document: SharedDocument,
     pending_ui: PendingUi,
     pending_history: PendingHistory,
+    pending_viewport: PendingViewport,
     geometry_cache: GeometrySnapshotCache,
     ui: egui::Context,
     tool_router: ToolRouter<Self>,
@@ -381,6 +632,17 @@ struct OpenTrackRequest {
 struct HistoryTarget {
     document_id: String,
     expected_revision: u64,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct ViewportScreenshotRequest {
+    /// Optional document ID to check together with expected_revision.
+    document_id: Option<String>,
+    /// Optional revision to check together with document_id.
+    expected_revision: Option<u64>,
+    /// Longest side of the returned PNG in pixels. Defaults to 1280.
+    max_dimension: Option<u32>,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -1596,6 +1858,39 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "Capture the next complete active 3D viewport as one inline PNG. Returns document_id, track_id, revision, width and height, and excludes panels and dialogs. Optional document_id and expected_revision are checked together; max_dimension defaults to 1280 and allows 1-2048."
+    )]
+    async fn get_viewport_screenshot(
+        &self,
+        context: RequestContext<rmcp::RoleServer>,
+        Parameters(request): Parameters<ViewportScreenshotRequest>,
+    ) -> CallToolResult {
+        let max_dimension =
+            match resolve_max_dimension(request.max_dimension, DEFAULT_VIEWPORT_MAX_DIMENSION) {
+                Ok(max_dimension) => max_dimension,
+                Err(error) => return capture_error("invalid_max_dimension", format!("{error:#}")),
+            };
+        let (result, receive) = tokio::sync::oneshot::channel();
+        let token = context.ct.clone();
+        dispatch_viewport(
+            self.pending_viewport.clone(),
+            self.ui.clone(),
+            self.document.clone(),
+            ViewportRequest {
+                document_id: request.document_id,
+                expected_revision: request.expected_revision,
+                max_dimension,
+                result,
+                cancelled: Arc::new(move || token.is_cancelled()),
+                identity: Arc::new(()),
+            },
+            receive,
+            context.ct.cancelled(),
+        )
+        .await
+    }
+
+    #[tool(
         description = "Read one bounded page of track slices, vertices, polygons or instances. Requires the active document ID and revision and does not change editor state."
     )]
     fn get_track_geometry(
@@ -2020,6 +2315,7 @@ pub struct Endpoint {
     runtime: Option<Runtime>,
     pending_ui: PendingUi,
     pending_history: PendingHistory,
+    pending_viewport: PendingViewport,
 }
 
 impl Endpoint {
@@ -2043,15 +2339,18 @@ impl Endpoint {
             .with_json_response(true);
         let pending_ui: PendingUi = Default::default();
         let pending_history: PendingHistory = Default::default();
+        let pending_viewport: PendingViewport = Default::default();
         let geometry_cache: GeometrySnapshotCache = Default::default();
         let requests = pending_ui.clone();
         let history = pending_history.clone();
+        let viewport = pending_viewport.clone();
         let service = StreamableHttpService::new(
             move || {
                 Ok(EditorTools {
                     document: document.clone(),
                     pending_ui: requests.clone(),
                     pending_history: history.clone(),
+                    pending_viewport: viewport.clone(),
                     geometry_cache: geometry_cache.clone(),
                     ui: ui.clone(),
                     tool_router: EditorTools::tool_router(),
@@ -2078,6 +2377,7 @@ impl Endpoint {
             runtime: Some(runtime),
             pending_ui,
             pending_history,
+            pending_viewport,
         })
     }
 
@@ -2110,6 +2410,23 @@ impl Endpoint {
     #[cfg(test)]
     pub(crate) fn queue_history_for_test(&self, command: HistoryCommand) {
         *self.pending_history.lock().expect("editor state") = Some(command);
+    }
+
+    pub(crate) fn take_viewport_request(&self) -> Option<ViewportRequest> {
+        self.pending_viewport.lock().expect("editor state").take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_viewport_for_test(&self, request: ViewportRequest) {
+        *self.pending_viewport.lock().expect("editor state") = Some(request);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_viewport(&self) -> bool {
+        self.pending_viewport
+            .lock()
+            .expect("editor state")
+            .is_some()
     }
 }
 
@@ -2754,6 +3071,7 @@ mod tests {
             document: Default::default(),
             pending_ui: Default::default(),
             pending_history: Default::default(),
+            pending_viewport: Default::default(),
             geometry_cache: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
@@ -3291,6 +3609,7 @@ mod tests {
             document: Default::default(),
             pending_ui: Default::default(),
             pending_history: Default::default(),
+            pending_viewport: Default::default(),
             geometry_cache: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
@@ -3369,6 +3688,7 @@ mod tests {
             document: shared.clone(),
             pending_ui: Default::default(),
             pending_history: Default::default(),
+            pending_viewport: Default::default(),
             geometry_cache: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
@@ -3530,6 +3850,477 @@ mod tests {
                 request.respond(result);
             }
         })
+    }
+
+    fn take_queued_viewport(endpoint: &Endpoint) -> ViewportRequest {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(request) = endpoint.take_viewport_request() {
+                return request;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for a queued viewport request"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn decode_png(png: &[u8]) -> (u32, u32, Vec<u8>) {
+        let decoder = png::Decoder::new(std::io::Cursor::new(png));
+        let mut reader = decoder.read_info().unwrap();
+        let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+        let frame = reader.next_frame(&mut pixels).unwrap();
+        assert_eq!(frame.color_type, png::ColorType::Rgba);
+        pixels.truncate(frame.buffer_size());
+        (frame.width, frame.height, pixels)
+    }
+
+    #[test]
+    fn viewport_screenshot_tool_is_discoverable() {
+        let endpoint = Endpoint::start(Default::default(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tools = call(2, "tools/list", json!({}));
+        let tool = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "get_viewport_screenshot")
+            .unwrap();
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert!(schema["properties"]["document_id"].is_object());
+        assert!(schema["properties"]["expected_revision"].is_object());
+        assert!(schema["properties"]["max_dimension"].is_object());
+        assert!(schema["required"].is_null() || schema["required"] == json!([]));
+    }
+
+    #[test]
+    fn viewport_screenshot_returns_a_delayed_artificial_frame_over_http() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let selection = document.selected_object_id;
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let caller = {
+            let host = host.clone();
+            let session = session.clone();
+            let document_id = document_id.clone();
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {
+                            "name": "get_viewport_screenshot",
+                            "arguments": {
+                                "document_id": document_id,
+                                "expected_revision": revision,
+                            },
+                        },
+                    }),
+                    Duration::from_secs(5),
+                )
+            })
+        };
+        wait_for_pending_viewport(&endpoint);
+        let busy = send_http(
+            &host,
+            &session,
+            json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "get_viewport_screenshot",
+                    "arguments": {
+                        "document_id": document_id,
+                        "expected_revision": revision,
+                    },
+                },
+            }),
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .1;
+        assert_eq!(
+            busy["result"]["structuredContent"]["code"], "editor_busy",
+            "{busy:#}"
+        );
+
+        // Hold the frame back so the reply travels through the async queue.
+        std::thread::sleep(Duration::from_millis(100));
+        let request = take_queued_viewport(&endpoint);
+        assert!(!request.is_cancelled());
+        let bound = request.bind(&shared).expect("active document");
+        let pixels = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        bound.deliver_frame(CapturedFrame {
+            width: 2,
+            height: 2,
+            pixels: pixels.to_vec(),
+            row_order: crate::viewport::mcp_image::RowOrder::TopDown,
+        });
+
+        let (_, reply) = caller.join().unwrap().unwrap();
+        let result = &reply["result"];
+        assert_ne!(result["isError"], true, "{reply:#}");
+        let metadata = &result["structuredContent"];
+        assert_eq!(
+            metadata,
+            &json!({
+                "document_id": document_id,
+                "track_id": "coastal",
+                "revision": revision,
+                "width": 2,
+                "height": 2,
+            }),
+            "{reply:#}"
+        );
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        assert_eq!(result["content"][0]["type"], "image");
+        assert_eq!(result["content"][0]["mimeType"], "image/png");
+        let png = STANDARD
+            .decode(result["content"][0]["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decode_png(&png), (2, 2, pixels.to_vec()));
+
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.selected_object_id, selection);
+    }
+
+    #[test]
+    fn viewport_screenshot_carries_track_metadata_for_a_vertical_bottom_up_frame() {
+        use rmcp::model::ContentBlock;
+
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let pixels = [
+            255, 0, 0, 255, 255, 0, 0, 255, // bottom row: red
+            0, 255, 0, 255, 0, 255, 0, 255, // green
+            0, 0, 255, 255, 0, 0, 255, 255, // blue
+            255, 255, 255, 255, 255, 255, 255, 255, // top row: white
+        ];
+        let result = complete_viewport(
+            CapturedViewport {
+                frame: CapturedFrame {
+                    width: 2,
+                    height: 4,
+                    pixels: pixels.to_vec(),
+                    row_order: crate::viewport::mcp_image::RowOrder::BottomUp,
+                },
+                document_id: document_id.clone(),
+                track_id: Some("coastal".into()),
+                revision,
+                max_dimension: 1280,
+            },
+            &shared,
+        );
+        assert_eq!(result.is_error, Some(false));
+        assert_eq!(
+            result.structured_content,
+            Some(json!({
+                "document_id": document_id,
+                "track_id": "coastal",
+                "revision": revision,
+                "width": 2,
+                "height": 4,
+            }))
+        );
+        assert_eq!(result.content.len(), 1);
+        let ContentBlock::Image(content) = &result.content[0] else {
+            panic!("expected one image block");
+        };
+        assert_eq!(content.mime_type, "image/png");
+        let png = STANDARD.decode(&content.data).unwrap();
+        assert_eq!(
+            decode_png(&png),
+            (
+                2,
+                4,
+                [
+                    255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 255,
+                    0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+                ]
+                .to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn viewport_screenshot_rejects_a_frame_delivered_after_the_document_changed() {
+        use rmcp::model::ContentBlock;
+
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let capture = CapturedViewport {
+            frame: CapturedFrame {
+                width: 1,
+                height: 1,
+                pixels: vec![0, 0, 0, 255],
+                row_order: crate::viewport::mcp_image::RowOrder::TopDown,
+            },
+            document_id,
+            track_id: None,
+            revision,
+            max_dimension: 1280,
+        };
+        let shared = Arc::new(Mutex::new(Some(document)));
+        {
+            let mut active = shared.lock().expect("editor state");
+            active
+                .as_mut()
+                .unwrap()
+                .edit_object(0, ObjectEdit::Move([9.0, 8.0, 7.0]))
+                .unwrap();
+        }
+        let result = complete_viewport(capture, &shared);
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["code"],
+            "conflict",
+            "{result:#?}"
+        );
+        assert!(
+            !result
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Image(_)))
+        );
+    }
+
+    #[test]
+    fn viewport_capture_failures_map_to_documented_codes() {
+        for (failure, code) in [
+            (CaptureFailure::Stale, "conflict"),
+            (CaptureFailure::Busy("busy".into()), "editor_busy"),
+            (
+                CaptureFailure::Unavailable("unavailable".into()),
+                "capture_unavailable",
+            ),
+        ] {
+            let result = capture_failure_result(failure);
+            assert_eq!(
+                result.structured_content.unwrap()["code"],
+                code,
+                "unexpected code for {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn viewport_screenshot_recovers_after_a_structured_failure_over_http() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let call = |id| {
+            let host = host.clone();
+            let session = session.clone();
+            let document_id = document_id.clone();
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                        "params": {
+                            "name": "get_viewport_screenshot",
+                            "arguments": {
+                                "document_id": document_id,
+                                "expected_revision": revision,
+                            },
+                        },
+                    }),
+                    Duration::from_secs(5),
+                )
+            })
+        };
+
+        let first = call(3);
+        wait_for_pending_viewport(&endpoint);
+        take_queued_viewport(&endpoint).fail_unavailable("The viewport renderer is unavailable");
+        let (_, reply) = first.join().unwrap().unwrap();
+        assert_eq!(
+            reply["result"]["structuredContent"]["code"], "capture_unavailable",
+            "{reply:#}"
+        );
+        assert!(
+            !reply["result"]["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"))
+        );
+
+        let second = call(4);
+        wait_for_pending_viewport(&endpoint);
+        let request = take_queued_viewport(&endpoint);
+        request
+            .bind(&shared)
+            .expect("current document")
+            .deliver_frame(CapturedFrame {
+                width: 1,
+                height: 1,
+                pixels: vec![10, 20, 30, 255],
+                row_order: crate::viewport::mcp_image::RowOrder::TopDown,
+            });
+        let (_, reply) = second.join().unwrap().unwrap();
+        assert_ne!(reply["result"]["isError"], true, "{reply:#}");
+        let metadata = &reply["result"]["structuredContent"];
+        assert_eq!(metadata["document_id"], document_id);
+        assert_eq!(metadata["revision"], revision);
+        assert_eq!(metadata["width"], 1);
+        assert_eq!(metadata["height"], 1);
+        assert_eq!(reply["result"]["content"][0]["type"], "image");
+        assert_eq!(reply["result"]["content"][0]["mimeType"], "image/png");
+    }
+
+    #[test]
+    fn viewport_screenshot_rejects_a_stale_target_before_the_frame() {
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let (request, mut receive) = viewport_request_for_test(
+            Some(document_id),
+            Some(revision + 1),
+            1280,
+            Arc::new(|| false),
+        );
+        assert!(request.bind(&shared).is_none());
+        assert_eq!(
+            receive.try_recv().unwrap().unwrap_err(),
+            CaptureFailure::Stale
+        );
+    }
+
+    #[test]
+    fn cancellation_notification_discards_a_queued_viewport_request() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let caller = {
+            let host = host.clone();
+            let session = session.clone();
+            let document_id = document_id.clone();
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {
+                            "name": "get_viewport_screenshot",
+                            "arguments": {
+                                "document_id": document_id,
+                                "expected_revision": revision,
+                            },
+                        },
+                    }),
+                    Duration::from_secs(2),
+                )
+            })
+        };
+        wait_for_pending_viewport(&endpoint);
+        send_http(
+            &host,
+            &session,
+            json!({
+                "jsonrpc": "2.0", "method": "notifications/cancelled",
+                "params": { "requestId": 3, "reason": "test cancellation" },
+            }),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while endpoint.has_pending_viewport() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Cancelled viewport request was not discarded"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = caller.join().unwrap();
+        let active = shared.lock().unwrap();
+        assert_eq!(active.as_ref().unwrap().revision(), revision);
+    }
+
+    fn wait_for_pending_viewport(endpoint: &Endpoint) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !endpoint.has_pending_viewport() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for a queued viewport request"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn cancelled_viewport_capture_frees_the_queue_without_reading_pixels() {
+        let pending: PendingViewport = Default::default();
+        let (request, receive) = viewport_request_for_test(None, None, 1280, Arc::new(|| false));
+        let (cancel_send, cancel_receive) = tokio::sync::oneshot::channel::<()>();
+        let dispatched = {
+            let pending = pending.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(dispatch_viewport(
+                    pending,
+                    Default::default(),
+                    Default::default(),
+                    request,
+                    receive,
+                    async {
+                        let _ = cancel_receive.await;
+                    },
+                ))
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let queued = pending.lock().expect("editor state");
+            if let Some(queued) = queued.as_ref() {
+                assert!(!queued.result.is_closed());
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for a queued viewport request"
+            );
+            drop(queued);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cancel_send.send(()).unwrap();
+        let result = dispatched.join().unwrap();
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["code"],
+            "cancelled",
+            "{result:#?}"
+        );
+        assert!(pending.lock().expect("editor state").is_none());
     }
 
     #[test]
