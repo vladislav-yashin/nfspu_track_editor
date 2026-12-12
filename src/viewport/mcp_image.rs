@@ -120,6 +120,8 @@ impl ImageResponse {
 
     pub fn metadata(&self) -> Value {
         let mut metadata = self.details.clone();
+        // Response fields take precedence over details, including an absent track_id.
+        metadata.remove("track_id");
         metadata.insert("document_id".into(), Value::from(self.document_id.clone()));
         if let Some(track_id) = &self.track_id {
             metadata.insert("track_id".into(), Value::from(track_id.clone()));
@@ -189,21 +191,32 @@ pub fn fit_dimensions(width: u32, height: u32, max_dimension: u32) -> Result<(u3
 }
 
 fn resized_pixels(source: &RgbaView<'_>, width: u32, height: u32) -> Vec<u8> {
-    if width == source.width && height == source.height && source.rows == RowOrder::TopDown {
-        return source.pixels.to_vec();
+    if width == source.width && height == source.height {
+        if source.rows == RowOrder::TopDown {
+            return source.pixels.to_vec();
+        }
+        // A pure row flip must copy bytes directly so transparent RGB is preserved.
+        let row_bytes = width as usize * 4;
+        let mut result = Vec::with_capacity(row_bytes * height as usize);
+        for y in 0..height {
+            result.extend_from_slice(source.row(y));
+        }
+        return result;
     }
     let mut result = Vec::with_capacity(width as usize * height as usize * 4);
+    let source_width = u64::from(source.width);
+    let source_height = u64::from(source.height);
     for y in 0..height {
-        let top = y * source.height / height;
-        let bottom = ((y + 1) * source.height / height).max(top + 1);
+        let top = u64::from(y) * source_height / u64::from(height);
+        let bottom = (((u64::from(y) + 1) * source_height) / u64::from(height)).max(top + 1);
         for x in 0..width {
-            let left = x * source.width / width;
-            let right = ((x + 1) * source.width / width).max(left + 1);
+            let left = u64::from(x) * source_width / u64::from(width);
+            let right = (((u64::from(x) + 1) * source_width) / u64::from(width)).max(left + 1);
             let mut color = [0_u64; 3];
             let mut alpha = 0_u64;
             let mut count = 0_u64;
             for sy in top..bottom {
-                let row = source.row(sy);
+                let row = source.row(sy as u32);
                 for sx in left..right {
                     let pixel = &row[sx as usize * 4..][..4];
                     let pixel_alpha = u64::from(pixel[3]);
@@ -329,6 +342,24 @@ mod tests {
     }
 
     #[test]
+    fn bottom_up_flip_preserves_transparent_rgb_bytes_without_resizing() {
+        let pixels = [
+            1, 2, 3, 0, 4, 5, 6, 255, // bottom row
+            7, 8, 9, 0, 10, 11, 12, 255, // top row
+        ];
+        let image = PngImage::encode(
+            RgbaView::new(2, 2, &pixels, RowOrder::BottomUp).unwrap(),
+            MAX_DIMENSION,
+        )
+        .unwrap();
+        let (_, _, decoded) = decode_png(image.data());
+        assert_eq!(
+            decoded,
+            [7, 8, 9, 0, 10, 11, 12, 255, 1, 2, 3, 0, 4, 5, 6, 255]
+        );
+    }
+
+    #[test]
     fn resizing_preserves_aspect_ratio_and_pixel_layout() {
         let mut pixels = Vec::new();
         for _ in 0..2 {
@@ -344,6 +375,42 @@ mod tests {
         assert_eq!((image.width(), image.height()), (2, 1));
         let (_, _, decoded) = decode_png(image.data());
         assert_eq!(decoded, [255, 0, 0, 255, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn mixed_alpha_downscaling_weights_visible_samples() {
+        let pixels = [
+            255, 0, 0, 255, 0, 255, 0, 0, // top row
+            0, 0, 255, 128, 255, 255, 255, 0, // bottom row
+        ];
+        let image =
+            PngImage::encode(RgbaView::new(2, 2, &pixels, RowOrder::TopDown).unwrap(), 1).unwrap();
+        assert_eq!((image.width(), image.height()), (1, 1));
+        let (_, _, decoded) = decode_png(image.data());
+        assert_eq!(decoded, [170, 0, 85, 96]);
+    }
+
+    #[test]
+    fn wide_downscaling_keeps_the_last_pixel_in_range() {
+        let source_width = 2_097_152_u32;
+        let last_bucket = source_width as usize - 1024;
+        let mut pixels = vec![0; source_width as usize * 4];
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[10, 20, 30, 255]);
+        }
+        for pixel in pixels[last_bucket * 4..].as_chunks_mut::<4>().0 {
+            pixel.copy_from_slice(&[200, 100, 50, 255]);
+        }
+        let image = PngImage::encode(
+            RgbaView::new(source_width, 1, &pixels, RowOrder::TopDown).unwrap(),
+            MAX_DIMENSION,
+        )
+        .unwrap();
+        assert_eq!((image.width(), image.height()), (2048, 1));
+        let (_, _, decoded) = decode_png(image.data());
+        assert_eq!(decoded.len(), 2048 * 4);
+        assert_eq!(&decoded[2046 * 4..2047 * 4], [10, 20, 30, 255]);
+        assert_eq!(&decoded[2047 * 4..2048 * 4], [200, 100, 50, 255]);
     }
 
     #[test]
@@ -434,6 +501,27 @@ mod tests {
             metadata,
             json!({
                 "document_id": "doc-8",
+                "revision": 0,
+                "width": 1,
+                "height": 1,
+            })
+        );
+    }
+
+    #[test]
+    fn mcp_response_reserves_an_absent_track_id_from_details() {
+        let pixels = [0, 0, 0, 255];
+        let image =
+            PngImage::encode(RgbaView::new(1, 1, &pixels, RowOrder::TopDown).unwrap(), 1).unwrap();
+        let mut details = Map::new();
+        details.insert("track_id".into(), Value::from("ghost"));
+        let metadata = ImageResponse::new(image, "doc-9", None, 0)
+            .with_details(details)
+            .metadata();
+        assert_eq!(
+            metadata,
+            json!({
+                "document_id": "doc-9",
                 "revision": 0,
                 "width": 1,
                 "height": 1,
