@@ -28,8 +28,15 @@
 //! the larger magnitude. A placement is supported only when its transform is
 //! finite, invertible, unreflected, uniformly scaled, free of shear and leaves
 //! the local up axis aligned with world up (yaw rotations are supported). Every
-//! vertex must round-trip through the world space within that tolerance before
-//! the layout is exposed as editable.
+//! vertex must return to its exposed world coordinate after local -> world ->
+//! local -> world projection within that tolerance, measured on the world leg
+//! so the relative term follows the exposed coordinate magnitude. World
+//! coordinates are exposed as `f32`, whose spacing already reaches 7.8 mm near
+//! 1e5 m. The relative term keeps the round-trip tolerance above that spacing
+//! at every magnitude; at 1e5 m the tolerance is about 10 cm, which bounds the
+//! residual local ambiguity at unit placement scale. That +-10 cm bound is
+//! inherent to exposing world coordinates as `f32`; the check rejects only
+//! placements that deviate further and keeps them read-only.
 //!
 //! # Boundaries and seams
 //!
@@ -49,7 +56,7 @@ use crate::{
     mesh_edit::{self, DecodedMesh, MeshError, MeshVertex},
     objects::{MeshKey, Object},
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use glam::{DMat4, DVec3, Vec3};
 use nfs_formats::crp::Crp;
 use serde::Serialize;
@@ -70,6 +77,8 @@ pub const TERRAIN_WORLD_TOLERANCE_M: f32 = 1e-3;
 ///
 /// Two components `a` and `b` match when `|a - b|` is at most
 /// `TERRAIN_WORLD_TOLERANCE_M + TERRAIN_WORLD_RELATIVE_TOLERANCE * max(|a|, |b|)`.
+/// The same formula scales the round-trip check by the exposed world-coordinate
+/// magnitude, which keeps it above the `f32` spacing at every distance.
 pub const TERRAIN_WORLD_RELATIVE_TOLERANCE: f32 = 1e-6;
 
 /// Axis and scale tolerance for a supported placement transform.
@@ -378,8 +387,12 @@ pub fn inspect_terrain(
         }
     }
 
-    let imported_tags = imported_asset_tags(crp, data)
-        .context("Cannot resolve the imported visual article tags")?;
+    let imported_tags = imported_asset_tags(crp, data).map_err(|error| {
+        TerrainError::new(
+            "unreadable_assets",
+            format!("Cannot resolve the imported visual article tags: {error:#}"),
+        )
+    })?;
     let mut builders = Vec::with_capacity(object_ids.len());
     for &object_id in object_ids {
         let object = objects
@@ -543,14 +556,26 @@ impl PlacementFrame {
         Ok(Self { to_world, to_local })
     }
 
-    /// Verifies that every position survives local -> world -> local within
-    /// the documented tolerance.
+    /// Verifies that every position survives local -> world -> local -> world
+    /// within the documented tolerance.
+    ///
+    /// The comparison runs on the world leg so the relative term scales with
+    /// the exposed coordinate magnitude. Comparing the recovered local point
+    /// against the source local point would apply a metre-scale tolerance to
+    /// local units and reject valid tiles at large world offsets, where the
+    /// `f32` world quantization already exceeds that tolerance.
     fn check_roundtrip(&self, vertices: &[MeshVertex]) -> Result<(), TransformFailure> {
         for vertex in vertices {
             let world = self.world(vertex.position);
             let back = self.local(world);
+            let reprojected = self.to_world.transform_point3(DVec3::new(
+                f64::from(back.x),
+                f64::from(back.y),
+                f64::from(back.z),
+            ));
             if !world.is_finite()
-                || !world_points_match(back.to_array(), vertex.position.to_array())
+                || !reprojected.is_finite()
+                || !world_roundtrip_matches(world, reprojected)
             {
                 return Err(TransformFailure::new(
                     "round_trip",
@@ -662,7 +687,7 @@ fn classify_tile(
             let placement = match mesh_edit::decode_placement(crp, data, object) {
                 Ok(placement) => placement,
                 Err(error) => {
-                    let (code, reason) = mesh_failure(&error, imported);
+                    let (code, reason) = mesh_failure(&error);
                     tile.code = Some(code);
                     tile.reason = Some(reason);
                     tile.message = Some(format!("{error:#}"));
@@ -752,15 +777,20 @@ fn classify_tile(
 }
 
 /// Maps a mesh decoder failure onto a terrain read-only result.
-fn mesh_failure(error: &anyhow::Error, imported: bool) -> (&'static str, &'static str) {
+///
+/// A missing tag or an unmatched library article is reported as `missing_mesh`;
+/// every other undecodable article keeps the decoder's structured reason.
+/// `native_layout` is reserved for native articles that actually decoded, which
+/// are classified after a successful decode.
+fn mesh_failure(error: &anyhow::Error) -> (&'static str, &'static str) {
     let mesh = error.downcast_ref::<MeshError>();
     let code = mesh.map_or("unsupported_layout", |mesh| mesh.code);
     let reason = mesh.and_then(|mesh| mesh.reason).unwrap_or("decode_failed");
     if matches!(reason, "world_article" | "physics_article") {
         return ("protected_target", reason);
     }
-    if !imported {
-        return ("unsupported_target", "native_layout");
+    if code == "missing_mesh" {
+        return ("unsupported_target", "missing_mesh");
     }
     (code, reason)
 }
@@ -1096,6 +1126,25 @@ fn world_points_match(left: [f32; 3], right: [f32; 3]) -> bool {
 
 fn coordinate_tolerance(left: f32, right: f32) -> f32 {
     TERRAIN_WORLD_TOLERANCE_M + TERRAIN_WORLD_RELATIVE_TOLERANCE * left.abs().max(right.abs())
+}
+
+/// Whether the exposed world point is reproduced by projecting its
+/// back-projected local point forward again within the documented tolerance.
+///
+/// The comparison stays in `f64` so neither the values nor the tolerance are
+/// quantized a second time by the `f32` world exposure.
+fn world_roundtrip_matches(exposed: Vec3, reprojected: DVec3) -> bool {
+    exposed
+        .to_array()
+        .into_iter()
+        .zip(reprojected.to_array())
+        .all(|(exposed, reprojected)| {
+            let exposed = f64::from(exposed);
+            (exposed - reprojected).abs()
+                <= f64::from(TERRAIN_WORLD_TOLERANCE_M)
+                    + f64::from(TERRAIN_WORLD_RELATIVE_TOLERANCE)
+                        * exposed.abs().max(reprojected.abs())
+        })
 }
 
 fn tag_text(tag: u32) -> String {
@@ -1544,6 +1593,74 @@ mod tests {
     }
 
     #[test]
+    fn large_world_offsets_keep_a_rotated_tile_editable() {
+        let tag = b"I001";
+        let bytes = crp(vec![imported_article(tag)], &[*b"tile"]);
+        // Stay inside the documented 100 km mesh coordinate bound while the
+        // world magnitude reaches the f32 spacing band around 1e5 m.
+        let objects = vec![tile_object(
+            7,
+            tag,
+            [99_990.0, 2.0, 99_990.0],
+            [0.0, 37.0, 0.0],
+        )];
+        let before = format!("{objects:?}");
+        let inspection = inspect(&bytes, &objects, &[7]).unwrap();
+        assert_eq!(format!("{objects:?}"), before);
+
+        let tile = &inspection.tiles[0];
+        assert!(tile.editable);
+        assert!(tile.require_editable().is_ok());
+        assert_eq!(tile.code, None);
+        assert_eq!(tile.meshes[0].vertices.len(), 4);
+        for vertex in &tile.meshes[0].vertices {
+            assert!(Vec3::from_array(vertex.world).is_finite());
+            assert!(vertex.world[0].abs() > 90_000.0);
+            assert!(vertex.world[2].abs() > 90_000.0);
+            let back = tile.world_to_local(vertex.world).unwrap();
+            let reprojected = tile.local_to_world(back).unwrap();
+            for (axis, world) in vertex.world.iter().enumerate() {
+                let tolerance = TERRAIN_WORLD_TOLERANCE_M
+                    + TERRAIN_WORLD_RELATIVE_TOLERANCE * world.abs().max(reprojected[axis].abs());
+                assert!((world - reprojected[axis]).abs() <= tolerance);
+            }
+        }
+    }
+
+    #[test]
+    fn missing_meshes_are_distinct_from_native_layouts() {
+        let tag = b"I001";
+        let bytes = crp(vec![imported_article(tag)], &[*b"tile"]);
+        let objects = vec![
+            tile_object(0, b"NONE", [0.0; 3], [0.0; 3]),
+            tile_object(1, b"\0\0\0\0", [0.0; 3], [0.0; 3]),
+        ];
+        let inspection = inspect(&bytes, &objects, &[0, 1]).unwrap();
+        for tile in &inspection.tiles {
+            assert!(!tile.editable);
+            assert_eq!(tile.code, Some("unsupported_target"));
+            assert_eq!(tile.reason, Some("missing_mesh"));
+            assert!(tile.meshes.is_empty());
+            let error = tile_error(tile);
+            assert_eq!(error.code, "unsupported_target");
+            assert_eq!(error.reason, Some("missing_mesh"));
+        }
+    }
+
+    #[test]
+    fn unresolvable_article_tags_are_structured_errors() {
+        let broken = vec![
+            NewPart::level(tags::BASE, vec![0; 8]),
+            NewPart::level(tags::NAME, b"Broken\0".to_vec()),
+        ];
+        let bytes = crp(vec![broken], &[*b"tile"]);
+        let objects = vec![tile_object(0, b"I001", [0.0; 3], [0.0; 3])];
+        let error = terrain_error(inspect(&bytes, &objects, &[0]));
+        assert_eq!(error.code, "unreadable_assets");
+        assert!(error.message.contains("imported visual article tags"));
+    }
+
+    #[test]
     fn undecodable_native_layouts_stay_read_only_without_geometry() {
         let tag = b"NATV";
         let bytes = crp(vec![animated_native_article(tag)], &[*b"tile"]);
@@ -1554,12 +1671,12 @@ mod tests {
 
         let tile = &inspection.tiles[0];
         assert!(!tile.editable);
-        assert_eq!(tile.code, Some("unsupported_target"));
-        assert_eq!(tile.reason, Some("native_layout"));
+        assert_eq!(tile.code, Some("unsupported_layout"));
+        assert_eq!(tile.reason, Some("animated_article"));
         assert!(tile.meshes.is_empty());
         let error = tile_error(tile);
-        assert_eq!(error.code, "unsupported_target");
-        assert_eq!(error.reason, Some("native_layout"));
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("animated_article"));
     }
 
     #[test]
