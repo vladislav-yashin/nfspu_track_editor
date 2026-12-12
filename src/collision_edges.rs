@@ -51,6 +51,7 @@ impl EffectiveEdge {
     }
 }
 
+#[derive(Clone)]
 pub struct CollisionEdges {
     bytes: Vec<u8>,
     source: EdgeFile,

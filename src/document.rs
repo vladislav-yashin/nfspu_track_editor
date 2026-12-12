@@ -12,6 +12,7 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
+    circuit_gameplay::{PrimitiveSurfaceAssignment, SurfaceAssignment, SurfaceEntry},
     collision_edges::{self, CollisionEdges},
     file_transaction::{self, PendingWrite},
     import::TrackFiles,
@@ -47,6 +48,7 @@ struct Move {
 enum Edit {
     Camera(Move),
     Edges(Vec<collision_edges::EdgeChange>),
+    Compound(Vec<Edit>),
     Gameplay {
         before: Arc<gameplay::GameplayEdits>,
         after: Arc<gameplay::GameplayEdits>,
@@ -84,6 +86,44 @@ pub struct ObjectEditResult<'a> {
     pub revision: u64,
     pub object: Option<&'a Object>,
     pub changed: bool,
+}
+
+/// The result of one object operation in a working state.
+#[derive(Debug)]
+pub(crate) struct ObjectStep {
+    pub(crate) changed: bool,
+    pub(crate) object: Option<Object>,
+}
+
+/// A mutable copy of the document used to prepare a sequence of edits without
+/// touching the document, its revision, history stacks, selection or dirty
+/// state. Each prepared edit is replayed on the copy so later operations
+/// validate against the effects of earlier ones.
+pub(crate) struct WorkingState {
+    document: Document,
+    edits: Vec<Edit>,
+}
+
+/// Reversible edits collected from a working state. Committing them records
+/// one compound history entry that is applied forward and undone in reverse.
+pub(crate) struct PreparedBatch {
+    edits: Vec<Edit>,
+}
+
+struct PreparedCameraMove {
+    edit: Option<Edit>,
+    position: Position,
+    changed: bool,
+}
+
+struct PreparedObjectEdit {
+    edit: Option<Edit>,
+    changed: bool,
+}
+
+struct PreparedEdges {
+    changes: Vec<collision_edges::EdgeChange>,
+    affected: Vec<usize>,
 }
 
 #[derive(Serialize)]
@@ -312,6 +352,45 @@ impl Document {
         &self,
     ) -> Result<(Vec<u8>, Option<Arc<crate::circuit::Circuit>>)> {
         Ok((self.gameplay_geometry_bytes()?, self.generated_circuit()?))
+    }
+
+    /// Creates an isolated copy for preparing a sequence of edits. The copy
+    /// shares no mutable state with this document; prepared edits are replayed
+    /// on the copy and committed here only after every step succeeds.
+    pub(crate) fn working_state(&self) -> WorkingState {
+        WorkingState {
+            document: Self {
+                id: self.id,
+                revision: self.revision,
+                selected: self.selected,
+                selected_object_id: self.selected_object_id,
+                objects_mode: self.objects_mode,
+                cameras: self.cameras.clone(),
+                undo: Vec::new(),
+                redo: Vec::new(),
+                installation: self.installation.clone(),
+                files: self.files.clone(),
+                original: self.original.clone(),
+                objects: self.objects.clone(),
+                assets: self.assets.clone(),
+                imports: self.imports.clone(),
+                saved_imports: Vec::new(),
+                import_generation: self.import_generation,
+                object_scene: self.object_scene.clone(),
+                track_geometry: self.track_geometry.clone(),
+                edges: self.edges.clone(),
+                gameplay: Arc::clone(&self.gameplay),
+                saved_cameras: None,
+                saved_scene: None,
+                saved_geometry: None,
+                saved_textures: None,
+                // The six prepare paths never read the texture catalogue.
+                textures: None,
+                replacements: Replacements::new(),
+                exported_textures: Replacements::new(),
+            },
+            edits: Vec::new(),
+        }
     }
 
     pub fn load_assets(&mut self, assets: Vec<LibraryAsset>) {
@@ -579,6 +658,18 @@ impl Document {
     }
 
     pub fn edit_object(&mut self, id: usize, edit: ObjectEdit) -> Result<ObjectEditResult<'_>> {
+        let prepared = self.prepare_object_edit(id, edit)?;
+        if let Some(edit) = prepared.edit {
+            self.commit(edit);
+        }
+        Ok(ObjectEditResult {
+            revision: self.revision,
+            object: self.object(id),
+            changed: prepared.changed,
+        })
+    }
+
+    fn prepare_object_edit(&self, id: usize, edit: ObjectEdit) -> Result<PreparedObjectEdit> {
         let object = self.object(id).context("Object does not exist")?;
         let before = object.transform;
         let after = match edit {
@@ -602,8 +693,8 @@ impl Document {
             ObjectEdit::Delete => None,
         };
         let changed = Some(before) != after;
-        if changed {
-            let edit = if let (Some(group), Some(after)) = (object.model_group, after) {
+        let edit = changed.then(|| {
+            if let (Some(group), Some(after)) = (object.model_group, after) {
                 let ids = self
                     .objects()
                     .filter(|member| member.model_group == Some(group))
@@ -616,14 +707,9 @@ impl Document {
                     before: Some(before),
                     after,
                 }
-            };
-            self.commit(edit);
-        }
-        Ok(ObjectEditResult {
-            revision: self.revision,
-            object: self.object(id),
-            changed,
-        })
+            }
+        });
+        Ok(PreparedObjectEdit { edit, changed })
     }
 
     pub fn create_object(
@@ -697,7 +783,11 @@ impl Document {
         if self.selected != Some(request.camera_id) {
             return Err(EditConflict.into());
         }
-        self.move_selected(request.position)
+        let mut working = self.working_state();
+        let mut result = working.move_camera(request.camera_id, request.position)?;
+        working.finish().commit(self);
+        result.revision = self.revision;
+        Ok(result)
     }
 
     pub fn history_from_mcp(
@@ -730,17 +820,35 @@ impl Document {
     pub fn move_selected(&mut self, position: Position) -> Result<MoveResult> {
         validate_position(position)?;
         let camera = self.selected_camera().context("Select a camera first")?;
-        let changed = camera.position != position;
-        if changed {
-            let movement = Move {
-                id: camera.id,
-                before: camera.position,
-                after: position,
-            };
-            self.commit(Edit::Camera(movement));
+        let prepared = self.prepare_camera_move(camera.id, position)?;
+        if let Some(edit) = prepared.edit {
+            self.commit(edit);
         }
         Ok(MoveResult {
             revision: self.revision,
+            position: prepared.position,
+            changed: prepared.changed,
+        })
+    }
+
+    fn prepare_camera_move(
+        &self,
+        camera_id: usize,
+        position: Position,
+    ) -> Result<PreparedCameraMove> {
+        validate_position(position)?;
+        let camera = self
+            .cameras
+            .get(camera_id)
+            .context("Camera does not exist")?;
+        let changed = camera.position != position;
+        let edit = changed.then_some(Edit::Camera(Move {
+            id: camera_id,
+            before: camera.position,
+            after: position,
+        }));
+        Ok(PreparedCameraMove {
+            edit,
             position,
             changed,
         })
@@ -773,16 +881,25 @@ impl Document {
         &mut self,
         replacements: &[collision_edges::EdgeReplacement],
     ) -> Result<Vec<usize>> {
+        let prepared = self.prepare_edge_replacements(replacements)?;
+        let affected = prepared.affected;
+        if !prepared.changes.is_empty() {
+            self.commit(Edit::Edges(prepared.changes));
+        }
+        Ok(affected)
+    }
+
+    fn prepare_edge_replacements(
+        &self,
+        replacements: &[collision_edges::EdgeReplacement],
+    ) -> Result<PreparedEdges> {
         let changes = self
             .edges
             .as_ref()
             .context("The active track has no EDG collision records")?
             .prepare_many(replacements)?;
         let affected = changes.iter().map(|change| change.id).collect();
-        if !changes.is_empty() {
-            self.commit(Edit::Edges(changes));
-        }
-        Ok(affected)
+        Ok(PreparedEdges { changes, affected })
     }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
@@ -813,6 +930,17 @@ impl Document {
 
     fn apply(&mut self, edit: &Edit, forward: bool) {
         match *edit {
+            Edit::Compound(ref edits) => {
+                if forward {
+                    for edit in edits {
+                        self.apply(edit, true);
+                    }
+                } else {
+                    for edit in edits.iter().rev() {
+                        self.apply(edit, false);
+                    }
+                }
+            }
             Edit::Edges(ref changes) => {
                 self.edges
                     .as_mut()
@@ -1653,6 +1781,80 @@ impl Document {
         self.saved_imports = self.imports.clone();
         report.saved = paths;
         report
+    }
+}
+
+impl WorkingState {
+    pub(crate) fn move_camera(
+        &mut self,
+        camera_id: usize,
+        position: Position,
+    ) -> Result<MoveResult> {
+        if self.document.selected != Some(camera_id) {
+            return Err(EditConflict.into());
+        }
+        let prepared = self.document.prepare_camera_move(camera_id, position)?;
+        if let Some(edit) = prepared.edit {
+            self.apply(edit);
+        }
+        Ok(MoveResult {
+            revision: self.document.revision,
+            position: prepared.position,
+            changed: prepared.changed,
+        })
+    }
+
+    pub(crate) fn edit_object(&mut self, id: usize, edit: ObjectEdit) -> Result<ObjectStep> {
+        let prepared = self.document.prepare_object_edit(id, edit)?;
+        if let Some(edit) = prepared.edit {
+            self.apply(edit);
+        }
+        Ok(ObjectStep {
+            changed: prepared.changed,
+            object: self.document.object(id).cloned(),
+        })
+    }
+
+    pub(crate) fn replace_edges(
+        &mut self,
+        replacements: &[collision_edges::EdgeReplacement],
+    ) -> Result<Vec<usize>> {
+        let prepared = self.document.prepare_edge_replacements(replacements)?;
+        let affected = prepared.affected;
+        if !prepared.changes.is_empty() {
+            self.apply(Edit::Edges(prepared.changes));
+        }
+        Ok(affected)
+    }
+
+    pub(crate) fn assign_surfaces(
+        &mut self,
+        sections: &[SurfaceAssignment],
+        primitives: &[PrimitiveSurfaceAssignment],
+    ) -> Result<(bool, Vec<SurfaceEntry>)> {
+        let prepared = self.document.prepare_surfaces(sections, primitives)?;
+        let changed = prepared.changed;
+        if let Some(edit) = prepared.edit {
+            self.apply(edit);
+        }
+        Ok((changed, prepared.surfaces))
+    }
+
+    pub(crate) fn finish(self) -> PreparedBatch {
+        PreparedBatch { edits: self.edits }
+    }
+
+    fn apply(&mut self, edit: Edit) {
+        self.document.apply(&edit, true);
+        self.edits.push(edit);
+    }
+}
+
+impl PreparedBatch {
+    pub(crate) fn commit(self, document: &mut Document) {
+        if !self.edits.is_empty() {
+            document.commit(Edit::Compound(self.edits));
+        }
     }
 }
 
@@ -2844,6 +3046,365 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&scene).unwrap(), SCENE.as_bytes());
         document.redo();
         assert_eq!(document.save_changes().saved, [scene.as_path()]);
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct StateSnapshot {
+        cameras: Vec<Position>,
+        objects: Vec<(Transform, bool, Option<usize>)>,
+        edges: Option<Vec<u8>>,
+        gameplay: Vec<u8>,
+        route: Option<serde_json::Value>,
+        dirty: bool,
+        selected: Option<usize>,
+    }
+
+    fn state_snapshot(document: &Document) -> StateSnapshot {
+        StateSnapshot {
+            cameras: document
+                .cameras
+                .iter()
+                .map(|camera| camera.position)
+                .collect(),
+            objects: document
+                .objects
+                .iter()
+                .map(|object| (object.transform, object.deleted, object.model_group))
+                .collect(),
+            edges: document
+                .edges
+                .as_ref()
+                .map(|edges| edges.serialize().unwrap()),
+            gameplay: document.gameplay_geometry_bytes().unwrap(),
+            route: document
+                .gameplay
+                .route
+                .as_deref()
+                .map(|route| serde_json::to_value(route).unwrap()),
+            dirty: document.has_unsaved_changes(),
+            selected: document.selected,
+        }
+    }
+
+    fn batch_fixture(root: &Path) -> Document {
+        const OBJECTS: &str = "GEOM_ELEMENT 5\r\n10 0 10\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nLinked A\r\n\r\nGEOM_ELEMENT 5\r\n10 0 10\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nLinked B\r\n\r\nGEOM_ELEMENT 5\r\n50 0 50\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nSingleton";
+        let mut document = coastal_fixture(root, &[0; nfs_formats::career::TRACK_RECORD_SIZE]);
+        let geometry = document.track_geometry.clone();
+        let mut objects = Vec::new();
+        crate::objects::read_scn(OBJECTS.as_bytes(), &mut objects).unwrap();
+        document.load_objects(objects, Some(OBJECTS.as_bytes().to_vec()), geometry);
+        document.objects[0].model_group = Some(7);
+        document.objects[1].model_group = Some(7);
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for x in [0.0f32, 1.0, 2.0] {
+            edg.extend(0x40000010u32.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.files.edg = Some(PathBuf::from("GameData/Track/coastal.edg"));
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        document.select(0);
+        document
+    }
+
+    fn assign_surfaces_once(
+        document: &mut Document,
+        sections: &[SurfaceAssignment],
+        primitives: &[PrimitiveSurfaceAssignment],
+    ) -> (bool, Vec<SurfaceEntry>) {
+        let mut working = document.working_state();
+        let result = working.assign_surfaces(sections, primitives).unwrap();
+        working.finish().commit(document);
+        result
+    }
+
+    #[test]
+    fn compound_replay_matches_standalone_operations() {
+        let batch_source = tempfile::tempdir().unwrap();
+        let standalone_source = tempfile::tempdir().unwrap();
+        let mut batch = batch_fixture(batch_source.path());
+        let mut standalone = batch_fixture(standalone_source.path());
+        let initial = state_snapshot(&standalone);
+        assert_eq!(state_snapshot(&batch), initial);
+
+        let mut working = batch.working_state();
+        assert!(working.move_camera(0, [9.0, 8.0, 7.0]).unwrap().changed);
+        assert!(
+            working
+                .edit_object(0, ObjectEdit::Move([30.0, 0.0, 30.0]))
+                .unwrap()
+                .changed
+        );
+        assert!(
+            working
+                .edit_object(1, ObjectEdit::Rotate([0.0, 45.0, 0.0]))
+                .unwrap()
+                .changed
+        );
+        assert!(working.edit_object(2, ObjectEdit::Delete).unwrap().changed);
+        assert_eq!(
+            working
+                .replace_edges(&[
+                    collision_edges::EdgeReplacement {
+                        id: 0,
+                        endpoints: None,
+                        material: Some(0x20),
+                    },
+                    collision_edges::EdgeReplacement {
+                        id: 1,
+                        endpoints: Some([[0.0, 0.0, 0.0], [2.0, 0.0, 5.0]]),
+                        material: None,
+                    },
+                ])
+                .unwrap(),
+            [0, 1]
+        );
+        assert_eq!(
+            working
+                .replace_edges(&[collision_edges::EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x30),
+                }])
+                .unwrap(),
+            [0]
+        );
+        let (changed, surfaces) = working
+            .assign_surfaces(
+                &[SurfaceAssignment {
+                    first_section: 0,
+                    end_section: 2,
+                    surface_type: 5,
+                }],
+                &[],
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(surfaces[0].surface_type, 5);
+        let (changed, surfaces) = working
+            .assign_surfaces(
+                &[SurfaceAssignment {
+                    first_section: 1,
+                    end_section: 3,
+                    surface_type: 3,
+                }],
+                &[],
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(surfaces[1].surface_type, 3);
+        working.finish().commit(&mut batch);
+
+        standalone
+            .move_from_mcp(MoveRequest {
+                document_id: standalone.id.to_string(),
+                expected_revision: standalone.revision(),
+                camera_id: 0,
+                position: [9.0, 8.0, 7.0],
+            })
+            .unwrap();
+        standalone
+            .edit_object(0, ObjectEdit::Move([30.0, 0.0, 30.0]))
+            .unwrap();
+        standalone
+            .edit_object(1, ObjectEdit::Rotate([0.0, 45.0, 0.0]))
+            .unwrap();
+        standalone.edit_object(2, ObjectEdit::Delete).unwrap();
+        standalone
+            .replace_edges(&[
+                collision_edges::EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x20),
+                },
+                collision_edges::EdgeReplacement {
+                    id: 1,
+                    endpoints: Some([[0.0, 0.0, 0.0], [2.0, 0.0, 5.0]]),
+                    material: None,
+                },
+            ])
+            .unwrap();
+        standalone
+            .replace_edges(&[collision_edges::EdgeReplacement {
+                id: 0,
+                endpoints: None,
+                material: Some(0x30),
+            }])
+            .unwrap();
+        assert!(
+            assign_surfaces_once(
+                &mut standalone,
+                &[SurfaceAssignment {
+                    first_section: 0,
+                    end_section: 2,
+                    surface_type: 5,
+                }],
+                &[],
+            )
+            .0
+        );
+        assert!(
+            assign_surfaces_once(
+                &mut standalone,
+                &[SurfaceAssignment {
+                    first_section: 1,
+                    end_section: 3,
+                    surface_type: 3,
+                }],
+                &[],
+            )
+            .0
+        );
+
+        assert_eq!(batch.revision(), 1);
+        assert_eq!(standalone.revision(), 8);
+        assert_eq!(batch.undo.len(), 1);
+        let Edit::Compound(edits) = &batch.undo[0] else {
+            panic!("The batch was not recorded as one compound edit");
+        };
+        assert_eq!(edits.len(), 8);
+        assert!(edits.iter().any(|edit| matches!(edit, Edit::Camera(_))));
+        assert!(
+            edits
+                .iter()
+                .any(|edit| matches!(edit, Edit::GroupTransform { .. }))
+        );
+        assert!(edits.iter().any(|edit| matches!(edit, Edit::Object { .. })));
+        assert!(edits.iter().any(|edit| matches!(edit, Edit::Edges(_))));
+        assert!(
+            edits
+                .iter()
+                .any(|edit| matches!(edit, Edit::Gameplay { .. }))
+        );
+        assert_eq!(state_snapshot(&batch), state_snapshot(&standalone));
+
+        batch.undo();
+        assert_eq!(state_snapshot(&batch), initial);
+        assert_eq!(batch.revision(), 2);
+        assert!(!batch.can_undo() && batch.can_redo());
+        while standalone.can_undo() {
+            standalone.undo();
+        }
+        assert_eq!(state_snapshot(&standalone), initial);
+        assert!(!standalone.can_undo() && standalone.can_redo());
+
+        batch.redo();
+        while standalone.can_redo() {
+            standalone.redo();
+        }
+        assert_eq!(state_snapshot(&batch), state_snapshot(&standalone));
+        assert_eq!(batch.revision(), 3);
+        assert!(batch.can_undo() && !batch.can_redo());
+    }
+
+    #[test]
+    fn failed_working_preparation_preserves_document_state() {
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        document.select(0);
+        let initial = state_snapshot(&document);
+        let revision = document.revision();
+        let undo = document.undo.len();
+        let redo = document.redo.len();
+
+        let mut working = document.working_state();
+        working.move_camera(0, [5.0, 5.0, 5.0]).unwrap();
+        working.edit_object(2, ObjectEdit::Delete).unwrap();
+        let error = working
+            .edit_object(2, ObjectEdit::Move([0.0; 3]))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Object does not exist");
+        assert!(
+            working
+                .move_camera(1, [0.0; 3])
+                .unwrap_err()
+                .is::<EditConflict>()
+        );
+        drop(working);
+
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.undo.len(), undo);
+        assert_eq!(document.redo.len(), redo);
+        assert_eq!(state_snapshot(&document), initial);
+        assert_eq!(document.selected, Some(0));
+        assert!(!document.has_unsaved_changes());
+    }
+
+    #[test]
+    fn working_state_validates_sequential_targets_and_groups() {
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        let initial = state_snapshot(&document);
+
+        let mut working = document.working_state();
+        assert!(
+            working
+                .edit_object(0, ObjectEdit::Move([30.0, 0.0, 30.0]))
+                .unwrap()
+                .changed
+        );
+        let rotated = working
+            .edit_object(1, ObjectEdit::Rotate([0.0, 90.0, 0.0]))
+            .unwrap();
+        let rotated = rotated.object.unwrap();
+        assert_eq!(rotated.transform.position, [30.0, 0.0, 30.0]);
+        assert_eq!(rotated.transform.rotation_degrees, [0.0, 90.0, 0.0]);
+        assert_eq!(
+            working
+                .replace_edges(&[collision_edges::EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x20),
+                }])
+                .unwrap(),
+            [0]
+        );
+        assert_eq!(
+            working
+                .replace_edges(&[collision_edges::EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x30),
+                }])
+                .unwrap(),
+            [0]
+        );
+        assert!(
+            working
+                .assign_surfaces(
+                    &[SurfaceAssignment {
+                        first_section: 0,
+                        end_section: 2,
+                        surface_type: 5,
+                    }],
+                    &[],
+                )
+                .unwrap()
+                .0
+        );
+        let (changed, surfaces) = working
+            .assign_surfaces(
+                &[SurfaceAssignment {
+                    first_section: 1,
+                    end_section: 3,
+                    surface_type: 3,
+                }],
+                &[],
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(surfaces[1].surface_type, 3);
+        assert!(working.edit_object(2, ObjectEdit::Delete).unwrap().changed);
+        assert!(
+            working
+                .edit_object(2, ObjectEdit::Rotate([0.0; 3]))
+                .is_err()
+        );
+        working.finish().commit(&mut document);
+
+        assert_eq!(document.revision(), 1);
+        assert_eq!(document.undo.len(), 1);
+        document.undo();
+        assert_eq!(state_snapshot(&document), initial);
     }
 
     #[test]

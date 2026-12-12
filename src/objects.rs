@@ -44,7 +44,7 @@ impl Transform {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Object {
     pub id: usize,
     pub name: String,
@@ -69,7 +69,7 @@ pub struct Object {
     record: Option<ScnRecord>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ScnRecord {
     element: usize,
     bytes: Range<usize>,

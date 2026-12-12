@@ -859,12 +859,17 @@ impl EditorTools {
 
     fn apply_object_edit(&self, target: ObjectTarget, edit: ObjectEdit) -> CallToolResult {
         let mut document = self.document.lock().expect("editor state");
-        let result = (|| {
+        let result = (|| -> Result<serde_json::Value> {
             let document = document.as_mut().ok_or(EditConflict)?;
             document.check_revision(&target.document_id, target.expected_revision)?;
-            document
-                .edit_object(target.object_id, edit)
-                .map(|result| json!(result))
+            let mut working = document.working_state();
+            let step = working.edit_object(target.object_id, edit)?;
+            working.finish().commit(document);
+            Ok(json!({
+                "revision": document.revision(),
+                "object": step.object,
+                "changed": step.changed,
+            }))
         })();
         match result {
             Ok(result) => {
@@ -1152,7 +1157,9 @@ impl EditorTools {
         Parameters(request): Parameters<ReplaceEdgesRequest>,
     ) -> CallToolResult {
         self.edit_gameplay(request.target, |document| {
-            let ids = document.replace_edges(&request.replacements)?;
+            let mut working = document.working_state();
+            let ids = working.replace_edges(&request.replacements)?;
+            working.finish().commit(document);
             Ok(json!({ "revision": document.revision(), "changed": !ids.is_empty(), "affected_ids": ids }))
         })
     }
@@ -1174,8 +1181,10 @@ impl EditorTools {
         Parameters(request): Parameters<AssignSurfacesRequest>,
     ) -> CallToolResult {
         self.edit_gameplay(request.target, |document| {
+            let mut working = document.working_state();
             let (changed, surfaces) =
-                document.assign_surfaces(&request.sections, &request.primitives)?;
+                working.assign_surfaces(&request.sections, &request.primitives)?;
+            working.finish().commit(document);
             Ok(json!({ "revision": document.revision(), "changed": changed, "surfaces": surfaces }))
         })
     }

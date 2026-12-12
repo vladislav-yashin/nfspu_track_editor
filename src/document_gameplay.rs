@@ -23,6 +23,12 @@ pub(super) struct GameplayEdits {
     installed_surfaces: BTreeMap<PrimitiveId, u8>,
 }
 
+pub(super) struct PreparedSurfaces {
+    pub(super) edit: Option<Edit>,
+    pub(super) changed: bool,
+    pub(super) surfaces: Vec<SurfaceEntry>,
+}
+
 impl GameplayEdits {
     pub(super) fn changed(&self) -> bool {
         self.route.is_some() || !self.installed_surfaces.is_empty()
@@ -60,16 +66,9 @@ impl Document {
         Ok(self.base_circuit()?.map(Arc::new))
     }
 
-    fn commit_gameplay(&mut self, after: GameplayEdits) {
-        self.commit(Edit::Gameplay {
-            before: Arc::clone(&self.gameplay),
-            after: Arc::new(after),
-        });
-    }
-
-    fn commit_route(&mut self, previous: &Circuit, route: Circuit) -> Result<bool> {
+    fn prepared_route_edit(&self, previous: &Circuit, route: Circuit) -> Result<Option<Edit>> {
         if route.gameplay == previous.gameplay {
-            return Ok(false);
+            return Ok(None);
         }
         let baseline = self.base_circuit()?.ok_or_else(generated_required)?;
         let mut updated = (*self.gameplay).clone();
@@ -81,8 +80,20 @@ impl Document {
         if let Some(route) = &updated.route {
             self.route_geometry(route, &baseline)?;
         }
-        self.commit_gameplay(updated);
-        Ok(true)
+        Ok(Some(Edit::Gameplay {
+            before: Arc::clone(&self.gameplay),
+            after: Arc::new(updated),
+        }))
+    }
+
+    fn commit_route(&mut self, previous: &Circuit, route: Circuit) -> Result<bool> {
+        match self.prepared_route_edit(previous, route)? {
+            Some(edit) => {
+                self.commit(edit);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     pub(crate) fn surface_map(&self) -> Result<Vec<SurfaceEntry>> {
@@ -177,11 +188,11 @@ impl Document {
             .collect()
     }
 
-    pub(crate) fn assign_surfaces(
-        &mut self,
+    pub(super) fn prepare_surfaces(
+        &self,
         sections: &[SurfaceAssignment],
         primitives: &[PrimitiveSurfaceAssignment],
-    ) -> Result<(bool, Vec<SurfaceEntry>)> {
+    ) -> Result<PreparedSurfaces> {
         if let Some(previous) = self.generated_circuit()? {
             let entries = self.route_surfaces(&previous.gameplay.surfaces, &previous)?;
             let mut surfaces = entries
@@ -212,10 +223,16 @@ impl Document {
             route.prepare_gameplay()?;
             let result = self.route_surfaces(&route.gameplay.surfaces, &route)?;
             let changed = entries.iter().map(|entry| entry.surface_type).ne(surfaces);
-            if changed {
-                self.commit_route(&previous, route)?;
-            }
-            return Ok((changed, result));
+            let edit = if changed {
+                self.prepared_route_edit(&previous, route)?
+            } else {
+                None
+            };
+            return Ok(PreparedSurfaces {
+                edit,
+                changed,
+                surfaces: result,
+            });
         }
 
         if let Some(section) = sections.first() {
@@ -252,10 +269,21 @@ impl Document {
         }
         if changed && updated.installed_surfaces != self.gameplay.installed_surfaces {
             crp_export::write_surfaces(&self.track_geometry, &updated.installed_surfaces)?;
-            self.commit_gameplay(updated);
-            return Ok((true, entries));
+            let edit = Edit::Gameplay {
+                before: Arc::clone(&self.gameplay),
+                after: Arc::new(updated),
+            };
+            return Ok(PreparedSurfaces {
+                edit: Some(edit),
+                changed: true,
+                surfaces: entries,
+            });
         }
-        Ok((false, entries))
+        Ok(PreparedSurfaces {
+            edit: None,
+            changed: false,
+            surfaces: entries,
+        })
     }
 
     pub(crate) fn set_start(
