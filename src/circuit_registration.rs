@@ -356,10 +356,10 @@ fn add_title(source: &[u8], title: u16, name: &[u8]) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn locale(id: u16, strings: [&[u8]; 2]) -> Vec<u8> {
+    pub(crate) fn locale(id: u16, strings: [&[u8]; 2]) -> Vec<u8> {
         let mut bytes = vec![0; 24];
         bytes[..4].copy_from_slice(b"LOCH");
         set_word(&mut bytes, 4, 24).unwrap();

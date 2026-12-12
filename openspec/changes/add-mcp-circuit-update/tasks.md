@@ -2,14 +2,14 @@
 
 ## 1. Regeneration
 
-- [ ] 1.1 Extract a detached road rebuild and test widened, banked and resized routes against generated geometry and collision.
-- [ ] 1.2 Preflight dependencies. Test incompatible lines, indexed surfaces, edge overrides, visual coverage and unrelated placement preservation.
+- [x] 1.1 Extract a detached road rebuild and test widened, banked and resized routes against generated geometry and collision.
+- [x] 1.2 Preflight dependencies. Test incompatible lines, indexed surfaces, edge overrides, visual coverage and unrelated placement preservation.
 
 ## 2. Commit and stage
 
-- [ ] 2.1 Implement the typed call and verify no-op, concurrent revision change, single-step Undo and Redo with probes.
-- [ ] 2.2 Stage and reopen an updated circuit. Compare both lines, start scenes, map, EDG, marker, registration and untouched resource hashes.
-- [ ] 2.3 Document the request and conflict policy and run the README example on a generated fixture.
+- [x] 2.1 Implement the typed call and verify no-op, concurrent revision change, single-step Undo and Redo with probes.
+- [x] 2.2 Stage and reopen an updated circuit. Compare both lines, start scenes, map, EDG, marker, registration and untouched resource hashes.
+- [x] 2.3 Document the request and conflict policy and run the README example on a generated fixture.
 
 ## 3. Integration
 

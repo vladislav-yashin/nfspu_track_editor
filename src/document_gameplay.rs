@@ -20,7 +20,7 @@ use std::{collections::BTreeMap, sync::Arc};
 #[derive(Clone, Default)]
 pub(super) struct GameplayEdits {
     pub(super) route: Option<Arc<Circuit>>,
-    installed_surfaces: BTreeMap<PrimitiveId, u8>,
+    pub(super) installed_surfaces: BTreeMap<PrimitiveId, u8>,
 }
 
 pub(super) struct PreparedSurfaces {
@@ -50,7 +50,7 @@ pub(crate) struct LineSummary {
 }
 
 impl Document {
-    fn base_circuit(&self) -> Result<Option<Circuit>> {
+    pub(super) fn base_circuit(&self) -> Result<Option<Circuit>> {
         let marker = self.installation.join(self.files.marker());
         if marker.is_file() {
             Ok(Some(Circuit::read(&marker)?))
@@ -70,9 +70,9 @@ impl Document {
         if route.gameplay == previous.gameplay {
             return Ok(None);
         }
-        let baseline = self.base_circuit()?.ok_or_else(generated_required)?;
+        let baseline = self.road_baseline()?;
         let mut updated = (*self.gameplay).clone();
-        if baseline.gameplay == route.gameplay {
+        if self.circuit_road.is_none() && baseline.gameplay == route.gameplay {
             updated.route = None;
         } else {
             updated.route = Some(Arc::new(route));
@@ -84,6 +84,15 @@ impl Document {
             before: Arc::clone(&self.gameplay),
             after: Arc::new(updated),
         }))
+    }
+
+    fn road_baseline(&self) -> Result<Arc<Circuit>> {
+        if let Some(road) = &self.circuit_road {
+            return Ok(Arc::clone(&road.route));
+        }
+        self.base_circuit()?
+            .map(Arc::new)
+            .ok_or_else(|| generated_required().into())
     }
 
     fn commit_route(&mut self, previous: &Circuit, route: Circuit) -> Result<bool> {
@@ -162,7 +171,7 @@ impl Document {
         let count = route.slices()?.len();
         let mut surfaces = vec![1; count];
         circuit_gameplay::apply_surfaces(&mut surfaces, assignments)?;
-        let articles = circuit_gameplay::generated_sections(&self.track_geometry)?;
+        let articles = circuit_gameplay::generated_sections(self.road_geometry_source())?;
         surfaces
             .into_iter()
             .enumerate()
@@ -356,9 +365,9 @@ impl Document {
             .filter(|(_, (before, after))| before != after)
             .collect();
         if changed.is_empty() {
-            return Ok(self.track_geometry.clone());
+            return Ok(self.road_geometry_source().to_vec());
         }
-        let sections = circuit_gameplay::generated_sections(&self.track_geometry)?;
+        let sections = circuit_gameplay::generated_sections(self.road_geometry_source())?;
         let overrides = changed
             .into_iter()
             .map(|(index, (_, surface))| {
@@ -370,13 +379,18 @@ impl Document {
                 Ok((*id, surface))
             })
             .collect::<Result<_>>()?;
-        crp_export::write_surfaces(&self.track_geometry, &overrides)
+        crp_export::write_surfaces(self.road_geometry_source(), &overrides)
     }
 
     pub(super) fn gameplay_geometry_bytes(&self) -> Result<Vec<u8>> {
         let changed = if let Some(route) = &self.gameplay.route {
-            let baseline = self.base_circuit()?.ok_or_else(generated_required)?;
-            self.route_geometry(route, &baseline)?
+            let baseline = self.road_baseline()?;
+            let geometry = self.route_geometry(route, &baseline)?;
+            if self.gameplay.installed_surfaces.is_empty() {
+                geometry
+            } else {
+                crp_export::write_surfaces(&geometry, &self.gameplay.installed_surfaces)?
+            }
         } else if !self.gameplay.installed_surfaces.is_empty() {
             crp_export::write_surfaces(&self.track_geometry, &self.gameplay.installed_surfaces)?
         } else {
@@ -471,7 +485,7 @@ fn invalid_primitive(edit: PrimitiveSurfaceAssignment) -> GameplayError {
     GameplayError {
         surface_type: Some(edit.surface_type),
         article_id: Some(edit.article_id),
-        primitive_id: Some(edit.primitive_id),
+        primitive_id: Some(Box::new(edit.primitive_id)),
         ..GameplayError::new(
             "invalid_surface",
             format!(

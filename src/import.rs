@@ -408,7 +408,7 @@ pub enum SurfaceMaterial {
 }
 
 impl SurfaceMaterial {
-    fn resolve(material: &Material, blend: bool, images: &HashMap<&str, usize>) -> Self {
+    pub(crate) fn resolve(material: &Material, blend: bool, images: &HashMap<&str, usize>) -> Self {
         let name = material.texture_name();
         if let Some(&image) = images.get(name.as_str()) {
             Self::Textured(SurfaceTexture {

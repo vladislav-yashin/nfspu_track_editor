@@ -22,6 +22,8 @@ use crate::{
     track_loader::InstalledPackage,
 };
 
+#[path = "document_circuit_update.rs"]
+pub(crate) mod circuit_update;
 #[path = "document_gameplay.rs"]
 mod gameplay;
 
@@ -52,6 +54,10 @@ enum Edit {
     Gameplay {
         before: Arc<gameplay::GameplayEdits>,
         after: Arc<gameplay::GameplayEdits>,
+    },
+    CircuitRoad {
+        before: Box<circuit_update::RoadState>,
+        after: Box<circuit_update::RoadState>,
     },
     Object {
         id: usize,
@@ -166,11 +172,13 @@ pub struct Document {
     import_generation: u64,
     object_scene: Option<Vec<u8>>,
     track_geometry: Vec<u8>,
+    circuit_road: Option<Arc<circuit_update::CircuitRoad>>,
+    circuit_road_generation: u64,
     pub edges: Option<CollisionEdges>,
     gameplay: Arc<gameplay::GameplayEdits>,
     saved_cameras: Option<Saved<Vec<Position>>>,
     saved_scene: Option<Saved<Vec<Option<Transform>>>>,
-    saved_geometry: Option<Saved<Vec<Option<Transform>>>>,
+    saved_geometry: Option<Saved<BTreeMap<usize, Option<Transform>>>>,
     saved_textures: Option<Saved<Replacements>>,
     textures: Option<TextureCatalog>,
     replacements: Replacements,
@@ -331,6 +339,8 @@ impl Document {
             import_generation: 0,
             object_scene: None,
             track_geometry: Vec::new(),
+            circuit_road: None,
+            circuit_road_generation: 0,
             edges: None,
             gameplay: Arc::default(),
             saved_cameras: None,
@@ -374,38 +384,44 @@ impl Document {
     /// on the copy and committed here only after every step succeeds.
     pub(crate) fn working_state(&self) -> WorkingState {
         WorkingState {
-            document: Self {
-                id: self.id,
-                revision: self.revision,
-                selected: self.selected,
-                selected_object_id: self.selected_object_id,
-                selected_edge: self.selected_edge,
-                objects_mode: self.objects_mode,
-                cameras: self.cameras.clone(),
-                undo: Vec::new(),
-                redo: Vec::new(),
-                installation: self.installation.clone(),
-                files: self.files.clone(),
-                original: self.original.clone(),
-                objects: self.objects.clone(),
-                assets: self.assets.clone(),
-                imports: self.imports.clone(),
-                saved_imports: Vec::new(),
-                import_generation: self.import_generation,
-                object_scene: self.object_scene.clone(),
-                track_geometry: self.track_geometry.clone(),
-                edges: self.edges.clone(),
-                gameplay: Arc::clone(&self.gameplay),
-                saved_cameras: None,
-                saved_scene: None,
-                saved_geometry: None,
-                saved_textures: None,
-                // The six prepare paths never read the texture catalogue.
-                textures: None,
-                replacements: Replacements::new(),
-                exported_textures: Replacements::new(),
-            },
+            document: self.detached_edit_snapshot(),
             edits: Vec::new(),
+        }
+    }
+
+    pub(crate) fn detached_edit_snapshot(&self) -> Self {
+        Self {
+            id: self.id,
+            revision: self.revision,
+            selected: self.selected,
+            selected_object_id: self.selected_object_id,
+            selected_edge: self.selected_edge,
+            objects_mode: self.objects_mode,
+            cameras: self.cameras.clone(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            installation: self.installation.clone(),
+            files: self.files.clone(),
+            original: self.original.clone(),
+            objects: self.objects.clone(),
+            assets: self.assets.clone(),
+            imports: self.imports.clone(),
+            saved_imports: Vec::new(),
+            import_generation: self.import_generation,
+            object_scene: self.object_scene.clone(),
+            track_geometry: self.track_geometry.clone(),
+            circuit_road: self.circuit_road.clone(),
+            circuit_road_generation: self.circuit_road_generation,
+            edges: self.edges.clone(),
+            gameplay: Arc::clone(&self.gameplay),
+            saved_cameras: None,
+            saved_scene: None,
+            saved_geometry: None,
+            saved_textures: None,
+            // Detached edit preparation never reads the texture catalogue.
+            textures: None,
+            replacements: Replacements::new(),
+            exported_textures: Replacements::new(),
         }
     }
 
@@ -535,7 +551,7 @@ impl Document {
                 .iter()
                 .filter_map(|object| match object.source {
                     MeshKey::Scn(tag) => Some(tag),
-                    MeshKey::Crp(_) => None,
+                    MeshKey::Crp(_) | MeshKey::Retired => None,
                 }),
         );
         (0..count)
@@ -609,6 +625,24 @@ impl Document {
 
     pub fn object_textures(&self, id: usize) -> Result<Vec<TextureState<'_>>> {
         let object = self.object(id).context("Object does not exist")?;
+        if let (Some(road), MeshKey::Crp(article), Some(catalog)) =
+            (&self.circuit_road, object.source, &self.textures)
+            && road.generated.contains(&article)
+        {
+            let indices: std::collections::BTreeSet<_> = road
+                .display
+                .world
+                .iter()
+                .filter(|mesh| mesh.index == article)
+                .flat_map(|mesh| mesh.meshes())
+                .filter_map(|mesh| road.materials.get(usize::from(mesh.material)))
+                .filter_map(|(material, _)| catalog.index(&material.texture_name()).ok())
+                .collect();
+            return Ok(indices
+                .into_iter()
+                .map(|index| catalog.state(index, self.replacements.get(&index).map(Arc::as_ref)))
+                .collect());
+        }
         Ok(self
             .textures
             .iter()
@@ -1040,6 +1074,10 @@ impl Document {
             } => {
                 self.gameplay = Arc::clone(if forward { after } else { before });
             }
+            Edit::CircuitRoad {
+                ref before,
+                ref after,
+            } => self.apply_circuit_road(if forward { after } else { before }),
             Edit::Camera(ref movement) => {
                 self.cameras[movement.id].position = if forward {
                     movement.after
@@ -1233,11 +1271,12 @@ impl Document {
     }
 
     pub fn has_in_place_changes(&self) -> bool {
-        self.cameras_changed()
-            || objects_changed(self.scene_objects(), &self.saved_scene)
-            || objects_changed(self.geometry_objects(), &self.saved_geometry)
-            || self.textures_changed()
-            || self.imports_changed()
+        self.circuit_road.is_none()
+            && (self.cameras_changed()
+                || objects_changed(self.scene_objects(), &self.saved_scene)
+                || self.geometry_objects_changed()
+                || self.textures_changed()
+                || self.imports_changed())
     }
 
     fn imports_changed(&self) -> bool {
@@ -1412,15 +1451,16 @@ impl Document {
             (native_path(&self.files.geometry, ".crp"), crp),
             (native_path(&self.files.fsh, ".fsh"), fsh),
         ];
-        let active_gameplay = circuit
+        let active_road = circuit
             .as_ref()
             .filter(|circuit| {
                 self.gameplay.route.is_some()
                     || circuit.gameplay.start_position.is_some()
                     || circuit.gameplay.direction.is_some()
             })
-            .map(|circuit| circuit.prepare_gameplay())
+            .map(|circuit| circuit.prepare_road())
             .transpose()?;
+        let active_gameplay = active_road.as_ref().map(|road| &road.gameplay);
         if let Some((path, _)) = self
             .files
             .object_scene
@@ -1436,7 +1476,7 @@ impl Document {
             )?;
             let path = native_path(path, "_fstart.scn");
             if generated {
-                let backwards = active_gameplay.as_ref().map_or_else(
+                let backwards = active_gameplay.map_or_else(
                     || {
                         if let Some(package) = &self.files.package {
                             let backwards =
@@ -1456,7 +1496,7 @@ impl Document {
                     backwards,
                 ));
             }
-            let scene = if let Some(gameplay) = &active_gameplay {
+            let scene = if let Some(gameplay) = active_gameplay {
                 crate::circuit_gameplay::merge_start_scene(&scene, &gameplay.scenes[0])?
             } else {
                 scene
@@ -1475,9 +1515,9 @@ impl Document {
                 registrations.retain(|entry| entry.directory.as_os_str().is_empty());
             }
             let mut paths = Vec::new();
-            if let (Some(circuit), Some(gameplay)) = (&self.gameplay.route, &active_gameplay) {
+            if let (Some(circuit), Some(road)) = (&self.gameplay.route, &active_road) {
                 resources.push((marker, serde_json::to_vec(circuit.as_ref())?));
-                for (index, bytes) in gameplay.lines.iter().enumerate() {
+                for (index, bytes) in road.gameplay.lines.iter().enumerate() {
                     resources.push((
                         crate::circuit::line_path(&self.files.id, index != 0),
                         bytes.clone(),
@@ -1522,7 +1562,14 @@ impl Document {
                 resources.push(registration::manifest(&registrations)?);
             }
             for suffix in crate::circuit::EXTRA_FILES {
-                paths.push(crate::import::package_track_path(&self.files.id, suffix));
+                let path = crate::import::package_track_path(&self.files.id, suffix);
+                if *suffix == ".map"
+                    && let (Some(_), Some(road)) = (&self.circuit_road, &active_road)
+                {
+                    resources.push((path, road.map.to_vec()));
+                } else {
+                    paths.push(path);
+                }
             }
             paths.extend(
                 crate::circuit::SKY_EXTENSIONS
@@ -1612,10 +1659,7 @@ impl Document {
             Ok(())
         };
         let imports_changed = self.imports_changed();
-        if self.gameplay.changed()
-            || imports_changed
-            || objects_changed(self.geometry_objects(), &self.saved_geometry)
-        {
+        if self.gameplay.changed() || imports_changed || self.geometry_objects_changed() {
             add_edit(
                 self.files.geometry.as_path(),
                 self.gameplay_geometry_bytes()?,
@@ -1819,11 +1863,31 @@ impl Document {
             .filter(|object| matches!(object.source, MeshKey::Crp(_)))
     }
 
+    fn geometry_objects_changed(&self) -> bool {
+        self.geometry_objects().any(|object| {
+            let generated = self.circuit_road.as_ref().is_some_and(|road| {
+                matches!(object.source, MeshKey::Crp(article) if road.generated.contains(&article))
+            });
+            let saved = self
+                .saved_geometry
+                .as_ref()
+                .filter(|_| !generated)
+                .and_then(|saved| saved.state.get(&object.id));
+            saved.map_or_else(|| object.changed(), |state| object_state(object) != *state)
+        })
+    }
+
     pub fn save_changes(&mut self) -> SaveReport {
         let mut report = SaveReport::default();
+        if self.circuit_road.is_some() {
+            report
+                .failed
+                .push("Stage the regenerated circuit to save its changes".to_owned());
+            return report;
+        }
         let imports_changed = self.imports_changed();
         let scene_changed = objects_changed(self.scene_objects(), &self.saved_scene);
-        let geometry_changed = objects_changed(self.geometry_objects(), &self.saved_geometry);
+        let geometry_changed = self.geometry_objects_changed();
         let textures_changed = self.textures_changed();
         let mut prepared = Vec::new();
         let result = (|| -> Result<()> {
@@ -1934,7 +1998,10 @@ impl Document {
                     self.saved_scene = Some(Saved { state, bytes });
                 }
                 SavedResource::Geometry => {
-                    let state = self.geometry_objects().map(object_state).collect();
+                    let state = self
+                        .geometry_objects()
+                        .map(|object| (object.id, object_state(object)))
+                        .collect();
                     self.saved_geometry = Some(Saved { state, bytes });
                 }
                 SavedResource::Textures => {
@@ -4000,6 +4067,563 @@ pub(crate) mod tests {
 
     fn edg_record(bytes: &[u8], index: usize) -> &[u8] {
         &bytes[4 + index * 28..4 + (index + 1) * 28]
+    }
+
+    pub(crate) fn with_unchanged_sources<T>(roots: &[&Path], operation: impl FnOnce() -> T) -> T {
+        let before: Vec<_> = roots
+            .iter()
+            .map(|root| (tree_fingerprint(root), tree_contents(root)))
+            .collect();
+        let result = operation();
+        for (root, (hashes, bytes)) in roots.iter().zip(before) {
+            assert_eq!(tree_fingerprint(root), hashes, "{}", root.display());
+            assert_eq!(tree_contents(root), bytes, "{}", root.display());
+        }
+        result
+    }
+
+    pub(crate) fn circuit_template(root: &Path) {
+        use crate::{circuit, circuit_registration as registration, import::package_track_path};
+
+        let mut catalogue = vec![0; nfs_formats::career::TRACK_RECORD_SIZE];
+        catalogue[0] = 1;
+        catalogue[4] = 5;
+        catalogue[8..15].copy_from_slice(b"coastal");
+        catalogue[0x6e] = 1;
+        let fixture = coastal_fixture(root, &catalogue);
+        let textures = crate::textures::test_support::archive();
+        for (suffix, bytes) in [
+            (".crp", fixture.track_geometry.as_slice()),
+            (".fsh", textures.as_slice()),
+            (".env", textures.as_slice()),
+            ("_cameras.scn", SOURCE.as_bytes()),
+        ] {
+            write_resource(root, &package_track_path("coastal", suffix), bytes);
+        }
+        write_resource(
+            root,
+            Path::new(registration::LOCALE),
+            &registration::tests::locale(5, [b"Coastal", b"Cote"]),
+        );
+        write_resource(
+            root,
+            Path::new(registration::ENHANCED_LOCALE),
+            &registration::tests::locale(60, [b"Enhanced", b"Ameliore"]),
+        );
+        write_resource(root, Path::new(registration::RECORDS), &catalogue);
+        for (extension, bytes) in [
+            ("txt", b"fixture sky\n".as_slice()),
+            ("bin", b"fixture sky binary".as_slice()),
+            ("fsh", textures.as_slice()),
+        ] {
+            write_resource(root, &circuit::sky_path("coastal", extension), bytes);
+        }
+    }
+
+    pub(crate) fn reopen_circuit(root: &Path, id: &str) -> Document {
+        let track = crate::import::Installation::discover(root)
+            .unwrap()
+            .load(id)
+            .unwrap();
+        assert_eq!(track.files.id, id);
+        let mut document =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        document.load_objects(track.objects, track.object_scene, track.track_geometry);
+        document.load_assets(track.assets);
+        document.load_textures(track.texture_catalog);
+        document.edges = track.edges;
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.history_lengths(), (0, 0));
+        document
+    }
+
+    fn replace_circuit_route(document: &mut Document, route: &crate::circuit::Circuit) {
+        use circuit_update::{CircuitUpdateGameplay, IndexedReplacements};
+
+        let prepared = document
+            .prepare_circuit_replacement(route.clone(), |_| CircuitUpdateGameplay {
+                effective: route.gameplay.clone(),
+                indexed: IndexedReplacements::default(),
+            })
+            .unwrap();
+        let revision = document.revision();
+        assert!(
+            document
+                .commit_circuit_replacement(prepared)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(document.revision(), revision + 1);
+        assert!(document.has_unsaved_changes());
+    }
+
+    const AUTHORED_SCENERY: &str = "Authored scenery";
+
+    fn prepend_circuit_scenery(bytes: &[u8], scenery: Vec<crate::crp_export::NewPart>) -> Vec<u8> {
+        use crate::crp_export::{copy_parts, write_circuit};
+        use nfs_formats::crp::{Crp, tags};
+
+        let crp = Crp::parse(bytes).unwrap();
+        let mut articles = vec![scenery];
+        for article in crp.articles(bytes).unwrap() {
+            articles.push(copy_parts(&crp, bytes, &article.parts).unwrap());
+        }
+        let levels = crp
+            .level
+            .iter()
+            .filter(|entry| !entry.is_level(tags::ARTI))
+            .chain(&crp.material_entries);
+        write_circuit(articles, copy_parts(&crp, bytes, levels).unwrap()).unwrap()
+    }
+
+    fn seed_circuit_scenery(root: &Path, id: &str) -> Vec<crate::crp_export::NewPart> {
+        use crate::crp_export::{NewPart, copy_parts, primitive_parts, sort_parts};
+        use nfs_formats::crp::{Crp, tags};
+
+        let path = crate::import::package_track_path(id, ".crp");
+        let bytes = fs::read(root.join(&path)).unwrap();
+        let crp = Crp::parse(&bytes).unwrap();
+        let (article, mut geometry) = crp
+            .articles(&bytes)
+            .unwrap()
+            .into_iter()
+            .find_map(|article| {
+                let geometry = crp.article_geometry(&bytes, &article).unwrap();
+                geometry
+                    .name
+                    .starts_with("Circuit surface ")
+                    .then_some((article, geometry))
+            })
+            .unwrap();
+        let mut scenery = copy_parts(&crp, &bytes, [article.level(tags::BASE).unwrap()]).unwrap();
+        scenery.push(NewPart::level(
+            tags::NAME,
+            format!("{AUTHORED_SCENERY}\0").into_bytes(),
+        ));
+        for primitive in &mut geometry.primitives {
+            for position in &mut primitive.positions {
+                position[0] += 300.0;
+            }
+        }
+        scenery.extend(primitive_parts(&geometry.primitives).unwrap());
+        sort_parts(&mut scenery[2..]);
+        // Put it before the generated runs so its ID can survive a shrink.
+        write_resource(
+            root,
+            &path,
+            &prepend_circuit_scenery(&bytes, scenery.clone()),
+        );
+        scenery
+    }
+
+    fn circuit_scenery(document: &Document) -> &Object {
+        let object = document
+            .objects()
+            .find(|object| object.name == AUTHORED_SCENERY)
+            .unwrap();
+        assert_eq!(object.source, MeshKey::Crp(0));
+        object
+    }
+
+    fn add_circuit_placement(document: &mut Document) -> usize {
+        let tag = u32::from_le_bytes(*b"PROP");
+        document.load_assets(vec![crate::objects::LibraryAsset {
+            tag,
+            name: "Authored placement".to_owned(),
+            fourcc: "PROP".to_owned(),
+        }]);
+        document
+            .create_object(tag, [20.0, 0.0, 30.0], [0.0; 3])
+            .unwrap()
+            .object
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn updated_circuit_stages_and_reopens_under_its_original_identity() {
+        use crate::{
+            circuit::{self, tests::oval},
+            circuit_gameplay::{Direction, EffectiveRacingLine, merge_start_scene},
+            circuit_registration as registration,
+            collision_edges::CollisionEdges,
+            document::circuit_update::tests::resized,
+            import::package_track_path,
+            validation::ValidationFailed,
+        };
+
+        let template_root = tempfile::tempdir().unwrap();
+        let packages = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        circuit_template(template_root.path());
+        let mut original = oval();
+        original.gameplay.direction = Some(Direction::Forward);
+        let id = original.id.as_str();
+        let native = |suffix| package_track_path(id, suffix);
+        let source = with_unchanged_sources(&[template_root.path()], || {
+            circuit::generate(
+                &original,
+                template_root.path(),
+                "coastal",
+                packages.path(),
+                &[],
+            )
+            .unwrap_or_else(|error| panic!("cannot generate fixture: {error:#}"))
+        });
+        // A legacy map in the source distinguishes regeneration from copying.
+        write_resource(&source, &native(".map"), b"[header]\ncount=0\n");
+        let scenery = seed_circuit_scenery(&source, id);
+        let roots = [template_root.path(), source.as_path()];
+        let mut document = with_unchanged_sources(&roots, || reopen_circuit(&source, id));
+        let scenery_id = circuit_scenery(&document).id;
+        let placement_id = with_unchanged_sources(&roots, || add_circuit_placement(&mut document));
+        let placement = document.object(placement_id).unwrap().clone();
+        let mut replacement = resized(&original);
+        replacement.width = Some(18.0);
+        assert!(replacement.slices().unwrap().len() > original.slices().unwrap().len());
+        with_unchanged_sources(&roots, || {
+            replace_circuit_route(&mut document, &replacement)
+        });
+        assert_eq!(circuit_scenery(&document).id, scenery_id);
+        let retained = document.object(placement_id).unwrap();
+        assert_eq!(retained.source, placement.source);
+        assert_eq!(retained.transform, placement.transform);
+        assert!(!document.geometry_objects_changed());
+        let reject_save = |document: &mut Document| {
+            assert!(document.has_unsaved_changes());
+            assert!(!document.has_in_place_changes());
+            assert!(document.can_stage_track());
+            let report = with_unchanged_sources(&roots, || document.save_changes());
+            assert!(report.saved.is_empty());
+            assert_eq!(
+                report.failed,
+                ["Stage the regenerated circuit to save its changes"]
+            );
+        };
+        reject_save(&mut document);
+        document.select(0);
+        let camera = [125.0, 7.0, 10.0];
+        with_unchanged_sources(&roots, || document.move_selected(camera).unwrap());
+        assert!(document.cameras_changed());
+        reject_save(&mut document);
+
+        let backward_line = replacement
+            .slices()
+            .unwrap()
+            .iter()
+            .map(|slice| (slice.center - slice.right).to_array())
+            .collect::<Vec<_>>();
+        with_unchanged_sources(&roots, || {
+            document
+                .set_racing_line(Direction::Backward, Some(backward_line.clone()))
+                .unwrap();
+        });
+        replacement.gameplay.backward_line = Some(backward_line);
+
+        reject_save(&mut document);
+        let authored_scene = document.scene_bytes().unwrap();
+        let authored_camera = document.camera_bytes().unwrap();
+
+        let revision = document.revision();
+        let staged = with_unchanged_sources(&roots, || {
+            document
+                .stage_track(staging.path())
+                .unwrap_or_else(|error| panic!("cannot stage regenerated fixture: {error:#}"))
+        });
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (4, 0));
+        reject_save(&mut document);
+
+        let expected = replacement.prepare_road().unwrap();
+        assert_ne!(expected.gameplay.lines[0], expected.gameplay.lines[1]);
+        let source_geometry = fs::read(source.join(native(".crp"))).unwrap();
+        let raw_geometry = expected.geometry(&source_geometry).unwrap();
+        let (geometry, _) =
+            crate::crp_export::static_circuit(&raw_geometry, id, &[], false).unwrap();
+        let geometry = prepend_circuit_scenery(&geometry, scenery);
+        let mut regenerated = BTreeMap::from([
+            (native(".crp"), geometry),
+            (native(".map"), expected.map.to_vec()),
+            (native(".edg"), expected.gameplay.edges.clone()),
+            (native("_cameras.scn"), authored_camera),
+            (
+                circuit::marker(id),
+                serde_json::to_vec(&replacement).unwrap(),
+            ),
+        ]);
+        for (index, suffix) in ["_fstart.scn", "_bstart.scn"].into_iter().enumerate() {
+            assert_ne!(
+                expected.gameplay.scenes[index],
+                original.prepare_gameplay().unwrap().scenes[index]
+            );
+            regenerated.insert(
+                native(suffix),
+                merge_start_scene(&authored_scene, &expected.gameplay.scenes[index]).unwrap(),
+            );
+            regenerated.insert(
+                circuit::line_path(id, index == 1),
+                expected.gameplay.lines[index].clone(),
+            );
+        }
+        let mut source_hashes = tree_fingerprint(&source);
+        let mut staged_hashes = tree_fingerprint(&staged);
+        let report = Path::new("validation/report.json");
+        assert!(source_hashes.remove(report).is_some());
+        assert!(staged_hashes.remove(report).is_some());
+        assert_eq!(
+            source_hashes.keys().collect::<Vec<_>>(),
+            staged_hashes.keys().collect::<Vec<_>>()
+        );
+        for (path, bytes) in &regenerated {
+            let actual = fs::read(staged.join(path)).unwrap();
+            assert!(
+                actual == *bytes,
+                "{} differs from generator output",
+                path.display()
+            );
+            assert_ne!(
+                source_hashes[path],
+                staged_hashes[path],
+                "{}",
+                path.display()
+            );
+            source_hashes.remove(path).unwrap();
+            staged_hashes.remove(path).unwrap();
+        }
+        assert_eq!(source_hashes, staged_hashes);
+        for path in source_hashes.keys() {
+            assert_eq!(
+                fs::read(source.join(path)).unwrap(),
+                fs::read(staged.join(path)).unwrap()
+            );
+        }
+        let registrations = registration::registrations(&staged).unwrap();
+        assert_eq!(registrations.len(), 1);
+        let registered_files = registration::saved_files(&staged, &registrations).unwrap();
+        assert_eq!(registered_files.len(), 4);
+        let catalogue = fs::read(staged.join(registration::CATALOGUE)).unwrap();
+        let entries = nfs_formats::career::parse_track_table(&catalogue).unwrap();
+        assert_eq!(entries[1].file, id);
+        assert!(entries[1].circuit);
+
+        let staged_roots = [roots[0], roots[1], staged.as_path()];
+        let reopened = with_unchanged_sources(&staged_roots, || reopen_circuit(&staged, id));
+        assert_eq!(reopened.camera_positions().next(), Some(camera));
+        assert_eq!(
+            circuit_scenery(&reopened).transform,
+            circuit_scenery(&document).transform
+        );
+        assert_eq!(reopened.track_geometry, regenerated[&native(".crp")]);
+        assert_eq!(
+            reopened
+                .generated_circuit()
+                .unwrap()
+                .unwrap()
+                .slices()
+                .unwrap()
+                .len(),
+            expected.slices.len()
+        );
+        for (index, direction) in [Direction::Forward, Direction::Backward]
+            .into_iter()
+            .enumerate()
+        {
+            let EffectiveRacingLine::Generated(line) = reopened.racing_line(direction).unwrap()
+            else {
+                panic!("{direction:?} lost generated route authorship");
+            };
+            let positions = line
+                .points
+                .iter()
+                .map(|&[x, _, z]| [x, z])
+                .collect::<Vec<_>>();
+            let expected_line =
+                nfs_formats::ais::RacingLine::parse(&expected.gameplay.lines[index]).unwrap();
+            assert_eq!(positions, expected_line.points);
+        }
+        let edges = reopened.edges.as_ref().unwrap();
+        let expected_edges = CollisionEdges::parse(expected.gameplay.edges.clone()).unwrap();
+        assert_eq!(edges.serialize().unwrap(), expected.gameplay.edges);
+        assert_eq!(edges.len(), expected.slices.len() * 2);
+        for ((id, edge), (expected_id, expected_edge)) in edges.iter().zip(expected_edges.iter()) {
+            assert_eq!(id, expected_id);
+            assert_eq!(edge.tag, expected_edge.tag);
+            assert_eq!(
+                edge.p1.map(f32::to_bits),
+                expected_edge.p1.map(f32::to_bits)
+            );
+            assert_eq!(
+                edge.p2.map(f32::to_bits),
+                expected_edge.p2.map(f32::to_bits)
+            );
+        }
+        assert!(
+            reopened
+                .objects()
+                .any(|object| object.source == placement.source
+                    && object.transform == placement.transform)
+        );
+
+        with_unchanged_sources(&staged_roots, || {
+            assert_eq!(document.delete_edges(&[20]).unwrap(), [20]);
+        });
+        let error = with_unchanged_sources(&staged_roots, || document.stage_track(staging.path()))
+            .unwrap_err();
+        let failed = error
+            .downcast_ref::<ValidationFailed>()
+            .unwrap_or_else(|| panic!("{error:#}"));
+        assert!(!failed.report.publishable);
+        assert!(
+            failed
+                .report
+                .diagnostics
+                .iter()
+                .any(|entry| entry.code == "barrier_missing" && entry.sample_index == Some(10))
+        );
+        let mut outputs = fs::read_dir(staging.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path().canonicalize().unwrap())
+            .collect::<Vec<_>>();
+        outputs.sort();
+        let mut expected_outputs = [staged.clone(), failed.package.clone()];
+        expected_outputs.sort();
+        assert_eq!(outputs, expected_outputs);
+
+        for _ in 0..5 {
+            with_unchanged_sources(&staged_roots, || document.undo());
+        }
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.history_lengths(), (0, 5));
+        assert_eq!(
+            serde_json::to_vec(&*document.generated_circuit().unwrap().unwrap()).unwrap(),
+            fs::read(source.join(circuit::marker(id))).unwrap()
+        );
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            fs::read(source.join(native(".edg"))).unwrap()
+        );
+        for _ in 0..4 {
+            with_unchanged_sources(&staged_roots, || document.redo());
+        }
+        assert!(document.has_unsaved_changes());
+        let restaged =
+            with_unchanged_sources(&staged_roots, || document.stage_track(staging.path())).unwrap();
+        assert_eq!(tree_contents(&restaged), tree_contents(&staged));
+    }
+
+    #[test]
+    fn shrinking_a_generated_circuit_remaps_surviving_objects_and_retires_excess_runs() {
+        use crate::{
+            circuit::{self, tests::oval},
+            crp_export::{copy_parts, write_circuit},
+            document::circuit_update::tests::resized,
+        };
+        use nfs_formats::crp::Crp;
+
+        let template = tempfile::tempdir().unwrap();
+        let packages = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        circuit_template(template.path());
+        let smaller = oval();
+        let larger = resized(&smaller);
+        let id = larger.id.as_str();
+        let source = with_unchanged_sources(&[template.path()], || {
+            circuit::generate(&larger, template.path(), "coastal", packages.path(), &[]).unwrap()
+        });
+        let scenery = seed_circuit_scenery(&source, id);
+        let roots = [template.path(), source.as_path()];
+        let mut document = with_unchanged_sources(&roots, || reopen_circuit(&source, id));
+        let scenery_id = circuit_scenery(&document).id;
+        let placement_id = with_unchanged_sources(&roots, || add_circuit_placement(&mut document));
+        let placement = document.object(placement_id).unwrap().clone();
+        let assert_preserved = |document: &Document| {
+            assert_eq!(circuit_scenery(document).id, scenery_id);
+            let current = document.object(placement_id).unwrap();
+            assert_eq!(current.source, placement.source);
+            assert_eq!(current.transform, placement.transform);
+        };
+        let generated_objects = |document: &Document| {
+            document
+                .objects()
+                .filter(|object| object.name.starts_with("Circuit surface "))
+                .map(|object| (object.id, (object.name.clone(), object.source)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before = generated_objects(&document);
+        let excess = *before.last_key_value().unwrap().0;
+        document.selected_object_id = Some(excess);
+        with_unchanged_sources(&roots, || replace_circuit_route(&mut document, &smaller));
+        assert_preserved(&document);
+        let after = generated_objects(&document);
+        assert!(after.len() < before.len());
+        assert!(
+            after
+                .iter()
+                .any(|(id, (_, source))| before[id].1 != *source)
+        );
+        assert_eq!(document.selected_object_id, None);
+        for (&id, (name, _)) in &before {
+            if let Some((new_name, _)) = after.get(&id) {
+                assert_eq!(new_name, name);
+            } else {
+                assert!(document.object(id).is_none());
+                assert_eq!(document.objects[id].source, MeshKey::Retired);
+            }
+        }
+        let staged =
+            with_unchanged_sources(&roots, || document.stage_track(staging.path())).unwrap();
+        let staged_roots = [roots[0], roots[1], staged.as_path()];
+        let reopened = with_unchanged_sources(&staged_roots, || reopen_circuit(&staged, id));
+        assert_eq!(
+            circuit_scenery(&reopened).transform,
+            circuit_scenery(&document).transform
+        );
+        assert!(
+            reopened
+                .objects()
+                .any(|object| object.source == placement.source
+                    && object.transform == placement.transform)
+        );
+        let bytes = &reopened.track_geometry;
+        let crp = Crp::parse(bytes).unwrap();
+        let articles = crp.articles(bytes).unwrap();
+        // Compare the authored article independently of its offsets in the staged CRP.
+        let staged_scenery = copy_parts(&crp, bytes, &articles[0].parts).unwrap();
+        assert_eq!(
+            write_circuit(vec![staged_scenery], vec![]).unwrap(),
+            write_circuit(vec![scenery], vec![]).unwrap()
+        );
+        let mut reopened_objects = generated_objects(&reopened)
+            .into_values()
+            .collect::<Vec<_>>();
+        for (name, source) in after.values() {
+            let MeshKey::Crp(article) = source else {
+                panic!("{name} has no CRP article");
+            };
+            assert_eq!(
+                crp.article_geometry(bytes, &articles[*article])
+                    .unwrap()
+                    .name,
+                *name
+            );
+            let index = reopened_objects
+                .iter()
+                .position(|pair| pair == &(name.clone(), *source))
+                .unwrap();
+            reopened_objects.swap_remove(index);
+        }
+        assert!(reopened_objects.is_empty());
+        with_unchanged_sources(&staged_roots, || document.undo());
+        assert_preserved(&document);
+        assert_eq!(generated_objects(&document), before);
+        assert_eq!(document.selected_object_id, Some(excess));
+        assert_eq!(document.history_lengths(), (1, 1));
+        with_unchanged_sources(&staged_roots, || document.redo());
+        assert_preserved(&document);
+        assert_eq!(generated_objects(&document), after);
+        assert_eq!(document.selected_object_id, None);
+        assert!(document.has_unsaved_changes());
     }
 
     #[test]

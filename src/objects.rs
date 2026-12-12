@@ -15,6 +15,7 @@ use crate::document::Position;
 pub enum MeshKey {
     Scn(u32),
     Crp(usize),
+    Retired,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -124,6 +125,7 @@ impl Object {
             }
             MeshKey::Crp(_) if transform == self.original => self.basis,
             MeshKey::Crp(_) => self.world_edit_with(transform) * self.basis,
+            MeshKey::Retired => Mat4::IDENTITY,
         }
     }
 

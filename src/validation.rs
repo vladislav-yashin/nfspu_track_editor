@@ -700,6 +700,7 @@ fn load_collision(input: &PackageInput<'_>) -> Result<TriangleGrid> {
 #[derive(Clone, Copy)]
 struct RouteSample {
     section: usize,
+    fraction: f32,
     center: Vec3,
     up: Vec3,
 }
@@ -727,6 +728,7 @@ fn route_samples(slices: &[Slice]) -> Vec<RouteSample> {
             let current = slices[section];
             samples.push(RouteSample {
                 section,
+                fraction: t,
                 center: current.center.lerp(next.center, t),
                 up: current.up.lerp(next.up, t).normalize_or_zero(),
             });
@@ -1404,6 +1406,44 @@ fn check_start_scenes(
     }
 }
 
+struct VisualMatch<'a> {
+    asset: &'a str,
+    distance: f32,
+    height: f32,
+    offset: f32,
+}
+
+/// Returns the nearest dependency on a miss, if a usable triangle was found.
+fn sample_visual(
+    visual: &[VisualTriangle],
+    point: Vec3,
+    rank: impl Fn(f32, f32) -> f32,
+) -> std::result::Result<(), Option<VisualMatch<'_>>> {
+    let mut nearest = None;
+    for triangle in visual {
+        let Some((distance, height)) = triangle_distance(triangle.points, point) else {
+            continue;
+        };
+        let offset = (height - point.y).abs();
+        if distance <= 1e-4 && offset <= VISUAL_TOLERANCE {
+            return Ok(());
+        }
+        let metric = rank(distance, offset);
+        if nearest.as_ref().is_none_or(|(_, best)| metric < *best) {
+            nearest = Some((
+                VisualMatch {
+                    asset: &triangle.asset,
+                    distance,
+                    height,
+                    offset,
+                },
+                metric,
+            ));
+        }
+    }
+    Err(nearest.map(|(hit, _)| hit))
+}
+
 fn check_visual(builder: &mut Builder, slices: &[Slice], visual: &[VisualTriangle]) {
     if visual.is_empty() {
         builder.push(
@@ -1419,45 +1459,29 @@ fn check_visual(builder: &mut Builder, slices: &[Slice], visual: &[VisualTriangl
     let mut gaps: BTreeMap<usize, (usize, Vec3, String)> = BTreeMap::new();
     let mut offsets: BTreeMap<usize, (usize, Vec3, f32, String, f32)> = BTreeMap::new();
     for sample in samples {
-        let mut nearest: Option<(&VisualTriangle, f32, f32, f32)> = None;
-        for triangle in visual {
-            let Some((distance, height)) = triangle_distance(triangle.points, sample.center) else {
-                continue;
-            };
-            let delta = (height - sample.center.y).abs();
-            if nearest.is_none_or(|(_, best_distance, _, _)| distance < best_distance) {
-                nearest = Some((triangle, distance, delta, height));
-            }
-            if distance <= 1e-4 && delta <= VISUAL_TOLERANCE {
-                nearest = None;
-                break;
-            }
-        }
-        match nearest {
-            None => {}
-            Some((triangle, distance, delta, height)) => {
-                if distance > 0.75 {
-                    let entry = gaps.entry(sample.section).or_insert((
-                        0,
-                        sample.center,
-                        triangle.asset.clone(),
-                    ));
-                    entry.0 += 1;
-                } else {
-                    let entry = offsets.entry(sample.section).or_insert((
-                        0,
-                        sample.center,
-                        delta,
-                        triangle.asset.clone(),
-                        height,
-                    ));
-                    entry.0 += 1;
-                    if delta > entry.2 {
-                        entry.2 = delta;
-                        entry.3 = triangle.asset.clone();
-                        entry.4 = height;
-                    }
-                }
+        let Err(Some(hit)) = sample_visual(visual, sample.center, |distance, _| distance) else {
+            continue;
+        };
+        if hit.distance > 0.75 {
+            let entry = gaps
+                .entry(sample.section)
+                .or_insert_with(|| (0, sample.center, hit.asset.to_owned()));
+            entry.0 += 1;
+        } else {
+            let entry = offsets.entry(sample.section).or_insert_with(|| {
+                (
+                    0,
+                    sample.center,
+                    hit.offset,
+                    hit.asset.to_owned(),
+                    hit.height,
+                )
+            });
+            entry.0 += 1;
+            if hit.offset > entry.2 {
+                entry.2 = hit.offset;
+                entry.3 = hit.asset.to_owned();
+                entry.4 = hit.height;
             }
         }
     }
@@ -1505,9 +1529,55 @@ fn check_visual(builder: &mut Builder, slices: &[Slice], visual: &[VisualTriangl
     }
 }
 
+/// Uses the same baked articles as package validation, sampling across the
+/// proposed ribbon as well as along it. A route update cannot assume that
+/// unchanged imported scenery will cover a widened or moved collision road.
+pub(crate) fn check_rebuilt_visual_road(slices: &[Slice], geometry: &[u8]) -> Result<()> {
+    use crate::circuit_gameplay::{GameplayError, road_triangles};
+    let visual = visual_triangles(geometry).map_err(|error| {
+        GameplayError::new(
+            "circuit_visual_road",
+            format!("Cannot read visual road articles for coverage: {error:#}"),
+        )
+    })?;
+    for sample in route_samples(slices) {
+        let [[next_left, left, right], [_, _, next_right]] = road_triangles(slices, sample.section);
+        let t = sample.fraction;
+        for u in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let point = if t + u <= 1.0 {
+                left + (next_left - left) * t + (right - left) * u
+            } else {
+                next_right + (right - next_right) * (1.0 - t) + (next_left - next_right) * (1.0 - u)
+            };
+            if let Err(nearest) = sample_visual(&visual, point, f32::hypot) {
+                let dependency = nearest
+                    .map(|hit| hit.asset)
+                    .or_else(|| visual.first().map(|triangle| triangle.asset.as_str()))
+                    .unwrap_or("no placed visual road article");
+                return Err(GameplayError {
+                    section: Some(sample.section),
+                    position: Some(Box::new(point.to_array())),
+                    ..GameplayError::new(
+                        "circuit_visual_coverage",
+                        format!(
+                            "Road section {} is not covered by the visual road ({dependency}); align the visual road or revise the proposed ribbon",
+                            sample.section
+                        ),
+                    )
+                }
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_visual_triangles(root: &Path, id: &str) -> Result<Vec<VisualTriangle>> {
-    let bytes = fs::read(root.join(format!("GameData/Track/{id}.crp")))?;
-    let bytes = maybe_decompress(&bytes)?;
+    visual_triangles(&fs::read(root.join(format!("GameData/Track/{id}.crp")))?)
+}
+
+fn visual_triangles(bytes: &[u8]) -> Result<Vec<VisualTriangle>> {
+    let bytes = maybe_decompress(bytes)?;
     let crp = Crp::parse(&bytes)?;
     let mut triangles = Vec::new();
     for article in crp.articles(&bytes)? {

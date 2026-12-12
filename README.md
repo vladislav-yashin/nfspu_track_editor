@@ -544,6 +544,71 @@ $env:NFS5_SAVE_DIR = "<temporary-saves>"
 & "<OpenUnleashed.exe>" test_oval --opponents 2
 ```
 
+### Update an open circuit through MCP
+
+Call `update_circuit` with the active generated circuit's `document_id` (string) and `expected_revision` (non-negative integer) from `get_editor_context`. Send one complete ordered route in game-space metres (Y up): `centerline` (array of `[x, y, z]`) with `width` (8–24 metres), or `road_edges` (array of `[[left_x, left_y, left_z], [right_x, right_y, right_z]]`). Use the same point order and closing convention as for creation. The track ID, registration and `use_imported_road` setting carry forward from the open circuit.
+
+The optional gameplay fields from the table above go directly in the tool arguments. Omit a field to retain its current value. For `start_position`, `direction`, `forward_line`, `backward_line` and `barriers`, explicit `null` clears the override and restores the default. For `surfaces`, `left_barrier_gaps` and `right_barrier_gaps`, `null` behaves like omission; send `[]` to clear the assignments. If the slice count changes, supply a replacement or `[]` for each nonempty surface or barrier-gap list. Retained starts and authored lines are checked against the new road; replace or clear an incompatible override in the same call.
+
+A stale document ID or revision returns `conflict`. The editor checks both again after detached preparation, so even an equivalent request conflicts if another edit landed during preparation. Refresh the context and review the current edits before retrying. An equivalent route and gameplay return `changed: false` at the same revision, with history intact. A change advances the revision once and creates one Undo entry; Undo and Redo switch the complete route and its dependencies together.
+
+Failed preflight returns `isError: true` and a `structuredContent` object with `code`, `message` and location fields where available. It leaves the document, history and packages intact. For example:
+
+| Code | What to check |
+| --- | --- |
+| `invalid_circuit_marker` | Open a generated circuit with its route marker. The message names the marker path. |
+| `invalid_circuit_route` | Use one route form; the message describes the invalid shape, such as a folded bend. |
+| `circuit_indexed_surface`, `circuit_indexed_barrier_gap` | A range still refers to the previous slice count. The `section` identifies its start; replace or clear the affected list. |
+| `invalid_racing_line`, `off_road_start` | Supply one racing-line point per new slice within the new road corridor or clear the authored line. For an off-road start, move it onto the road or clear it. Look for `point_index` or `position`. |
+| `circuit_edge_override` | Restore the generated EDG if it is missing or directly edited. When a record differs, `edge_id` can identify it. Use route barrier settings to carry the intended change. |
+| `circuit_mesh_override`, `circuit_primitive_surface_override` | Restore the generated road geometry or express a primitive surface edit as a route section assignment. Look for `article_id` and, when available, `primitive_id`. |
+| `circuit_visual_road` | The visual road could not be read or prepared, or no GLB visual road is imported and placed. Import and place a GLB visual road if one is missing. |
+| `circuit_visual_coverage` | Placed GLB road geometry does not cover the replacement ribbon. Align the visual road or revise the proposed ribbon. |
+| `circuit_article_id_conflict` | Shrinking would remove generated articles and shift an authored `article_id`. Widening appends extra generated articles after authored articles without shifting their IDs. |
+
+`update_circuit` edits the active document only. Map bytes are replaced with the generator's fixed map content during staging; the map bytes are not derived from the route shape. Save is disabled while a route update is pending, and direct save callers get `Stage the regenerated circuit to save its changes`. Use **Stage track…** or `stage_track` with the resulting revision and a separate staging directory to build and validate the updated package; the source package stays intact.
+
+#### Example: Widen the test oval
+
+Open a newly generated `test_oval` from the PowerShell example above. At revision `0`, call `update_circuit` with the following arguments, replacing `<document_id>` with the active ID and the whole `<centerline from route.json>` string with the original XYZ array:
+
+```json
+{
+  "document_id": "<document_id>",
+  "expected_revision": 0,
+  "centerline": "<centerline from route.json>",
+  "width": 18
+}
+```
+
+The tool returns this `structuredContent` (with the active document ID):
+
+```json
+{
+  "document_id": "<document_id>",
+  "track_id": "test_oval",
+  "revision": 1,
+  "changed": true,
+  "slice_count": 106,
+  "direction": "forward",
+  "use_imported_road": false
+}
+```
+
+Resend the same route with `expected_revision: 1`. The result is:
+
+```json
+{
+  "document_id": "<document_id>",
+  "track_id": "test_oval",
+  "revision": 1,
+  "changed": false,
+  "slice_count": 106,
+  "direction": "forward",
+  "use_imported_road": false
+}
+```
+
 ### Export a Track Loader package
 
 Open a track from `CustomTracks` or a generated circuit and choose **Track… → Export track loader package…**. Installed packages use the resource names, optional resources and metadata from `manifest.json`. The archive includes pending edits and keeps the original bytes of unedited resources on tracks without editor route metadata. **Loader default** keeps the corresponding manifest field absent. For legacy staged circuits the dialog prefills the display name from the track ID, a `1.0.0` version, an empty author, **Circuit** as the track type and a checked **Accelerated rendering** checkbox. Choose **Sprint** to register the package as a sprint, or **Native** rendering to disable acceleration for the package. The name accepts 1–19 printable ASCII characters without surrounding whitespace, the version up to 32 characters, and the author up to 64. Changing the display name keeps the same track ID.

@@ -6,8 +6,8 @@ use std::{collections::BTreeSet, fmt, fs, path::Path};
 
 use crate::document::Position;
 
-const HEADER_SIZE: usize = 4;
-const RECORD_SIZE: usize = 28;
+pub(crate) const HEADER_SIZE: usize = 4;
+pub(crate) const RECORD_SIZE: usize = 28;
 
 /// Matches the MCP batch envelope's aggregate budget and keeps dense IDs
 /// addressable by the editor's 16-bit edge references.
