@@ -146,6 +146,38 @@ A successful transition returns the same `document_id`, the new `revision`, `cha
 
 Do not retry a conflicting request with the same expected revision; read `get_editor_context` again and use its current revision and flags. If a call is canceled before the editor handles it, no history change occurs. If a timeout leaves the outcome unknown, read the context before retrying because the transition may already have run.
 
+### Switch the active track
+
+Call `list_tracks` to read the selected installation's catalogue without opening a track or changing history. The response contains a `catalogue_token` for the exact snapshot, the sorted `tracks` entries with `id`, `name`, and `origin` (`stock` or `track_loader`), and the active `active_track_id`, `document_id`, and `revision`.
+
+To switch, call `open_track` with a `track_id` from that list, the same `catalogue_token`, and the active document identity: `document_id` plus `expected_revision`. Omit both identity fields only when no document is open.
+
+```json
+{
+  "track_id": "<track-id>",
+  "catalogue_token": "<catalogue-token>",
+  "document_id": "<document-id>",
+  "expected_revision": 3
+}
+```
+
+The editor must be clean and idle: no unsaved changes, pending edit, dialog, queued history change, or other MCP request. A successful open replaces the document and viewport together and does not save or stage anything. The result contains a fresh `document_id`, `revision: 0`, the new `track_id`, empty undo and redo history, and the same `catalogue_token`. The previous UUID and revision are no longer valid: history and edit calls that use them return `conflict`. Read `get_editor_context` after the open and use the fresh identity for every later call.
+
+To confirm the switch, call `list_tracks` again (or `get_editor_context`): `active_track_id` and `document_id` must match the open result and the `catalogue_token` must be unchanged.
+
+Retry rules:
+
+- `stale_catalogue`: the catalogue snapshot changed after `list_tracks`. Call `list_tracks` again and use its token; do not reuse the old one.
+- `unknown_track`: the ID is not in the selected catalogue. List the tracks again.
+- `conflict`: the active document or revision changed. Read `get_editor_context` and retry only with its values.
+- `dirty_document`: save or undo the current changes first. The editor does not discard them.
+- `editor_busy`: an edit, dialog, or another MCP change is pending. Finish or cancel it, then read the context and retry.
+- `recovery_pending`: a previous save left a recovery journal. The read-only open did not run recovery and did not change any file. The error contains the `journal` path and the current `catalogue_token`. Resolve the journal by opening the affected track in the desktop editor or by completing recovery, then retry; repeating the call without resolving it returns the same error.
+- `no_installation`: select a game installation in the editor first.
+- `invalid_target`: supply both `document_id` and `expected_revision`, or omit both when no document is open.
+- `cannot_open_track`: the editor could not complete the open, for example when viewport preparation failed. The previous document and files are unchanged; resolve the cause and retry.
+- `cancelled`: no document was replaced. Read `get_editor_context` before retrying; if a timeout left the outcome unknown, the context shows which document is active.
+
 Call `get_editor_context` after selecting a camera. Copy its `document_id`, `revision`, and `selected_camera.id` to the following `move_camera` arguments. Replace the sample position with game-space coordinates for the intended camera.
 
 ```json
@@ -334,6 +366,74 @@ For example, a generated `test_oval` route (120 by 80 metres, 14 metres wide) wi
   }
 }
 ```
+
+### Capture the viewport
+
+Call `get_viewport_screenshot` to receive one inline `image/png` block and structured `document_id`, `track_id`, `revision`, `width`, and `height`. The image shows the next complete active 3D viewport with the current view, selection, and viewport annotations. Panels, dialogs including the model import dialog, the narrow-window inspector, and the desktop outside the viewport are excluded.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 3,
+  "max_dimension": 1280
+}
+```
+
+`document_id` and `expected_revision` are optional. When supplied, they are checked together against the active document when the request is accepted and again before the frame is drawn and delivered. The tool leaves the view, selection, history, document, and files unchanged; a changed or replaced document returns `conflict` without an image.
+
+`max_dimension` sets the longest returned side from 1 to 2048 pixels and defaults to 1280. The image keeps the viewport aspect ratio and is never upscaled. The physical viewport readback is capped at 16 megapixels, and the encoded PNG is capped at 8 MiB; larger frames return a structured failure.
+
+The endpoint queues one capture at a time and returns `editor_busy` when another capture is queued or the previous frame is still pending. A capture waits for the next drawn frame with a five-second deadline, so a client that disconnects or cancels before the frame arrives leaves no queued capture behind; a call whose frame misses the deadline returns `timeout`. If the renderer is unavailable, a drag is active, the narrow-window inspector is open, or a panel or dialog covers the viewport, the tool returns `capture_unavailable` without an image. A client can request again after the condition clears.
+
+### Preview an asset
+
+Call `get_asset_preview` with the active `document_id` and `expected_revision` and choose exactly one target. It returns one inline `image/png` block plus structured metadata. The optional `max_dimension` bounds the longest returned side from 1 to 2048 pixels and defaults to 512. The tool does not change the viewport, selection, document, history, or files.
+
+Request a library model with the tag from `list_track_assets`.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 3,
+  "kind": "model",
+  "asset_tag": 1213419078,
+  "max_dimension": 512
+}
+```
+
+The model is rendered alone in a square neutral framebuffer from a fixed three-quarter view with the current material texture bindings and replacements. No other placements, selection accents, panels, or viewport overlays appear. The model metadata adds `kind: "model"`, `asset_tag`, `name`, and `fourcc`.
+
+Request a texture with the exact name from `list_object_textures`.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 3,
+  "kind": "texture",
+  "texture_name": "<fsh-entry-name>",
+  "max_dimension": 512
+}
+```
+
+The image contains the effective pixels for that revision: a pending replacement, or the restored pixels after Undo. Alpha and aspect ratio are preserved and smaller textures are not enlarged. `width` and `height` describe the returned PNG. `original_width` and `original_height` describe the size loaded with the track, `replaced` reports whether a replacement is active, and the metadata also includes `kind: "texture"` and `texture_name`.
+
+A target or frame that becomes stale before the reply returns `conflict` without an image. The following codes identify the other failures.
+
+| Code | Meaning |
+| --- | --- |
+| `no_document` | No track is open. |
+| `invalid_target_kind` | `kind` is not `model` or `texture`. |
+| `mismatched_target_kind` | The request combines a kind with the field of the other kind. With one target field per kind, this is the specification's ambiguous-target case, for example `kind: "model"` with `texture_name`. |
+| `missing_target` | The field required by the kind is absent or the texture name is blank. |
+| `unknown_asset` | The tag is not a drawable library asset at the active revision. |
+| `unknown_texture` | The name is not an effective replaceable texture at the active revision. |
+| `mesh_undrawable` | The library tag resolves but the loaded mesh has no triangles to frame. |
+| `invalid_max_dimension` | `max_dimension` is outside 1 to 2048. |
+| `preview_failed` | The isolated frame or effective pixels could not be encoded. |
+| `preview_unavailable` | The editor renderer is unavailable, stopped framing the model, or a preview was interrupted because `The track is changing` or `The editor is closing`. |
+| `editor_busy` | Another asset preview is already queued. |
+| `timeout` | The editor did not frame the model within five seconds. |
+| `cancelled` | The client cancelled before the model was framed. |
 
 ### Import large GLB models
 
@@ -556,6 +656,63 @@ Choose **Stage track…** and select a folder outside the active installation. T
 - `get_surface_map` returns section and source article/primitive IDs with their surface types. `assign_surfaces` accepts `sections` using the route range format and `primitives` containing `article_id`, `primitive_id`, and `surface_type`. On installed tracks use primitive IDs. Each valid change has one Undo step.
 - `set_circuit_start` accepts `position`, `direction`, or both on a generated circuit. `set_racing_line` takes `direction` and optional `points` in route slice order. Omitting the points restores the derived line. Bad positions or points include `position` or `point_index` in the error.
 - Supply the current `document_id` and `expected_revision` on each edit and use **Stage track…** or `stage_track` to export the edited gameplay. A stale revision returns `conflict`.
+
+#### Read a racing line
+
+Call `get_racing_line` with the current `document_id`, `expected_revision`, and `direction` (`forward` or `backward`). It is read-only: it preserves selection, revision, history, and dirty state. Coordinates are game-space metres with Y up.
+
+`source` is `authored` when a generated route stores an explicit line for the requested direction, `generated` when the editor derives it from the route, and `native` for an installed or stock `.lsp`. A generated route with only a forward line reports the backward line as `generated`; it reuses the forward line instead of reversing it.
+
+Generated reads return XYZ `points` in original route order, one per route slice, with `dimensions: "xyz"`, `heights: "available"`, and `index_convention: "route_slice"`. The package writes both LSP files starting at `start_slice`, so `crp_indices` is parallel to `points` and `crp_indices[i]` is `(i + point_count - start_slice) % point_count`. Pass `points` unchanged to `set_racing_line`; it expects the same original route order. Do not reorder points by `crp_indices`.
+
+Native reads return the requested `.lsp` in its stored CRP point order with XZ `points`, `dimensions: "xz"`, `heights: "unavailable"`, `index_convention: "crp_point"`, and the relative `resource` path. The tool does not invent heights, rotate the array to a start, or reverse it. `direction` selects which file is read, and the backward array stays in its stored order.
+
+For example, a generated test oval (120 by 80 metres, 14 m wide, 106 slices, start at original route slice 37, no explicit lines) answers a forward read like this. Only the first two `points` and `crp_indices` entries are shown; the response has 106 parallel entries. Coordinates are rounded to three decimals; the tool emits `f32` values.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 0,
+  "direction": "forward"
+}
+```
+
+```json
+{
+  "document_id": "<document-id>",
+  "track_id": "test_oval",
+  "revision": 0,
+  "direction": "forward",
+  "point_count": 106,
+  "points": [
+    [120.0, 0.0, 0.0],
+    [119.625, 0.0, 5.971]
+  ],
+  "source": "generated",
+  "dimensions": "xyz",
+  "heights": "available",
+  "index_convention": "route_slice",
+  "start_slice": 37,
+  "crp_indices": [69, 70]
+}
+```
+
+`crp_indices` maps route slice 37 to staged point 0 and route slice 0 to staged point 69. Staging uses the staged order, but reads and edits address the original route order.
+
+A failed read changes no editor state and can be retried after the cause is corrected. A `conflict` means the document or revision changed; read `get_editor_context` again and retry with the current values instead of reusing the stale revision. If a timeout leaves the outcome unknown, reading again is safe because the operation is read-only. Failures are structured errors with `code` and `message`, plus `point_index`, `section`, or `position` where applicable:
+
+| `code` | Cause | Retry |
+| --- | --- | --- |
+| `no_document` | No track is open. | Open a track, then retry. |
+| `conflict` | `document_id` or `expected_revision` is stale. | Refresh `get_editor_context`, then retry with the current values. |
+| `invalid_direction` | `direction` is not `forward` or `backward`. | Correct the argument, then retry. |
+| `line_missing` | The requested LSP is not declared by the active track source or cannot be read. | Fix the resource or source, then retry. |
+| `line_header` | The LSP header is not 1. | Replace the invalid resource, then retry. |
+| `line_malformed` | The LSP length or body is truncated, unaligned, or inconsistent with its metadata. | Replace the invalid resource, then retry. |
+| `line_point_count` | The line is empty or its count differs from the route or native slice count. | Fix the resource or route; `point_index` is the first unexpected index. |
+| `line_non_finite` | A point is NaN or infinite. | Fix the resource; `point_index` identifies the point. |
+| `invalid_racing_line`, `invalid_surface`, `invalid_barrier`, `off_road_start` | The generated route's stored gameplay fails generation. | Fix the edit identified by `point_index`, `section`, or `position`, then retry. |
+| `cannot_read_racing_line` | An unexpected route or resource failure occurred. | Read the message, correct the cause, then retry. |
 
 `probe_collision` reads the active CRP and EDG state. It takes a game-space XYZ `position`, optional XYZ `velocity` in metres per second, and optional `car_box`. The box uses `half_extents` for half-width, half-height, and half-length in metres, with optional `yaw_degrees` around Y. For example, use this tool argument object near the test oval's first turn.
 

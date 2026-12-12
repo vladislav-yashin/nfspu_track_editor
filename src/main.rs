@@ -1,6 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod asset_preview;
 mod circuit;
 mod circuit_gameplay;
 mod circuit_registration;

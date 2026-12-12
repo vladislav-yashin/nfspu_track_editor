@@ -1,8 +1,14 @@
-use crate::{circuit::Slice, collision_edges, crp_export::floats, document::Position};
+use crate::{
+    circuit::{Circuit, Slice},
+    collision_edges,
+    crp_export::floats,
+    document::Position,
+};
 use glam::{Vec2, Vec3};
 use nfs_formats::{ais::RacingLine, edg::EdgeFile, scn::Scene};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::io::Read;
 
 use crate::crp_export::PrimitiveId;
 
@@ -15,6 +21,26 @@ pub enum Direction {
     #[default]
     Forward,
     Backward,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RacingLineSource {
+    Authored,
+    Generated,
+    Native,
+}
+
+pub(crate) struct GeneratedRacingLine {
+    pub points: Vec<Position>,
+    pub source: RacingLineSource,
+    pub start_slice: usize,
+    pub crp_indices: Vec<usize>,
+}
+
+pub(crate) enum EffectiveRacingLine {
+    Generated(GeneratedRacingLine),
+    Native(NativeRacingLine),
 }
 
 #[derive(
@@ -558,11 +584,311 @@ fn prepare_line(
             .chain(&points[..start_slice])
             .flat_map(|point| [point.x, point.z]),
     ));
-    anyhow::ensure!(
-        RacingLine::parse(&bytes)?.points.len() == count,
-        "Generated line did not round-trip"
-    );
+    parse_racing_line(&bytes, direction, Some(count))?;
     Ok(bytes)
+}
+
+// A native `.lsp` is a `u32` tag followed by length-delimited XZ pairs; it has no
+// authored point-count field. Only generated lines carry the editor's route limit,
+// so native reads derive their exact count from the regular file's metadata.
+const LINE_HEADER_LEN: usize = 4;
+const LINE_POINT_LEN: usize = 8;
+
+fn line_malformed(direction: Direction, detail: impl std::fmt::Display) -> anyhow::Error {
+    GameplayError::new(
+        "line_malformed",
+        format!("Cannot parse the {direction:?} racing line: {detail}"),
+    )
+    .into()
+}
+
+/// Checks the shape and point count implied by a byte length before any body allocation.
+fn line_length_count(length: usize, direction: Direction) -> anyhow::Result<usize> {
+    let Some(body_len) = length.checked_sub(LINE_HEADER_LEN) else {
+        return Err(line_malformed(
+            direction,
+            format!(".lsp header: file truncated at offset 0x0 (needed {LINE_HEADER_LEN} bytes)"),
+        ));
+    };
+    let remainder = body_len % LINE_POINT_LEN;
+    if remainder != 0 {
+        return Err(line_malformed(
+            direction,
+            format!(
+                ".lsp points: declared size {LINE_POINT_LEN} does not match actual {remainder}"
+            ),
+        ));
+    }
+    Ok(body_len / LINE_POINT_LEN)
+}
+
+fn check_line_header(header: u32, direction: Direction) -> anyhow::Result<()> {
+    if header != 1 {
+        return Err(GameplayError::new(
+            "line_header",
+            format!("The {direction:?} racing line has header {header}; expected 1"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn check_line_count(
+    count: usize,
+    direction: Direction,
+    expected_count: Option<usize>,
+) -> anyhow::Result<()> {
+    if let Some(expected) = expected_count
+        && count != expected
+    {
+        return Err(GameplayError {
+            point_index: Some(count.min(expected)),
+            ..GameplayError::new(
+                "line_point_count",
+                format!("The {direction:?} racing line has {count} points; expected {expected}"),
+            )
+        }
+        .into());
+    }
+    if count == 0 {
+        return Err(GameplayError {
+            point_index: Some(0),
+            ..GameplayError::new(
+                "line_point_count",
+                format!("The {direction:?} racing line has no points; expected at least 1"),
+            )
+        }
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_racing_line(
+    bytes: &[u8],
+    direction: Direction,
+    expected_count: Option<usize>,
+) -> anyhow::Result<Vec<[f32; 2]>> {
+    let count = line_length_count(bytes.len(), direction)?;
+    let header = u32::from_le_bytes(
+        bytes[..LINE_HEADER_LEN]
+            .try_into()
+            .expect("the header length was checked"),
+    );
+    check_line_header(header, direction)?;
+    check_line_count(count, direction, expected_count)?;
+    let line = RacingLine::parse(bytes).map_err(|error| line_malformed(direction, error))?;
+    for (index, &[x, z]) in line.points.iter().enumerate() {
+        if !x.is_finite() || !z.is_finite() {
+            return Err(GameplayError {
+                point_index: Some(index),
+                position: Some(Box::new([x, 0.0, z])),
+                ..GameplayError::new(
+                    "line_non_finite",
+                    format!("The {direction:?} racing line point {index} is not finite"),
+                )
+            }
+            .into());
+        }
+    }
+    Ok(line.points)
+}
+
+/// Reads the effective generated line from the prepared gameplay snapshot and
+/// rotates its staged points back into the original route order. Authored Y
+/// values are kept; derived lines use the route centre heights.
+pub(crate) fn read_generated_racing_line(
+    circuit: &Circuit,
+    direction: Direction,
+) -> anyhow::Result<GeneratedRacingLine> {
+    let slices = circuit.slices()?;
+    let prepared = circuit.prepare_gameplay()?;
+    let index = usize::from(direction == Direction::Backward);
+    let effective = RacingLine::parse(&prepared.lines[index])
+        .map_err(|error| line_malformed(direction, error))?;
+    let count = slices.len();
+    if effective.points.len() != count {
+        return Err(GameplayError {
+            point_index: Some(effective.points.len().min(count)),
+            ..GameplayError::new(
+                "line_point_count",
+                format!(
+                    "The effective {direction:?} racing line has {} points; the route has {count} slices",
+                    effective.points.len()
+                ),
+            )
+        }
+        .into());
+    }
+    let authored = match direction {
+        Direction::Forward => circuit.gameplay.forward_line.as_deref(),
+        Direction::Backward => circuit.gameplay.backward_line.as_deref(),
+    };
+    let source = if authored.is_some() {
+        RacingLineSource::Authored
+    } else {
+        RacingLineSource::Generated
+    };
+    // A missing backward line reuses the effective forward line, so its Y
+    // values follow the forward authored points when they exist.
+    let heights = authored.or(match direction {
+        Direction::Forward => None,
+        Direction::Backward => circuit.gameplay.forward_line.as_deref(),
+    });
+    let start_slice = prepared.start_slice;
+    let mut points = vec![[0.0; 3]; count];
+    let mut crp_indices = vec![0; count];
+    for (staged_index, &[x, z]) in effective.points.iter().enumerate() {
+        let route_index = (start_slice + staged_index) % count;
+        let y = heights.map_or(slices[route_index].center.y, |line| line[route_index][1]);
+        points[route_index] = [x, y, z];
+        crp_indices[route_index] = staged_index;
+    }
+    Ok(GeneratedRacingLine {
+        points,
+        source,
+        start_slice,
+        crp_indices,
+    })
+}
+
+/// Resolves a native LSP through the active track source, including loader roles.
+#[derive(Debug)]
+pub(crate) struct NativeRacingLine {
+    pub path: std::path::PathBuf,
+    pub points: Vec<[f32; 2]>,
+}
+
+/// Copy size for native line bodies; buffers grow as data arrives instead of
+/// allocating the whole metadata length up front.
+const LINE_READ_CHUNK: usize = 64 * 1024;
+
+fn read_line_exact(
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    length: usize,
+) -> std::io::Result<()> {
+    reader.read_exact(buffer).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(".lsp: file is shorter than its metadata length of {length} bytes"),
+            )
+        } else {
+            error
+        }
+    })
+}
+
+fn read_line_body(
+    reader: &mut impl Read,
+    bytes: &mut Vec<u8>,
+    body_len: usize,
+    length: usize,
+) -> std::io::Result<()> {
+    let mut chunk = [0u8; LINE_READ_CHUNK];
+    let mut remaining = body_len;
+    while remaining > 0 {
+        let take = remaining.min(chunk.len());
+        read_line_exact(reader, &mut chunk[..take], length)?;
+        bytes.extend_from_slice(&chunk[..take]);
+        remaining -= take;
+    }
+    let mut extra = [0u8; 1];
+    loop {
+        match reader.read(&mut extra) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(".lsp: file is longer than its metadata length of {length} bytes"),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+pub(crate) fn read_native_racing_line(
+    installation: &std::path::Path,
+    files: &crate::import::TrackFiles,
+    direction: Direction,
+    expected_count: Option<usize>,
+) -> anyhow::Result<NativeRacingLine> {
+    let native = crate::circuit::line_path(&files.id, direction == Direction::Backward);
+    let relative = files
+        .source_path(&native)
+        .ok_or_else(|| {
+            GameplayError::new(
+                "line_missing",
+                format!(
+                    "The {direction:?} racing line resource {} is not declared by the active track source",
+                    native.display()
+                ),
+            )
+        })?
+        .to_owned();
+    let read_error = |error: std::io::Error| {
+        GameplayError::new(
+            "line_missing",
+            format!(
+                "Cannot read the {direction:?} racing line {}: {error}",
+                relative.display()
+            ),
+        )
+    };
+    let mut file = std::fs::File::open(installation.join(&relative)).map_err(read_error)?;
+    let metadata = file.metadata().map_err(read_error)?;
+    if !metadata.is_file() {
+        return Err(GameplayError::new(
+            "line_missing",
+            format!(
+                "Cannot read the {direction:?} racing line {}: not a regular file",
+                relative.display()
+            ),
+        )
+        .into());
+    }
+    let length = usize::try_from(metadata.len()).map_err(|_| {
+        GameplayError::new(
+            "line_missing",
+            format!(
+                "Cannot read the {direction:?} racing line {}: file is too large",
+                relative.display()
+            ),
+        )
+    })?;
+    let count = line_length_count(length, direction)?;
+    let mut header = [0u8; LINE_HEADER_LEN];
+    read_line_exact(&mut file, &mut header, length).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::UnexpectedEof {
+            line_malformed(direction, error)
+        } else {
+            read_error(error).into()
+        }
+    })?;
+    let header = u32::from_le_bytes(header);
+    check_line_header(header, direction)?;
+    check_line_count(count, direction, expected_count)?;
+    let mut bytes = header.to_le_bytes().to_vec();
+    let body_len = length
+        .checked_sub(LINE_HEADER_LEN)
+        .expect("the length was checked");
+    read_line_body(&mut file, &mut bytes, body_len, length).map_err(|error| {
+        if matches!(
+            error.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+        ) {
+            line_malformed(direction, error)
+        } else {
+            read_error(error).into()
+        }
+    })?;
+    let points = parse_racing_line(&bytes, direction, expected_count)?;
+    Ok(NativeRacingLine {
+        path: relative,
+        points,
+    })
 }
 
 fn xz(point: Vec3) -> Vec2 {
@@ -624,4 +950,532 @@ fn triangle_interval(
         }
     }
     (from <= to).then_some((from, to))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        circuit::{Circuit, line_path, tests::oval},
+        import::{Installation, TrackFiles},
+    };
+    use nfs_formats::ais::RacingLine;
+    use serde_json::json;
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+    };
+
+    const START_SLICE: usize = 37;
+
+    // The staged LSP files use CRP slice indices: file point `i` belongs to route
+    // slice `(START_SLICE + i) % count` because the package starts at the resolved start.
+    fn staged_order(points: &[Position]) -> Vec<[f32; 2]> {
+        points[START_SLICE..]
+            .iter()
+            .chain(&points[..START_SLICE])
+            .map(|point| [point[0], point[2]])
+            .collect()
+    }
+
+    fn route_order(points: &[Position]) -> Vec<[f32; 2]> {
+        points.iter().map(|point| [point[0], point[2]]).collect()
+    }
+
+    fn restore_route_order(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
+        let mut restored = vec![[0.0; 2]; points.len()];
+        for (index, point) in points.iter().enumerate() {
+            restored[(START_SLICE + index) % points.len()] = *point;
+        }
+        restored
+    }
+
+    fn stage(circuit: &Circuit, prepared: &PreparedGameplay) -> tempfile::TempDir {
+        let directory = tempfile::tempdir().unwrap();
+        for (index, backwards) in [false, true].into_iter().enumerate() {
+            let path = directory.path().join(line_path(&circuit.id, backwards));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, &prepared.lines[index]).unwrap();
+        }
+        directory
+    }
+
+    fn staged(circuit: &Circuit, directory: &std::path::Path) -> [RacingLine; 2] {
+        [false, true].map(|backwards| {
+            let bytes = fs::read(directory.join(line_path(&circuit.id, backwards))).unwrap();
+            let line = RacingLine::parse(&bytes).unwrap();
+            assert_eq!(line.header, 1);
+            assert_eq!(line.points.len(), circuit.slices().unwrap().len());
+            line
+        })
+    }
+
+    fn circuit_with_start() -> (Circuit, Vec3) {
+        let circuit = oval();
+        let start = circuit.slices().unwrap()[START_SLICE].center;
+        let mut json = serde_json::to_value(&circuit).unwrap();
+        json["start_position"] = json!(start.to_array());
+        (serde_json::from_value(json).unwrap(), start)
+    }
+
+    #[test]
+    fn derived_lines_match_both_staged_files_at_nonzero_start() {
+        let (circuit, start) = circuit_with_start();
+        let mut json = serde_json::to_value(&circuit).unwrap();
+        json["direction"] = json!("backward");
+        let circuit: Circuit = serde_json::from_value(json).unwrap();
+        let slices = circuit.slices().unwrap();
+        let prepared = circuit.prepare_gameplay().unwrap();
+        assert_eq!(prepared.start_slice, START_SLICE);
+        assert_ne!(prepared.start_slice, 0);
+        let directory = stage(&circuit, &prepared);
+        let lines = staged(&circuit, directory.path());
+        let centers: Vec<_> = slices.iter().map(|slice| slice.center.to_array()).collect();
+        let expected = staged_order(&centers);
+        assert_eq!(expected[0], [start.x, start.z]);
+        for line in &lines {
+            assert_eq!(line.points, expected);
+            // Undo the start rotation for a route-order read, as the setter expects.
+            assert_eq!(restore_route_order(&line.points), route_order(&centers));
+        }
+        assert_eq!(lines[0], lines[1]);
+    }
+
+    #[test]
+    fn explicit_lines_match_both_staged_files_at_nonzero_start() {
+        let circuit = oval();
+        let slices = circuit.slices().unwrap();
+        let start = slices[START_SLICE].center;
+        let forward: Vec<_> = slices
+            .iter()
+            .map(|slice| (slice.center + slice.right * 0.5).to_array())
+            .collect();
+        let backward: Vec<_> = slices
+            .iter()
+            .map(|slice| (slice.center - slice.right * 0.5).to_array())
+            .collect();
+        let mut json = serde_json::to_value(&circuit).unwrap();
+        json["start_position"] = json!(start.to_array());
+        json["direction"] = json!("backward");
+        json["forward_line"] = json!(forward);
+        json["backward_line"] = json!(backward);
+        let circuit: Circuit = serde_json::from_value(json).unwrap();
+        let prepared = circuit.prepare_gameplay().unwrap();
+        assert_eq!(prepared.start_slice, START_SLICE);
+        assert_ne!(prepared.start_slice, 0);
+        let directory = stage(&circuit, &prepared);
+        let lines = staged(&circuit, directory.path());
+        let forward = circuit.gameplay.forward_line.as_ref().unwrap();
+        let backward = circuit.gameplay.backward_line.as_ref().unwrap();
+        for (line, authored) in lines.iter().zip([forward, backward]) {
+            assert_eq!(line.points, staged_order(authored));
+            assert_eq!(restore_route_order(&line.points), route_order(authored));
+        }
+        // A backward race must not reverse the backward file.
+        assert_ne!(lines[0].points, lines[1].points);
+    }
+
+    #[test]
+    fn forward_only_line_derives_the_staged_backward_file() {
+        let circuit = oval();
+        let slices = circuit.slices().unwrap();
+        let start = slices[START_SLICE].center;
+        let forward: Vec<_> = slices
+            .iter()
+            .map(|slice| (slice.center + slice.right * 0.25).to_array())
+            .collect();
+        let mut json = serde_json::to_value(&circuit).unwrap();
+        json["start_position"] = json!(start.to_array());
+        json["forward_line"] = json!(forward);
+        let circuit: Circuit = serde_json::from_value(json).unwrap();
+        let prepared = circuit.prepare_gameplay().unwrap();
+        assert_eq!(prepared.start_slice, START_SLICE);
+        let directory = stage(&circuit, &prepared);
+        let lines = staged(&circuit, directory.path());
+        let forward = circuit.gameplay.forward_line.as_ref().unwrap();
+        assert_eq!(lines[0].points, staged_order(forward));
+        assert_eq!(lines[1].points, staged_order(forward));
+    }
+
+    fn line_bytes(points: &[[f32; 2]]) -> Vec<u8> {
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        for point in points {
+            bytes.extend(point[0].to_le_bytes());
+            bytes.extend(point[1].to_le_bytes());
+        }
+        bytes
+    }
+
+    fn stock_files(id: &str) -> TrackFiles {
+        TrackFiles {
+            id: id.into(),
+            camera_scene: None,
+            object_scene: None,
+            geometry: format!("GameData/Track/{id}.crp").into(),
+            fsh: format!("GameData/Track/{id}.fsh").into(),
+            edg: None,
+            package: None,
+        }
+    }
+
+    fn installed_files(root: &Path) -> TrackFiles {
+        let directory = root.join("CustomTracks/test_track");
+        fs::create_dir_all(&directory).unwrap();
+        for name in [
+            "test_track.crp",
+            "test_track.fsh",
+            "test_track.edg",
+            "test_track.env",
+            "test_track.map",
+            "test_track_fstart.scn",
+            "test_track_bstart.scn",
+        ] {
+            fs::write(directory.join(name), []).unwrap();
+        }
+        fs::write(
+            directory.join("east.lsp"),
+            line_bytes(&[[10.0, 11.0], [12.0, 13.0]]),
+        )
+        .unwrap();
+        fs::write(
+            directory.join("west.lsp"),
+            line_bytes(&[[20.0, 21.0], [22.0, 23.0]]),
+        )
+        .unwrap();
+        let manifest = json!({
+            "schema": 1,
+            "id": "test_track",
+            "name": "Test Track",
+            "resources": {
+                "geometry": "test_track.crp",
+                "textures": "test_track.fsh",
+                "edges": "test_track.edg",
+                "environment": "test_track.env",
+                "map": "test_track.map",
+                "start_forward": "test_track_fstart.scn",
+                "start_backward": "test_track_bstart.scn",
+                "racing_line_forward": "east.lsp",
+                "racing_line_backward": "west.lsp"
+            }
+        });
+        fs::write(
+            directory.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let installation = Installation::discover(root).unwrap();
+        assert_eq!(installation.tracks.len(), 1);
+        assert!(installation.tracks[0].package.is_some());
+        installation.tracks.into_iter().next().unwrap()
+    }
+
+    fn read_stock_line(
+        root: &Path,
+        direction: Direction,
+        bytes: &[u8],
+        expected_count: Option<usize>,
+    ) -> anyhow::Result<NativeRacingLine> {
+        let files = stock_files("test_track");
+        let path = root.join(line_path("test_track", direction == Direction::Backward));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        read_native_racing_line(root, &files, direction, expected_count)
+    }
+
+    fn line_error(result: anyhow::Result<NativeRacingLine>, code: &str) -> GameplayError {
+        let error = result.err().unwrap_or_else(|| panic!("expected {code}"));
+        let error = error
+            .downcast::<GameplayError>()
+            .unwrap_or_else(|error| panic!("expected a gameplay error: {error:#}"));
+        assert_eq!(error.code, code, "{}", error.message);
+        error
+    }
+
+    #[test]
+    fn installed_package_line_roles_resolve_forward_and_backward() {
+        let root = tempfile::tempdir().unwrap();
+        let files = installed_files(root.path());
+        let forward =
+            read_native_racing_line(root.path(), &files, Direction::Forward, None).unwrap();
+        assert_eq!(
+            forward.path,
+            PathBuf::from("CustomTracks")
+                .join("test_track")
+                .join("east.lsp")
+        );
+        assert_eq!(forward.points, vec![[10.0, 11.0], [12.0, 13.0]]);
+        let backward =
+            read_native_racing_line(root.path(), &files, Direction::Backward, None).unwrap();
+        assert_eq!(
+            backward.path,
+            PathBuf::from("CustomTracks")
+                .join("test_track")
+                .join("west.lsp")
+        );
+        assert_eq!(backward.points, vec![[20.0, 21.0], [22.0, 23.0]]);
+    }
+
+    #[test]
+    fn stock_track_lines_resolve_from_the_native_work_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let forward = read_stock_line(
+            root.path(),
+            Direction::Forward,
+            &line_bytes(&[[1.0, 2.0], [3.0, 4.0]]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(forward.path, line_path("test_track", false));
+        assert_eq!(forward.points, vec![[1.0, 2.0], [3.0, 4.0]]);
+        let backward = read_stock_line(
+            root.path(),
+            Direction::Backward,
+            &line_bytes(&[[5.0, 6.0], [7.0, 8.0]]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(backward.path, line_path("test_track", true));
+        assert_eq!(backward.points, vec![[5.0, 6.0], [7.0, 8.0]]);
+    }
+
+    #[test]
+    fn missing_line_files_report_line_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let error = line_error(
+            read_native_racing_line(
+                root.path(),
+                &stock_files("test_track"),
+                Direction::Forward,
+                None,
+            ),
+            "line_missing",
+        );
+        assert!(
+            error.message.contains("test_track0.lsp"),
+            "{}",
+            error.message
+        );
+
+        let files = installed_files(root.path());
+        fs::remove_file(root.path().join("CustomTracks/test_track/west.lsp")).unwrap();
+        let error = line_error(
+            read_native_racing_line(root.path(), &files, Direction::Backward, None),
+            "line_missing",
+        );
+        assert!(error.message.contains("west.lsp"), "{}", error.message);
+    }
+
+    #[test]
+    fn bad_line_headers_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let mut bytes = 2u32.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&line_bytes(&[[1.0, 2.0]])[4..]);
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &bytes, None),
+            "line_header",
+        );
+        assert!(
+            error.message.contains("header 2; expected 1"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn malformed_line_pairs_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let mut bytes = 1u32.to_le_bytes().to_vec();
+        bytes.extend([1, 2, 3, 4, 5, 6]);
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &bytes, None),
+            "line_malformed",
+        );
+        assert!(error.message.contains(".lsp points"), "{}", error.message);
+
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &[0, 1, 2], None),
+            "line_malformed",
+        );
+        assert!(error.message.contains(".lsp header"), "{}", error.message);
+    }
+
+    #[test]
+    fn line_point_counts_must_match_the_expected_size() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = line_bytes(&[[1.0, 2.0], [3.0, 4.0]]);
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &bytes, Some(3)),
+            "line_point_count",
+        );
+        assert_eq!(error.point_index, Some(2));
+        assert!(
+            error.message.contains("has 2 points; expected 3"),
+            "{}",
+            error.message
+        );
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &bytes, Some(1)),
+            "line_point_count",
+        );
+        assert_eq!(error.point_index, Some(1));
+    }
+
+    #[test]
+    fn point_count_is_checked_before_decoded_values() {
+        let root = tempfile::tempdir().unwrap();
+        let error = line_error(
+            read_stock_line(
+                root.path(),
+                Direction::Forward,
+                &line_bytes(&[[f32::NAN, 0.0], [3.0, 4.0]]),
+                Some(3),
+            ),
+            "line_point_count",
+        );
+        assert!(
+            error.message.contains("has 2 points; expected 3"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn header_only_lines_are_rejected_with_and_without_an_expected_count() {
+        let root = tempfile::tempdir().unwrap();
+        for expected in [None, Some(0)] {
+            let error = line_error(
+                read_stock_line(
+                    root.path(),
+                    Direction::Forward,
+                    &1u32.to_le_bytes(),
+                    expected,
+                ),
+                "line_point_count",
+            );
+            assert_eq!(error.point_index, Some(0));
+            assert!(error.message.contains("has no points"), "{}", error.message);
+        }
+
+        let error = line_error(
+            read_stock_line(
+                root.path(),
+                Direction::Forward,
+                &1u32.to_le_bytes(),
+                Some(1),
+            ),
+            "line_point_count",
+        );
+        assert!(
+            error.message.contains("has 0 points; expected 1"),
+            "{}",
+            error.message
+        );
+
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &2u32.to_le_bytes(), None),
+            "line_header",
+        );
+        assert!(
+            error.message.contains("header 2; expected 1"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn native_line_counts_are_not_capped_at_the_generated_route_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let points = vec![[1.0, 2.0]; 8_193];
+        let bytes = line_bytes(&points);
+        let line = read_stock_line(root.path(), Direction::Forward, &bytes, None).unwrap();
+        assert_eq!(line.points.len(), 8_193);
+        assert_eq!(line.points[8_192], [1.0, 2.0]);
+
+        let line = read_stock_line(root.path(), Direction::Forward, &bytes, Some(8_193)).unwrap();
+        assert_eq!(line.points.len(), 8_193);
+
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &bytes, Some(8_194)),
+            "line_point_count",
+        );
+        assert_eq!(error.point_index, Some(8_193));
+        assert!(
+            error.message.contains("has 8193 points; expected 8194"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn large_malformed_line_tails_keep_the_original_remainder() {
+        let root = tempfile::tempdir().unwrap();
+        let mut bytes = line_bytes(&vec![[0.0, 0.0]; 8_193]);
+        bytes.push(0);
+        let error = line_error(
+            read_stock_line(root.path(), Direction::Forward, &bytes, None),
+            "line_malformed",
+        );
+        assert!(
+            error.message.contains("does not match actual 1"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn line_reads_reject_sources_that_grow_past_their_metadata_length() {
+        let mut reader = std::io::repeat(0);
+        let error = read_line_body(&mut reader, &mut Vec::new(), LINE_POINT_LEN, 12).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            error
+                .to_string()
+                .contains("longer than its metadata length of 12 bytes"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn line_reads_reject_sources_shorter_than_their_metadata_length() {
+        let mut reader = std::io::empty();
+        let error = read_line_body(&mut reader, &mut Vec::new(), LINE_POINT_LEN, 12).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+        assert!(
+            error
+                .to_string()
+                .contains("shorter than its metadata length of 12 bytes"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn non_finite_line_points_are_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let error = line_error(
+            read_stock_line(
+                root.path(),
+                Direction::Forward,
+                &line_bytes(&[[f32::NAN, 0.0]]),
+                None,
+            ),
+            "line_non_finite",
+        );
+        assert_eq!(error.point_index, Some(0));
+        let position = error.position.as_deref().unwrap();
+        assert!(position[0].is_nan());
+        assert_eq!(position[1], 0.0);
+        assert_eq!(position[2], 0.0);
+
+        let error = line_error(
+            read_stock_line(
+                root.path(),
+                Direction::Forward,
+                &line_bytes(&[[1.0, 2.0], [3.0, f32::INFINITY]]),
+                None,
+            ),
+            "line_non_finite",
+        );
+        assert_eq!(error.point_index, Some(1));
+        assert!(error.position.unwrap()[2].is_infinite());
+    }
 }
