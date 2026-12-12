@@ -8,7 +8,7 @@ Track authors can inspect the cameras of a locally installed track, edit their p
 
 ### Requirement: Open a selected track from a local installation
 
-The editor SHALL discover tracks with matching CRP, FSH, ENV, MAP, and camera scene files in the selected PC game installation. It SHALL open the first available track after discovery or any track whose list entry is activated, subject to replacement confirmation for unsaved edits. It SHALL display the track's geometry, installed surface textures, and cameras in a navigable 3D view, shading surfaces without a usable texture and reporting unresolved texture references.
+The editor SHALL discover stock tracks with matching CRP, FSH, ENV, MAP, and camera scene files. It SHALL open the first available track after discovery or any activated track entry, subject to confirmation for unsaved edits. It SHALL display geometry, installed surface textures and available cameras in a navigable 3D view, shading surfaces without a usable texture and reporting unresolved texture references.
 
 #### Scenario: Load the installed track
 
@@ -862,3 +862,19 @@ When a texture replacement changes the image dimensions, the editor SHALL rebuil
 
 - **WHEN** no replacement is pending for an entry
 - **THEN** saving or staging preserves the entry's original dimensions and mip chain
+
+### Requirement: Discover installed Track Loader packages
+
+The editor SHALL discover schema 1 Track Loader packages under the selected installation's `CustomTracks` directory and read their resources using the manifest's declared filenames.
+
+#### Scenario: Open a loader package from the installation
+
+- **WHEN** the selected installation contains a valid schema 1 loader package
+- **THEN** the package's track ID appears alongside the stock IDs and can be opened in the viewport
+- **AND** the editor reads and saves the applicable resources using the filenames in the manifest
+- **AND** a missing optional camera scene leaves the camera list empty
+
+#### Scenario: A loader package cannot be read
+
+- **WHEN** a package has a malformed manifest, a missing resource or an identity collision
+- **THEN** the editor reports or skips that package and continues discovering unrelated tracks

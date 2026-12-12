@@ -54,8 +54,8 @@ The editor SHALL stage target-specific registration from the selected installati
 #### Scenario: Stage an open circuit from the toolbar
 
 - **WHEN** a generated circuit is active
-- **THEN** the Track menu offers **Create circuit from JSON…** and **Export Enhanced package…** and omits **Stage circuit for installations…**
-- **AND** **Stage track…** asks for the staging folder and uses the circuit's existing registration data
+- **THEN** the Track menu offers **Create circuit from JSON…** and **Export track loader package…** and omits **Stage circuit for installations…**
+- **AND** **Stage track…** asks for the staging folder and uses the circuit's existing registration data when available
 
 #### Scenario: Select a registered circuit in either engine
 
@@ -163,3 +163,30 @@ When a staged circuit retains a texture above 256 pixels on either side, the edi
 - **WHEN** staging retains a 1024×1024 texture and all hard resource limits pass
 - **THEN** validation reports the large-texture warning and the package remains publishable
 - **AND** the staged FSH keeps the 1024×1024 entry
+
+### Requirement: Create and install a desktop circuit through Track Loader
+
+The desktop editor SHALL create a schema 1 package under `CustomTracks/<track-id>/` in the selected game folder without asking for a staging folder. It SHALL require `nfs5_enhanced.asi` next to `Porsche.exe` and provide an actionable diagnostic when the plugin is missing. It SHALL install the supplied `nfs5_custom_tracks.asi` next to the executable if absent and preserve an existing loader. Stock resources, registration tables, and saves SHALL remain untouched.
+
+#### Scenario: Create a circuit on an Enhanced installation
+
+- **WHEN** an author submits a valid new route on an Enhanced installation
+- **THEN** the editor publishes the validated package to `CustomTracks/<track-id>/`, updates the track list, and opens it subject to the existing unsaved-changes confirmation
+- **AND** the loader ASI is present next to the executable
+
+#### Scenario: NFS5 Enhanced is missing
+
+- **WHEN** the selected game folder lacks `nfs5_enhanced.asi`
+- **THEN** the editor identifies the missing file and where to install it before retrying, and links to the official releases
+- **AND** it publishes no package or loader
+
+#### Scenario: Keep an existing Track Loader
+
+- **WHEN** the game folder already contains `nfs5_custom_tracks.asi`
+- **THEN** desktop creation uses that file without overwriting it
+- **AND** the installed manifest uses explicit circuit metadata when the loader supports it, or the loader's default race type otherwise
+
+#### Scenario: The track ID is already in use
+
+- **WHEN** the new route matches an installed ID or its destination folder already exists
+- **THEN** the editor reports the conflict and preserves existing resources
