@@ -218,7 +218,7 @@ impl Circuit {
 
     pub(crate) fn prepare_gameplay(&self) -> Result<PreparedGameplay> {
         let slices = self.slices()?;
-        Ok(self.gameplay.prepare(&slices)?)
+        self.gameplay.prepare(&slices)
     }
 }
 
@@ -570,7 +570,10 @@ fn prepare_generation(
         slices: &slices,
         gameplay: Some(&circuit.gameplay),
         prepared: Some(&gameplay),
-        source_installation: template_file.package.is_none().then_some(source.root.as_path()),
+        source_installation: template_file
+            .package
+            .is_none()
+            .then_some(source.root.as_path()),
         source_track_id: template_file.package.is_none().then_some(template.as_str()),
         primary_target: targets.map(|_| &source_target),
         targets: targets.unwrap_or_default(),

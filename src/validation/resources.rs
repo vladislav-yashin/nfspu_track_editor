@@ -597,9 +597,14 @@ mod tests {
         let mut edg = 29087u32.to_le_bytes().to_vec();
         for index in 0..=MAX_EDG_RECORDS {
             edg.extend(0x10u32.to_le_bytes());
-            edg.extend(crate::crp_export::floats(
-                [index as f32, 0.0, 0.0, index as f32, 0.0, 1.0].into_iter(),
-            ));
+            edg.extend(crate::crp_export::floats([
+                index as f32,
+                0.0,
+                0.0,
+                index as f32,
+                0.0,
+                1.0,
+            ]));
         }
         let mut builder = Builder::default();
         check_edg(&mut builder, Path::new("huge.edg"), &edg);

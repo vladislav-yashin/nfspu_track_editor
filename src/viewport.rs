@@ -92,7 +92,7 @@ impl Preview {
             let mut batches = Vec::new();
             let mut picked = Vec::new();
             for (surface, batch_indices) in std::mem::take(&mut geometry.indices) {
-                for triangle in batch_indices.chunks_exact(3) {
+                for triangle in batch_indices.as_chunks::<3>().0 {
                     let vertex =
                         |index: u32| Vec3::from(geometry.vertices[index as usize].position);
                     picked.push([

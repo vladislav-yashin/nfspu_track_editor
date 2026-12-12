@@ -353,7 +353,12 @@ pub fn write(original: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
                 write_floats(&mut part, 0, (transform * matrix).to_cols_array())?;
             } else if entry.is_level(tags::ANQT) {
                 let rotation = Quat::from_mat3(&object.transform.rotation());
-                for frame in part.chunks_exact_mut(52).take(entry.b() as usize) {
+                for frame in part
+                    .as_chunks_mut::<52>()
+                    .0
+                    .iter_mut()
+                    .take(entry.b() as usize)
+                {
                     let base =
                         Quat::from_array(std::array::from_fn(|axis| number(frame, axis * 4)));
                     if object.rotated() {
@@ -363,11 +368,11 @@ pub fn write(original: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
                 }
             } else if !placed && !animated {
                 if entry.is_part(tags::VT) {
-                    for vertex in part.chunks_exact_mut(16) {
+                    for vertex in part.as_chunks_mut::<16>().0.iter_mut() {
                         transform_vector(vertex, 0, |point| transform.transform_point3(point))?;
                     }
                 } else if entry.is_part(tags::NM) && object.rotated() {
-                    for normal in part.chunks_exact_mut(16) {
+                    for normal in part.as_chunks_mut::<16>().0.iter_mut() {
                         transform_vector(normal, 0, |vector| transform.transform_vector3(vector))?;
                     }
                 } else if entry.is_part(tags::PR) {
@@ -736,7 +741,12 @@ pub(crate) fn rotate_circuit_slices(
     output.resize(offset, 0);
     output.extend_from_slice(&data[shift..]);
     output.extend_from_slice(&data[..shift]);
-    for (index, slice) in output[offset..].chunks_exact_mut(SLICE_BYTES).enumerate() {
+    for (index, slice) in output[offset..]
+        .as_chunks_mut::<SLICE_BYTES>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
         write_u32(slice, 0, u32::try_from(index)?);
     }
     write_u32(&mut output, slot + 12, u32::try_from(offset - slot)?);

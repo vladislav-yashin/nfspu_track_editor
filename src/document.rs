@@ -1969,11 +1969,11 @@ pub(crate) mod tests {
             .unwrap();
         let report = document.save_changes();
         assert!(report.failed.is_empty(), "{:?}", report.failed);
-        assert_eq!(report.saved, [fsh.clone()]);
+        assert_eq!(report.saved, std::slice::from_ref(&fsh));
         let replaced_fsh = fs::read(&fsh).unwrap();
         assert_ne!(replaced_fsh, saved_fsh);
         document.undo();
-        assert_eq!(document.save_changes().saved, [fsh.clone()]);
+        assert_eq!(document.save_changes().saved, std::slice::from_ref(&fsh));
         assert_eq!(fs::read(&fsh).unwrap(), saved_fsh);
 
         document.undo();
@@ -1996,7 +1996,7 @@ pub(crate) mod tests {
         document.redo();
         let report = document.save_changes();
         assert!(report.failed.is_empty(), "{:?}", report.failed);
-        assert_eq!(report.saved, [fsh.clone()]);
+        assert_eq!(report.saved, std::slice::from_ref(&fsh));
         assert_eq!(fs::read(&fsh).unwrap(), replaced_fsh);
     }
 
@@ -2020,7 +2020,7 @@ pub(crate) mod tests {
 
         let report = document.save_changes();
         assert!(report.failed.is_empty(), "{:?}", report.failed);
-        assert_eq!(report.saved, [fsh.clone()]);
+        assert_eq!(report.saved, std::slice::from_ref(&fsh));
         let saved_fsh = fs::read(&fsh).unwrap();
         assert_eq!(staged_fsh, saved_fsh);
 
@@ -2376,7 +2376,10 @@ pub(crate) mod tests {
         document.edges = track.edges;
         document.select(0);
         document.move_selected([100.0, 5.0, 5.0]).unwrap();
-        assert_eq!(document.save_changes().saved, [camera_path.clone()]);
+        assert_eq!(
+            document.save_changes().saved,
+            std::slice::from_ref(&camera_path)
+        );
         let zip = document
             .export_enhanced_package(export.path(), &enhanced_export::Metadata::for_id(&route.id))
             .unwrap();

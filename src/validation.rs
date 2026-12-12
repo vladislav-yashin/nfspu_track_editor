@@ -356,51 +356,51 @@ fn validate_inner(input: &PackageInput<'_>, scope: ResourceScope) -> ValidationR
     };
     let collision = input.collision.or(owned_collision.as_ref());
 
-    if let (Some(gameplay), Some(prepared)) = (input.gameplay, input.prepared) {
-        if !input.slices.is_empty() {
-            check_route(&mut builder, input.slices, gameplay, collision);
-            check_barriers(&mut builder, input.slices, gameplay, edges.as_ref());
-            check_grid(
-                &mut builder,
-                input.slices,
-                gameplay,
-                prepared,
-                input.racer_count,
-                collision,
-                edges.as_ref(),
-            );
-            check_lines(
-                &mut builder,
-                input.root,
-                input.track_id,
-                input.slices,
-                prepared,
-                edges.as_ref(),
-            );
-            check_start_scenes(
-                &mut builder,
-                input.root,
-                input.track_id,
-                input.slices,
-                prepared,
-            );
-            if input
-                .circuit
-                .is_some_and(|circuit| circuit.use_imported_road)
-            {
-                match input.visual {
-                    Some(visual) => check_visual(&mut builder, input.slices, visual),
-                    None => match read_visual_triangles(input.root, input.track_id) {
-                        Ok(visual) => check_visual(&mut builder, input.slices, &visual),
-                        Err(error) => builder.push(
-                            Diagnostic::error(
-                                "visual_unavailable",
-                                format!("Cannot read the staged visual road: {error:#}"),
-                            )
-                            .resource(format!("GameData/Track/{}.crp", input.track_id)),
-                        ),
-                    },
-                }
+    if let (Some(gameplay), Some(prepared)) = (input.gameplay, input.prepared)
+        && !input.slices.is_empty()
+    {
+        check_route(&mut builder, input.slices, gameplay, collision);
+        check_barriers(&mut builder, input.slices, gameplay, edges.as_ref());
+        check_grid(
+            &mut builder,
+            input.slices,
+            gameplay,
+            prepared,
+            input.racer_count,
+            collision,
+            edges.as_ref(),
+        );
+        check_lines(
+            &mut builder,
+            input.root,
+            input.track_id,
+            input.slices,
+            prepared,
+            edges.as_ref(),
+        );
+        check_start_scenes(
+            &mut builder,
+            input.root,
+            input.track_id,
+            input.slices,
+            prepared,
+        );
+        if input
+            .circuit
+            .is_some_and(|circuit| circuit.use_imported_road)
+        {
+            match input.visual {
+                Some(visual) => check_visual(&mut builder, input.slices, visual),
+                None => match read_visual_triangles(input.root, input.track_id) {
+                    Ok(visual) => check_visual(&mut builder, input.slices, &visual),
+                    Err(error) => builder.push(
+                        Diagnostic::error(
+                            "visual_unavailable",
+                            format!("Cannot read the staged visual road: {error:#}"),
+                        )
+                        .resource(format!("GameData/Track/{}.crp", input.track_id)),
+                    ),
+                },
             }
         }
     }
@@ -1520,7 +1520,7 @@ fn read_visual_triangles(root: &Path, id: &str) -> Result<Vec<VisualTriangle>> {
         }
         let mut skipped = 0;
         for part in article_parts(&geometry, 0, &mut skipped) {
-            for indices in part.mesh.indices.chunks_exact(3) {
+            for indices in part.mesh.indices.as_chunks::<3>().0 {
                 let point = |index: u32| Vec3::from(part.mesh.vertices[index as usize].position);
                 triangles.push(VisualTriangle {
                     asset: geometry.name.clone(),
@@ -1637,7 +1637,7 @@ fn check_registration(builder: &mut Builder, root: &Path, id: &str) {
         );
         return;
     };
-    if record.display_name.eq_ignore_ascii_case(&name) == false && !record.display_name.is_empty() {
+    if !record.display_name.eq_ignore_ascii_case(&name) && !record.display_name.is_empty() {
         builder.push(
             Diagnostic::warning(
                 "registration_display_name",

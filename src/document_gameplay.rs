@@ -362,7 +362,7 @@ impl Document {
         let slices = route.slices()?;
         let from = baseline.gameplay.start_slice(&slices);
         let to = route.gameplay.start_slice(&slices);
-        let geometry = self.surface_geometry(&route.gameplay.surfaces, &baseline)?;
+        let geometry = self.surface_geometry(&route.gameplay.surfaces, baseline)?;
         crp_export::rotate_circuit_slices(geometry, from, to, slices.len())
     }
 

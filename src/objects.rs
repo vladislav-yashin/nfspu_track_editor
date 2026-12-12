@@ -387,6 +387,74 @@ pub fn write_scn_without<'a>(
     Ok(output)
 }
 
+fn created_geom(
+    object: &Object,
+    version: u32,
+    line_ending: &str,
+) -> Result<(String, SceneElement)> {
+    let MeshKey::Scn(tag) = object.source else {
+        anyhow::bail!("A created object is not an SCN placement");
+    };
+    let orientation = object.orientation(object.transform).to_cols_array();
+    let rows = [
+        [orientation[0], orientation[1], orientation[2]],
+        [orientation[3], orientation[4], orientation[5]],
+        [orientation[6], orientation[7], orientation[8]],
+    ];
+    let mut params = vec![
+        "0".to_owned(),
+        tag.to_string(),
+        "0".to_owned(),
+        "0".to_owned(),
+        "-1".to_owned(),
+        "1".to_owned(),
+        "1".to_owned(),
+        "100".to_owned(),
+    ];
+    if version >= 5 {
+        params.extend(["100".to_owned(), "100".to_owned()]);
+    }
+    let [x, y, z] = object.transform.position;
+    let name = object
+        .created_name
+        .as_deref()
+        .unwrap_or(&object.name)
+        .replace(['\r', '\n'], " ");
+    let mut record = format!("GEOM_ELEMENT {version}{line_ending}{x} {y} {z}{line_ending}");
+    record.push_str(&format!(
+        "{} {} {} {} {} {} {} {} {}{line_ending}",
+        orientation[0],
+        orientation[1],
+        orientation[2],
+        orientation[3],
+        orientation[4],
+        orientation[5],
+        orientation[6],
+        orientation[7],
+        orientation[8]
+    ));
+    record.push_str(&params.join(" "));
+    record.push_str(line_ending);
+    record.push_str(&name);
+    record.push_str(line_ending);
+    let element = SceneElement {
+        kind: ElementKind::Geom,
+        version,
+        position: object.transform.position,
+        orientation: Some(rows),
+        params: vec![
+            params
+                .iter()
+                .map(|token| token.parse::<f32>())
+                .collect::<std::result::Result<_, _>>()?,
+        ],
+        params_text: vec![params],
+        name: Some(name),
+        line: 0,
+    };
+    Ok((record, element))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,72 +564,4 @@ mod tests {
             ]
         );
     }
-}
-
-fn created_geom(
-    object: &Object,
-    version: u32,
-    line_ending: &str,
-) -> Result<(String, SceneElement)> {
-    let MeshKey::Scn(tag) = object.source else {
-        anyhow::bail!("A created object is not an SCN placement");
-    };
-    let orientation = object.orientation(object.transform).to_cols_array();
-    let rows = [
-        [orientation[0], orientation[1], orientation[2]],
-        [orientation[3], orientation[4], orientation[5]],
-        [orientation[6], orientation[7], orientation[8]],
-    ];
-    let mut params = vec![
-        "0".to_owned(),
-        tag.to_string(),
-        "0".to_owned(),
-        "0".to_owned(),
-        "-1".to_owned(),
-        "1".to_owned(),
-        "1".to_owned(),
-        "100".to_owned(),
-    ];
-    if version >= 5 {
-        params.extend(["100".to_owned(), "100".to_owned()]);
-    }
-    let [x, y, z] = object.transform.position;
-    let name = object
-        .created_name
-        .as_deref()
-        .unwrap_or(&object.name)
-        .replace(['\r', '\n'], " ");
-    let mut record = format!("GEOM_ELEMENT {version}{line_ending}{x} {y} {z}{line_ending}");
-    record.push_str(&format!(
-        "{} {} {} {} {} {} {} {} {}{line_ending}",
-        orientation[0],
-        orientation[1],
-        orientation[2],
-        orientation[3],
-        orientation[4],
-        orientation[5],
-        orientation[6],
-        orientation[7],
-        orientation[8]
-    ));
-    record.push_str(&params.join(" "));
-    record.push_str(line_ending);
-    record.push_str(&name);
-    record.push_str(line_ending);
-    let element = SceneElement {
-        kind: ElementKind::Geom,
-        version,
-        position: object.transform.position,
-        orientation: Some(rows),
-        params: vec![
-            params
-                .iter()
-                .map(|token| token.parse::<f32>())
-                .collect::<std::result::Result<_, _>>()?,
-        ],
-        params_text: vec![params],
-        name: Some(name),
-        line: 0,
-    };
-    Ok((record, element))
 }

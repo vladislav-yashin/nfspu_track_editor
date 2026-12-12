@@ -339,7 +339,7 @@ fn parse_direction(direction: &str, position: Option<Position>) -> Result<Direct
         "forward" => Ok(Direction::Forward),
         "backward" => Ok(Direction::Backward),
         _ => Err(GameplayError {
-            position,
+            position: position.map(Box::new),
             ..GameplayError::new(
                 "invalid_direction",
                 format!("Unsupported race direction {direction:?}; use forward or backward"),
@@ -3059,7 +3059,12 @@ mod tests {
             .create_object(stock_tag, [1.0, 2.0, 3.0], [0.0; 3])
             .unwrap();
         let report = document.save_changes();
-        assert_eq!(report.saved, [scene_path.clone()], "{:?}", report.failed);
+        assert_eq!(
+            report.saved,
+            std::slice::from_ref(&scene_path),
+            "{:?}",
+            report.failed
+        );
         assert!(report.failed.is_empty());
         let mut placements = Vec::new();
         crate::objects::read_scn(&fs::read(scene_path).unwrap(), &mut placements).unwrap();
@@ -3234,7 +3239,14 @@ mod tests {
             let image = fsh.decode_mip(&bytes, index, level).unwrap();
             let dimension = (256_u32 >> level).max(1);
             assert_eq!((image.width, image.height), (dimension, dimension));
-            assert!(image.rgba.chunks_exact(4).all(|pixel| pixel == pixels));
+            assert!(
+                image
+                    .rgba
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == pixels)
+            );
         }
         assert_eq!(fs::read(&path).unwrap(), original);
 
@@ -3256,8 +3268,10 @@ mod tests {
         );
         assert!(
             reopened.textures[index].mips[0]
-                .chunks_exact(4)
-                .all(|pixel| pixel == pixels)
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| *pixel == pixels)
         );
 
         document.undo();

@@ -141,11 +141,11 @@ pub struct Gameplay {
 #[derive(Debug, Serialize)]
 pub struct GameplayError {
     pub code: &'static str,
-    pub message: String,
+    pub message: Box<str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub section: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub position: Option<Position>,
+    pub position: Option<Box<Position>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub point_index: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -158,9 +158,10 @@ pub struct GameplayError {
 
 impl GameplayError {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        let message: String = message.into();
         Self {
             code,
-            message: message.into(),
+            message: message.into_boxed_str(),
             section: None,
             position: None,
             point_index: None,
@@ -172,7 +173,7 @@ impl GameplayError {
 
     pub fn position(code: &'static str, message: &str, position: Position) -> Self {
         Self {
-            position: Some(position),
+            position: Some(Box::new(position)),
             ..Self::new(code, message)
         }
     }
@@ -180,7 +181,7 @@ impl GameplayError {
     fn line(direction: Direction, index: usize, position: Option<Position>, message: &str) -> Self {
         Self {
             point_index: Some(index),
-            position,
+            position: position.map(Box::new),
             ..Self::new(
                 "invalid_racing_line",
                 format!("{direction:?} line at point {index}: {message}"),
