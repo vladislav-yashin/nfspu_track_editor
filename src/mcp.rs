@@ -5637,6 +5637,34 @@ mod tests {
         );
         assert_eq!(tool(5, "list_objects", json!({})), before);
         assert_eq!(snapshot(), before_snapshot);
+
+        let moved = tool(
+            6,
+            "move_object",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_id": 0,
+                "position": [3.0e38, 10.0, 0.0],
+            }),
+        );
+        assert_eq!(moved["structuredContent"]["revision"], 1, "{moved:#}");
+        let before_overflow = snapshot();
+        let response = tool(
+            7,
+            "duplicate_object",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 1,
+                "object_id": 0,
+                "offset": [3.0e38, 0.0, 0.0],
+            }),
+        );
+        assert_eq!(
+            response["structuredContent"]["code"], "invalid_object_edit",
+            "{response:#}"
+        );
+        assert_eq!(snapshot(), before_overflow);
     }
 
     #[test]

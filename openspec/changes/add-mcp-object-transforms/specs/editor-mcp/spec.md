@@ -27,7 +27,8 @@
 #### Scenario: Ground a raised placement
 
 - **WHEN** the client snaps a prop above multiple drivable patches within the numerical support contract
-- **THEN** the highest patch at or below its pivot at the same XZ supplies the reported contact height and source, and only Y changes until the lowest transformed vertex of the group reaches that height
+- **THEN** the highest drivable patch covering the target pivot in XZ and at or below its Y supplies the reported contact height and source, excluding the moving group's own scene triangles
+- **AND** only Y changes until the lowest transformed vertex of the group reaches that height
 
 #### Scenario: Avoid spurious movement
 
@@ -36,5 +37,11 @@
 
 #### Scenario: Reject an unsupported numerical contact
 
-- **WHEN** a member pivot, contact, drawable lower bound or proposed placement has absolute Y greater than 256 metres, or finite `f32` placements within that range cannot preserve one rigid vertical group translation and an immediate repeated snap without lost offsets, member divergence or buried geometry
+- **WHEN** the target pivot has nonfinite X or Z or either exceeds ±100,000 metres, a member pivot, contact, drawable lower bound or proposed placement has absolute Y greater than 256 metres, or finite `f32` placements within those ranges cannot preserve one rigid vertical group translation and an immediate repeated snap without lost offsets, member divergence or buried geometry
 - **THEN** the response identifies the unsupported numerical configuration and leaves selection, revision, placements and history intact
+
+#### Scenario: Stage and reopen transformed placements
+
+- **WHEN** the user stages pending scale, clone or ground snap edits outside the source installation
+- **THEN** reopening the staged resources preserves the effective transforms, scales, shared assets and materials, and staging leaves the original installation, document dirty state and history intact regardless of selection
+- **AND** an in-place save attempted while those edits are pending SHALL fail without saving any resource

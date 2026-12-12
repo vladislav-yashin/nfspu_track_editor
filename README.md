@@ -343,13 +343,15 @@ Ground snapping supports absolute Y coordinates of 256 metres or less (|Y| ≤ 2
 | `invalid_object` | `object_id` does not name a live placement. |
 | `unsupported_target` | The target is a CRP world article or a record that cannot store the requested transform. |
 | `invalid_scale` | A scale value is nonfinite or nonpositive, or the target record cannot express that anisotropy. |
-| `invalid_object_edit` | A duplicate offset is not finite. |
+| `invalid_object_edit` | A duplicate offset or a resulting clone coordinate is not finite. |
 | `no_surface` | No collision patch lies at or below the target pivot. |
 | `no_bounds` | The affected group has no drawable bounds. |
 | `unsupported_numerical_configuration` | The request exceeds the 256 m absolute Y range or the ±100,000 m horizontal query range, or fails the stable rigid `f32` contact checks. |
-| `cannot_snap` | The active collision grid could not be prepared; no edit was made. |
+| `cannot_snap` | The active collision candidates or drawable geometry could not be prepared. |
 
 Every error leaves the revision, selection, placements, dirty state, and both history stacks unchanged.
+
+Use **Stage track…** or `stage_track` to publish pending scale, clone, and ground snap edits to a separate directory. Staging preserves the active document's dirty state. **Save changes** rejects the entire save while those edits are pending, including any other resources that would otherwise be saved in place.
 
 ### Read track geometry
 

@@ -74,6 +74,7 @@ enum Edit {
     GroupTransform {
         members: Vec<GroupMemberEdit>,
     },
+    GroundSnap(Vec<GroupMemberEdit>),
     Clone {
         placements: Vec<(usize, ObjectTransform)>,
     },
@@ -1009,7 +1010,7 @@ impl Document {
             let clone = source.duplicate_placement(first_id + clones.len(), offset);
             ensure!(
                 clone.transform.position.iter().all(|axis| axis.is_finite()),
-                "Object coordinates must be finite numbers"
+                InvalidObjectEdit
             );
             clone.check_scale(clone.placement().scale, version)?;
             clones.push(clone);
@@ -1185,19 +1186,7 @@ impl Document {
                     after,
                 })
                 .collect();
-            if group.is_some() {
-                self.commit(Edit::GroupTransform { members });
-            } else {
-                let member = members
-                    .into_iter()
-                    .next()
-                    .context("Object snap has no member")?;
-                self.commit(Edit::Object {
-                    id: member.id,
-                    before: Some(member.before),
-                    after: Some(member.after),
-                });
-            }
+            self.commit(Edit::GroundSnap(members));
         }
         let placements = self.placement_results(&member_ids);
         Ok(SnapResult {
@@ -1587,7 +1576,7 @@ impl Document {
                     self.replacements.remove(&index);
                 }
             }
-            Edit::GroupTransform { ref members } => {
+            Edit::GroupTransform { ref members } | Edit::GroundSnap(ref members) => {
                 for member in members {
                     self.objects[member.id].set_placement(if forward {
                         member.after
@@ -2297,6 +2286,54 @@ impl Document {
             .filter(|object| matches!(object.source, MeshKey::Crp(_)))
     }
 
+    fn has_pending_staged_object_edits(&self) -> bool {
+        use std::collections::{HashMap, HashSet};
+
+        // Undo removes edits from this stack. A later manual Y edit replaces
+        // the snap, while rotation and horizontal movement leave it pending.
+        let mut last_y_edit = HashMap::new();
+        let mut clone_ids = HashSet::new();
+        for edit in &self.undo {
+            match edit {
+                Edit::GroundSnap(members) | Edit::GroupTransform { members } => {
+                    let is_snap = matches!(edit, Edit::GroundSnap(_));
+                    for member in members {
+                        if member.before.transform.position[1] != member.after.transform.position[1]
+                        {
+                            last_y_edit.insert(member.id, is_snap);
+                        }
+                    }
+                }
+                Edit::Object {
+                    id,
+                    before: Some(before),
+                    after: Some(after),
+                } if before.transform.position[1] != after.transform.position[1] => {
+                    last_y_edit.insert(*id, false);
+                }
+                Edit::Clone { placements } => {
+                    clone_ids.extend(placements.iter().map(|(id, _)| *id))
+                }
+                _ => {}
+            }
+        }
+        self.scene_objects().enumerate().any(|(index, object)| {
+            if object.deleted {
+                return false;
+            }
+            let placement = object.placement();
+            let saved = self
+                .saved_scene
+                .as_ref()
+                .and_then(|saved| saved.state.get(index).copied().flatten())
+                .unwrap_or_else(|| object.original_placement());
+            clone_ids.contains(&object.id)
+                || placement.scale != saved.scale
+                || (last_y_edit.get(&object.id) == Some(&true)
+                    && placement.transform.position[1] != saved.transform.position[1])
+        })
+    }
+
     pub fn save_changes(&mut self) -> SaveReport {
         let mut report = SaveReport::default();
         let imports_changed = self.imports_changed();
@@ -2305,6 +2342,10 @@ impl Document {
         let textures_changed = self.textures_changed();
         let mut prepared = Vec::new();
         let result = (|| -> Result<()> {
+            ensure!(
+                !scene_changed || !self.has_pending_staged_object_edits(),
+                "Pending object scale, clone or ground snap edits require Stage track"
+            );
             ensure!(
                 !imports_changed || self.files.object_scene.is_some(),
                 "Imported assets require an editable forward scene"
@@ -2725,6 +2766,7 @@ pub(crate) mod tests {
         let mut material = vec![0; 76];
         material[..4].copy_from_slice(&3u32.to_le_bytes());
         material[4..8].copy_from_slice(&4u32.to_le_bytes());
+        material[40..44].copy_from_slice(b"base");
         write_circuit(
             articles,
             vec![NewPart::part(nfs_formats::crp::tags::MT, 0, 1, material)],
@@ -2813,6 +2855,260 @@ pub(crate) mod tests {
             &track("_Cameras.scn"),
             SOURCE.as_bytes(),
         );
+    }
+
+    #[test]
+    fn scaled_clone_stages_and_reopens_on_raised_collision_without_saving_source() {
+        use crate::import::{Installation, SurfaceMaterial, Track};
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        fn files_at(root: &Path) -> BTreeMap<PathBuf, (u64, Vec<u8>)> {
+            fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, (u64, Vec<u8>)>) {
+                for entry in fs::read_dir(directory).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        visit(root, &path, files);
+                    } else {
+                        let bytes = fs::read(&path).unwrap();
+                        let mut hasher = DefaultHasher::new();
+                        bytes.hash(&mut hasher);
+                        files.insert(
+                            path.strip_prefix(root).unwrap().to_owned(),
+                            (hasher.finish(), bytes),
+                        );
+                    }
+                }
+            }
+            let mut files = BTreeMap::new();
+            visit(root, root, &mut files);
+            files
+        }
+
+        fn load_document(track: Track) -> Document {
+            let mut document =
+                Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+            document.load_objects(track.objects, track.object_scene, track.track_geometry);
+            document.load_assets(track.assets);
+            document.load_textures(track.texture_catalog);
+            document.edges = track.edges;
+            document
+        }
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let isolated = tempfile::tempdir().unwrap();
+        let rotated = "0 0 -1 0 1 0 1 0 0";
+        let identity = "1 0 0 0 1 0 0 0 1";
+        let prefix = format!("{SOURCE}\r\n\r\n");
+        let originals = snap_scene(&[
+            (rotated, [-6.0, 10.0, 0.0], "Left"),
+            (identity, [-2.0, 10.0, 0.0], "Right"),
+        ]);
+        let source_scene = format!("{prefix}{originals}");
+        write_track_resources(
+            &document(source.path()),
+            &transform_geometry(),
+            &source_scene,
+        );
+        let source_files = files_at(source.path());
+        macro_rules! source_unchanged {
+            ($operation:expr) => {{
+                assert_eq!(
+                    files_at(source.path()),
+                    source_files,
+                    "before {}",
+                    stringify!($operation)
+                );
+                let result = $operation;
+                assert_eq!(
+                    files_at(source.path()),
+                    source_files,
+                    "after {}",
+                    stringify!($operation)
+                );
+                result
+            }};
+        }
+        let installation = source_unchanged!(Installation::discover(source.path()).unwrap());
+        let track = source_unchanged!(installation.load("coastal").unwrap());
+        let [SurfaceMaterial::Textured(source_material)] = track.materials.as_slice() else {
+            panic!("expected one resolved textured material");
+        };
+        let source_material = *source_material;
+        let mut document = load_document(track);
+        let original_ids: Vec<_> = document.scene_objects().map(|object| object.id).collect();
+        let [left, right] = original_ids[..] else {
+            panic!("expected two SCN placements")
+        };
+        // A live split import has document-local group membership. The native
+        // SCN reopens independent records with the same effective transforms.
+        document.objects[left].model_group = Some(left);
+        document.objects[right].model_group = Some(left);
+        document.set_objects_mode(true);
+        document.selected_object_id = Some(right);
+        assert!(!document.has_unsaved_changes());
+        let baseline = snap_state(&document);
+
+        source_unchanged!(document.snap_object_to_active_ground(left).unwrap());
+        assert!(source_unchanged!(document.save_changes()).saved.is_empty());
+        assert!(document.has_unsaved_changes());
+        source_unchanged!(document.undo());
+        assert!(!document.has_unsaved_changes());
+
+        source_unchanged!(document.duplicate_object(left, [8.0, 0.0, 1.0]).unwrap());
+        assert!(source_unchanged!(document.save_changes()).saved.is_empty());
+        assert!(document.has_unsaved_changes());
+        source_unchanged!(document.undo());
+        assert!(!document.has_unsaved_changes());
+
+        let scaled = source_unchanged!(document.scale_object(left, [2.0, 1.0, 0.5]).unwrap());
+        assert_eq!(scaled.object_ids, original_ids);
+        assert!(document.has_unsaved_changes());
+        assert!(source_unchanged!(document.save_changes()).saved.is_empty());
+        let cloned = source_unchanged!(document.duplicate_object(left, [8.0, 0.0, 1.0]).unwrap());
+        let clone = cloned.object_ids[0];
+        assert_eq!(cloned.model_group, Some(clone));
+        let snapped = source_unchanged!(document.snap_object_to_active_ground(clone).unwrap());
+        assert_eq!(snapped.object_ids, cloned.object_ids);
+        assert_eq!(snapped.contact_height, 2.5);
+        assert_eq!(
+            (
+                snapped.article_id,
+                snapped.primitive_id,
+                snapped.surface_type
+            ),
+            (Some(0), Some(0), 3)
+        );
+        assert_eq!(snapped.placements[0].position, [2.0, 22.5, 1.0]);
+        assert_eq!(snapped.placements[1].position, [6.0, 22.5, 1.0]);
+        assert_eq!(document.selected_object_id, Some(right));
+
+        // Include an independently writable resource so a partial save cannot
+        // silently write that resource while leaving the scene pending.
+        source_unchanged!(document.select(0));
+        source_unchanged!(document.move_selected([99.0, 2.0, 3.0]).unwrap());
+        let before_save = snap_state(&document);
+        let report = source_unchanged!(document.save_changes());
+        assert!(report.saved.is_empty());
+        assert_eq!(report.failed.len(), 1);
+        assert!(
+            report.failed[0].contains("require Stage track"),
+            "{:?}",
+            report.failed
+        );
+        assert_eq!(snap_state(&document), before_save);
+        assert_eq!(document.camera_positions().next(), Some([99.0, 2.0, 3.0]));
+        source_unchanged!(document.undo());
+
+        let before_stage = snap_state(&document);
+        let staged = source_unchanged!(document.stage_track(staging.path()).unwrap());
+        let staged_files = files_at(&staged);
+        assert!(before_stage.unsaved);
+        assert_eq!(snap_state(&document), before_stage);
+        assert!(source_unchanged!(document.save_changes()).saved.is_empty());
+        assert_eq!(snap_state(&document), before_stage);
+        document.selected_object_id = None;
+        document.set_objects_mode(false);
+        let unselected_state = snap_state(&document);
+        let unselected = source_unchanged!(document.stage_track(staging.path()).unwrap());
+        assert_eq!(files_at(&unselected), staged_files);
+        assert_eq!(snap_state(&document), unselected_state);
+
+        let scene_placements = |document: &Document| {
+            document
+                .scene_objects()
+                .filter(|object| !object.deleted)
+                .map(|object| (object.source, object.placement(), object.model()))
+                .collect::<Vec<_>>()
+        };
+        let before_reopen = scene_placements(&document);
+        let scene_path = document.files.object_scene.as_deref().unwrap().to_owned();
+        let clones = snap_scene(&[
+            (rotated, [2.0, 22.5, 1.0], "Left"),
+            (identity, [6.0, 22.5, 1.0], "Right"),
+        ]);
+        let expected_scene =
+            format!("{prefix}{originals}{clones}").replace(" 100 100 100\r\n", " 200 100 50\r\n");
+        assert_eq!(
+            std::str::from_utf8(&staged_files[&scene_path].1).unwrap(),
+            expected_scene
+        );
+        for path in [&document.files.geometry, &document.files.fsh] {
+            assert_eq!(staged_files[path], source_files[path]);
+        }
+
+        // Overlay the actual staged resources on a separate synthetic copy,
+        // retaining the stock discovery files not emitted by Stage track.
+        for (path, (_, bytes)) in &source_files {
+            source_unchanged!(write_resource(isolated.path(), path, bytes));
+        }
+        for (path, (_, bytes)) in &staged_files {
+            source_unchanged!(write_resource(isolated.path(), path, bytes));
+        }
+        let isolated_files = files_at(isolated.path());
+        let reopened = source_unchanged!(
+            Installation::discover(isolated.path())
+                .unwrap()
+                .load("coastal")
+                .unwrap()
+        );
+        let [asset] = reopened.geometry.library.as_slice() else {
+            panic!("expected one shared asset")
+        };
+        assert_eq!(asset.tag, SNAP_TAG);
+        let [SurfaceMaterial::Textured(reopened_material)] = reopened.materials.as_slice() else {
+            panic!("expected one resolved textured material");
+        };
+        assert_eq!(*reopened_material, source_material);
+        let mut reopened = load_document(reopened);
+        assert_eq!(scene_placements(&reopened), before_reopen);
+        assert_eq!(reopened.revision(), 0);
+        assert_eq!(reopened.selected_object_id, None);
+        assert!(!reopened.has_unsaved_changes());
+        assert_eq!(reopened.history_depths(), (0, 0));
+        let reopened_clone = reopened.scene_objects().nth(2).unwrap().id;
+        let settled = source_unchanged!(
+            reopened
+                .snap_object_to_active_ground(reopened_clone)
+                .unwrap()
+        );
+        assert!(!settled.changed);
+        assert_eq!(settled.contact_height, 2.5);
+        source_unchanged!(reopened.undo());
+        assert_eq!(reopened.revision(), 0);
+        assert_eq!(files_at(isolated.path()), isolated_files);
+
+        source_unchanged!(document.undo()); // Snap
+        assert_eq!(
+            document.object(clone).unwrap().transform.position,
+            [2.0, 10.0, 1.0]
+        );
+        source_unchanged!(document.undo()); // Clone
+        assert!(
+            cloned
+                .object_ids
+                .iter()
+                .all(|&id| document.object(id).is_none())
+        );
+        source_unchanged!(document.undo()); // Scale
+        assert!(!document.has_unsaved_changes());
+        let report = source_unchanged!(document.save_changes());
+        assert!(report.saved.is_empty() && report.failed.is_empty());
+        assert_eq!(
+            &snap_state(&document).members[..baseline.members.len()],
+            baseline.members
+        );
+        let restored = source_unchanged!(document.stage_track(staging.path()).unwrap());
+        assert_eq!(files_at(&restored)[&scene_path], source_files[&scene_path]);
+        source_unchanged!(document.redo());
+        source_unchanged!(document.redo());
+        source_unchanged!(document.redo());
+        assert!(document.has_unsaved_changes());
+        assert_eq!(scene_placements(&document), before_reopen);
+        for id in cloned.object_ids {
+            assert_eq!(document.object(id).unwrap().model_group, Some(clone));
+        }
+        assert_eq!(files_at(&staged), staged_files);
     }
 
     fn snap_document(root: &Path, scene: &str, vertices: &[[f32; 3]], indices: &[u8]) -> Document {
@@ -3914,17 +4210,14 @@ pub(crate) mod tests {
         assert_eq!(document.revision(), revision);
         assert!(document.has_unsaved_changes());
 
-        let report = document.save_changes();
-        assert!(report.failed.is_empty(), "{:?}", report.failed);
-        assert_eq!(report.saved, [scene.as_path()]);
         let expected = format!(
             "{SOURCE}\r\n\r\n{}{}{}",
             V5.replace("61.5 61.5 61.5", "200 50 125"),
             V5_GROUP.replace("61.5 61.5 61.5", "200 50 125"),
             V4.replace("0 1213419078 0 0 -1 1 1 100", "0 1213419078 0 0 -1 1 1 200")
         );
-        assert_eq!(fs::read_to_string(&scene).unwrap(), expected);
-        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.scene_bytes().unwrap(), expected.as_bytes());
+        assert!(document.has_unsaved_changes());
 
         for _ in 0..2 {
             document.undo();
@@ -3941,9 +4234,8 @@ pub(crate) mod tests {
             document.objects[2].placement().scale.multiplier(),
             glam::Vec3::ONE
         );
-        assert!(document.has_unsaved_changes());
-        assert_eq!(document.save_changes().saved, [scene.as_path()]);
-        assert_eq!(fs::read(&scene).unwrap(), original);
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.scene_bytes().unwrap(), original);
 
         document.redo();
         assert_eq!(
@@ -3959,16 +4251,8 @@ pub(crate) mod tests {
             document.objects[2].placement().scale.multiplier(),
             glam::Vec3::splat(2.0)
         );
-        assert_eq!(document.save_changes().saved, [scene.as_path()]);
-        assert_eq!(
-            fs::read_to_string(&scene).unwrap(),
-            format!(
-                "{SOURCE}\r\n\r\n{}{}{}",
-                V5.replace("61.5 61.5 61.5", "200 50 125"),
-                V5_GROUP.replace("61.5 61.5 61.5", "200 50 125"),
-                V4.replace("0 1213419078 0 0 -1 1 1 100", "0 1213419078 0 0 -1 1 1 200")
-            )
-        );
+        assert_eq!(document.scene_bytes().unwrap(), expected.as_bytes());
+        assert_eq!(fs::read(&scene).unwrap(), original);
     }
 
     #[test]
@@ -4114,8 +4398,7 @@ pub(crate) mod tests {
         }
         assert!(document.has_unsaved_changes());
 
-        assert_eq!(document.save_changes().saved, [scene.as_path()]);
-        let cloned_bytes = fs::read(&scene).unwrap();
+        let cloned_bytes = document.scene_bytes().unwrap();
         let parsed = Scene::parse(std::str::from_utf8(&cloned_bytes).unwrap()).unwrap();
         let geoms: Vec<_> = parsed
             .elements
@@ -4167,10 +4450,8 @@ pub(crate) mod tests {
         for (id, _, placement, _) in &originals {
             assert_eq!(document.object(*id).unwrap().placement(), *placement);
         }
-        assert!(document.has_unsaved_changes());
-        assert_eq!(document.save_changes().saved, [scene.as_path()]);
-        assert_eq!(fs::read(&scene).unwrap(), original);
         assert!(!document.has_unsaved_changes());
+        assert_eq!(document.scene_bytes().unwrap(), original);
 
         document.redo();
         for (index, &id) in clone.object_ids.iter().enumerate() {
@@ -4182,8 +4463,9 @@ pub(crate) mod tests {
         for (id, _, placement, _) in &originals {
             assert_eq!(document.object(*id).unwrap().placement(), *placement);
         }
-        assert_eq!(document.save_changes().saved, [scene.as_path()]);
-        assert_eq!(fs::read(&scene).unwrap(), cloned_bytes);
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.scene_bytes().unwrap(), cloned_bytes);
+        assert_eq!(fs::read(&scene).unwrap(), original);
     }
 
     #[test]

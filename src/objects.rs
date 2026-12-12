@@ -199,6 +199,10 @@ impl ScnRecord {
 }
 
 impl Object {
+    pub(crate) fn original_placement(&self) -> ObjectTransform {
+        self.original
+    }
+
     pub fn scene_placement(
         id: usize,
         name: String,
