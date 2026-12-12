@@ -232,11 +232,15 @@ Call `batch_edit` with the current `document_id`, `expected_revision`, and 1–2
 | `rotate_object` | `object_id`, `rotation_degrees` |
 | `delete_object` | `object_id` |
 | `replace_collision_edges` | `replacements`, shaped like the `replace_collision_edges` argument |
+| `create_collision_edges` | `edges`, shaped like the `create_collision_edges` argument |
+| `delete_collision_edges` | `ids`, shaped like the `delete_collision_edges` argument |
 | `assign_surfaces` | `sections` and `primitives`, shaped like the `assign_surfaces` arguments |
 
-The envelope is validated before the document is touched. Steps then run in order against an isolated working copy, so later steps see earlier moves, rotations, deletions, linked-group effects, edge changes and surface assignments. Nested batches, file operations, imports, texture uploads, history traversal, selection changes and references to newly allocated IDs are rejected. One envelope accepts at most 65,535 edge replacements and 65,535 surface assignments in total.
+The envelope is validated before the document is touched. Steps then run in order against an isolated working copy, so later steps see earlier moves, rotations, deletions, linked-group effects, edge changes and surface assignments. Nested batches, file operations, imports, texture uploads, history traversal, and explicit selection changes are outside the allowlist. One envelope accepts at most 65,535 edge edits (replacements, additions, and deletions combined) and 65,535 surface assignments in total.
 
-On success the whole batch becomes one compound Undo entry and adds one revision. A failed step publishes nothing: the response keeps the revision, selection, dirty state and both history stacks, and the error carries the zero-based `index`, `tool` and a structured `cause`. A batch whose edits restore every touched field to its initial value returns `changed: false` and leaves the revision and both stacks unchanged. The result contains `document_id`, the published `revision`, `changed`, and `steps` in input order. Each step repeats its `index`, `tool` and `changed` flag plus its effect: `position`, `object`, `affected_ids` or `surfaces`.
+An effective batch becomes one compound Undo entry and adds one revision. A failed step publishes nothing: the response keeps the revision, selection, dirty state and both history stacks, and the error carries the zero-based `index`, `tool` and a structured `cause`. A batch whose edits cancel out, including any effects on edge selection, returns `changed: false` and leaves the revision and both stacks unchanged. The result contains `document_id`, the published `revision`, `changed`, and `steps` in input order. Each step repeats its `index`, `tool` and `changed` flag plus its effect: `position`, `object`, `affected_ids` or `surfaces`. A step can report `changed: true` for a change to the working copy even when the envelope reports `changed: false`. Use the envelope flag to tell whether the batch committed.
+
+Edge IDs within a batch refer to the working copy at each step. An append allocates IDs at the end and a deletion immediately compacts the remaining IDs. A step's `affected_ids` describe that step, so use a fresh `list_collision_edges` after the batch to identify edges in the published document. If an edge edit depends on inspecting the compacted list mid-sequence, use separate calls so you can list again after the deletion.
 
 For example, this request moves the selected camera, moves and rotates one placement, changes one edge material, and assigns one route surface:
 
@@ -652,10 +656,86 @@ Choose **Stage track…** and select a folder outside the active installation. T
 
 ### Edit and probe gameplay through MCP
 
-- `list_collision_edges` returns the document ID, revision, and existing EDG records. Submit `replacements` to `replace_collision_edges` with the current `document_id` and `expected_revision`. Each replacement has an `id` and optional `endpoints` and `material`. An invalid record rejects the whole batch with its `edge_id`. One Undo restores the batch.
 - `get_surface_map` returns section and source article/primitive IDs with their surface types. `assign_surfaces` accepts `sections` using the route range format and `primitives` containing `article_id`, `primitive_id`, and `surface_type`. On installed tracks use primitive IDs. Each valid change has one Undo step.
 - `set_circuit_start` accepts `position`, `direction`, or both on a generated circuit. `set_racing_line` takes `direction` and optional `points` in route slice order. Omitting the points restores the derived line. Bad positions or points include `position` or `point_index` in the error.
 - Supply the current `document_id` and `expected_revision` on each edit and use **Stage track…** or `stage_track` to export the edited gameplay. A stale revision returns `conflict`.
+
+#### Add, delete, or replace collision edges
+
+Call `list_collision_edges` with `{}` to read `document_id`, `revision`, and the ordered EDG `edges`. IDs are dense, zero-based indices scoped to that document and revision. Deleting records compacts the survivors in order, so a number can identify a different edge after deletion. Always discard the old IDs and call `list_collision_edges` again after deletion. Identify the intended edge in the fresh list and use its `id` with the list's `document_id` and `revision` (as `expected_revision`). Updating the revision while reusing a cached ID can edit the wrong edge.
+
+| Tool | Argument in addition to `document_id` and `expected_revision` |
+| --- | --- |
+| `create_collision_edges` | `edges`: records with `endpoints` (two ordered game-space XYZ points) and `material` |
+| `delete_collision_edges` | `ids`: unique IDs from the current revision; at least one usable wall must remain |
+| `replace_collision_edges` | `replacements`: records with `id` and optional `endpoints` and `material` |
+
+Creation appends to an existing EDG in input order. Use finite endpoints with a nondegenerate XZ direction and an extent of at most 100 units on each of X and Z. Supported materials are `16` (Metal), `32` (Wood), `48` (Snow), `64` (Ice), `80` (Earth), and `96` (Rock). The topology tools accept nonempty arrays of up to 65,535 entries, and creation cannot raise the EDG above 65,535 records. Each successful create or delete is one Undo step. The result's `count` is the number of records after the edit. For create, `affected_ids` lists the new IDs at the returned revision; for delete, it lists the removed IDs in the **pre-delete** numbering.
+
+An invalid record rejects the entire edit. For an empty `edges` or `ids` array, the `invalid_edge` response uses `edge_id: 0` as a placeholder because there is no offending record.
+
+The following Streamable HTTP example uses a synthetic EDG with three walls at X = 0, 1, and 2 at revision 0. Each request block is the `arguments` object for the named `tools/call`; responses show `result.structuredContent`. Replace `<document-id>` and the starting revision with the values from the initial list on your document, and choose coordinates and IDs that match its walls.
+
+1. Append two walls with `create_collision_edges`:
+
+   ```json
+   {
+     "document_id": "<document-id>",
+     "expected_revision": 0,
+     "edges": [
+       {"endpoints": [[10, 0, 0], [10, 0, 5]], "material": 32},
+       {"endpoints": [[11, 0, 0], [11, 0, 5]], "material": 48}
+     ]
+   }
+   ```
+
+   ```json
+   {"revision": 1, "changed": true, "affected_ids": [3, 4], "count": 5}
+   ```
+
+2. At revision 1, `list_collision_edges` with `{}` shows the original wall at X = 0 as ID `0` and the new wall at X = 11 as ID `4`. Remove both with `delete_collision_edges`:
+
+   ```json
+   {"document_id": "<document-id>", "expected_revision": 1, "ids": [0, 4]}
+   ```
+
+   ```json
+   {"revision": 2, "changed": true, "affected_ids": [0, 4], "count": 3}
+   ```
+
+3. Call `list_collision_edges` again with `{}`. The wall at X = 10 was ID `3` and is now ID `2`. This response excerpt shows the fields used to identify the survivors:
+
+   ```json
+   {
+     "document_id": "<document-id>",
+     "revision": 2,
+     "edges": [
+       {"id": 0, "endpoints": [[1, 0, 0], [1, 0, 5]], "material": 32},
+       {"id": 1, "endpoints": [[2, 0, 0], [2, 0, 5]], "material": 48},
+       {"id": 2, "endpoints": [[10, 0, 0], [10, 0, 5]], "material": 32}
+     ]
+   }
+   ```
+
+4. Call `probe_collision` with `{"position": [10, 0, 2.5]}`. At the same `document_id` and `revision`, a probe's `edge.edge_id` matches the list's `id`, and the material agrees. Compare the document ID and revision on both reads before matching an edge. A filtered record can appear in the list without being available to the probe. The response excerpt for the nearest wall is:
+
+   ```json
+   {
+     "document_id": "<document-id>",
+     "revision": 2,
+     "probes": [{"edge": {"edge_id": 2, "material": 32}}]
+   }
+   ```
+
+5. To remove the wall at X = 2, use ID `1` and revision `2` from the fresh list. Its old ID `2` now refers to the wall at X = 10.
+
+   ```json
+   {"document_id": "<document-id>", "expected_revision": 2, "ids": [1]}
+   ```
+
+   ```json
+   {"revision": 3, "changed": true, "affected_ids": [1], "count": 2}
+   ```
 
 #### Read a racing line
 

@@ -3624,15 +3624,27 @@ mod tests {
         // Dense IDs belong to one revision: list again before the next edit.
         let list_after_delete = tool(9, "list_collision_edges", json!({}));
         assert_eq!(list_after_delete["revision"], 2);
-        assert_eq!(list_after_delete["edges"].as_array().unwrap().len(), 3);
-        assert_eq!(list_after_delete["edges"][0]["endpoints"][0][0], 1.0);
-        assert_eq!(list_after_delete["edges"][1]["endpoints"][0][0], 2.0);
-        assert_eq!(list_after_delete["edges"][2]["material"], 32);
+        assert_eq!(list_after_delete["document_id"], document_id);
+        let survivors = list_after_delete["edges"].as_array().unwrap();
+        assert_eq!(survivors.len(), 3);
+        for (id, (x, material)) in [(1.0, 32), (2.0, 48), (10.0, 32)].into_iter().enumerate() {
+            assert_eq!(survivors[id]["id"], id);
+            assert_eq!(
+                survivors[id]["endpoints"],
+                json!([[x, 0.0, 0.0], [x, 0.0, 5.0]])
+            );
+            assert_eq!(survivors[id]["material"], material);
+        }
 
         // Probes resolve the same compacted IDs the fresh list exposes.
         let probe = tool(10, "probe_collision", json!({"position": [10.0, 0.0, 2.5]}));
-        assert_eq!(probe["probes"][0]["edge"]["edge_id"], 2);
-        assert_eq!(probe["probes"][0]["edge"]["material"], 32);
+        assert_eq!(probe["document_id"], list_after_delete["document_id"]);
+        assert_eq!(probe["revision"], list_after_delete["revision"]);
+        assert_eq!(probe["probes"][0]["edge"]["edge_id"], survivors[2]["id"]);
+        assert_eq!(
+            probe["probes"][0]["edge"]["material"],
+            survivors[2]["material"]
+        );
         let probe = tool(11, "probe_collision", json!({"position": [1.0, 0.0, 2.5]}));
         assert_eq!(probe["probes"][0]["edge"]["edge_id"], 0);
         assert_eq!(probe["probes"][0]["edge"]["material"], 32);
@@ -3653,9 +3665,19 @@ mod tests {
             list_after_delete
         );
 
-        let mut delete = request(2);
-        delete["ids"] = json!([1]);
-        let deleted = tool(15, "delete_collision_edges", delete);
+        let wall_at_x2 = survivors
+            .iter()
+            .find(|edge| edge["endpoints"][0][0] == 2.0)
+            .unwrap();
+        let deleted = tool(
+            15,
+            "delete_collision_edges",
+            json!({
+                "document_id": list_after_delete["document_id"],
+                "expected_revision": list_after_delete["revision"],
+                "ids": [wall_at_x2["id"]],
+            }),
+        );
         assert_eq!(
             deleted,
             json!({"revision": 3, "changed": true, "affected_ids": [1], "count": 2})
@@ -3718,6 +3740,12 @@ mod tests {
         let mut empty = request(0);
         empty["edges"] = json!([]);
         let error = tool(3, "create_collision_edges", empty);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 0);
+
+        let mut empty = request(0);
+        empty["ids"] = json!([]);
+        let error = tool(14, "delete_collision_edges", empty);
         assert_eq!(error["code"], "invalid_edge");
         assert_eq!(error["edge_id"], 0);
 
