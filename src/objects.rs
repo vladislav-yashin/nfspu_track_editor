@@ -15,6 +15,7 @@ use crate::document::Position;
 pub enum MeshKey {
     Scn(u32),
     Crp(usize),
+    Retired,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -144,7 +145,7 @@ impl ObjectTransform {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Object {
     pub id: usize,
     pub name: String,
@@ -169,7 +170,7 @@ pub struct Object {
     record: Option<ScnRecord>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ScnRecord {
     element: usize,
     bytes: Range<usize>,
@@ -249,6 +250,7 @@ impl Object {
             }
             MeshKey::Crp(_) if transform == self.original.transform => self.basis,
             MeshKey::Crp(_) => self.world_edit_with(transform) * self.basis,
+            MeshKey::Retired => Mat4::IDENTITY,
         }
     }
 

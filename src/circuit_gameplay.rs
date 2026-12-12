@@ -157,11 +157,11 @@ pub struct Gameplay {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backward_line: Option<Vec<Position>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    barriers: Option<Barriers>,
+    pub(crate) barriers: Option<Barriers>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    left_barrier_gaps: Vec<SectionRange>,
+    pub(crate) left_barrier_gaps: Vec<SectionRange>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    right_barrier_gaps: Vec<SectionRange>,
+    pub(crate) right_barrier_gaps: Vec<SectionRange>,
 }
 
 #[derive(Debug, Serialize)]
@@ -178,8 +178,11 @@ pub struct GameplayError {
     pub surface_type: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub article_id: Option<usize>,
+    // Keep the less common IDs out of line so the typed error stays compact.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub primitive_id: Option<usize>,
+    pub primitive_id: Option<Box<usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edge_id: Option<Box<usize>>,
 }
 
 impl GameplayError {
@@ -194,6 +197,7 @@ impl GameplayError {
             surface_type: None,
             article_id: None,
             primitive_id: None,
+            edge_id: None,
         }
     }
 

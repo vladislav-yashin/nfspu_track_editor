@@ -355,6 +355,64 @@ Every error leaves the revision, selection, placements, dirty state, and both hi
 
 Use **Stage track…** or `stage_track` to publish pending scale, clone, and ground snap edits to a separate directory. Staging preserves the active document's dirty state. **Save changes** rejects the entire save while those edits are pending, including any other resources that would otherwise be saved in place.
 
+On a generated circuit with both a pending route update and pending object transforms, one staged snapshot includes both. While the route update is pending, the save error directs you to stage the regenerated circuit. Undoing just the route update still leaves any pending object transforms subject to the staging requirement.
+
+### Batch several edits atomically
+
+Call `batch_edit` with the current `document_id`, `expected_revision`, and 1–256 ordered `operations`. Each operation has a `tool` and an `arguments` object that omits the common target fields. The allowlist is closed:
+
+| `tool` | `arguments` |
+| --- | --- |
+| `move_camera` | `camera_id`, `position` |
+| `move_object` | `object_id`, `position` |
+| `rotate_object` | `object_id`, `rotation_degrees` |
+| `delete_object` | `object_id` |
+| `replace_collision_edges` | `replacements`, shaped like the `replace_collision_edges` argument |
+| `create_collision_edges` | `edges`, shaped like the `create_collision_edges` argument |
+| `delete_collision_edges` | `ids`, shaped like the `delete_collision_edges` argument |
+| `assign_surfaces` | `sections` and `primitives`, shaped like the `assign_surfaces` arguments |
+
+The envelope is validated before the document is touched. Steps then run in order against an isolated working copy, so later steps see earlier moves, rotations, deletions, linked-group effects, edge changes and surface assignments. Nested batches, file operations, imports, texture uploads, history traversal, and explicit selection changes are outside the allowlist. One envelope accepts at most 65,535 edge edits (replacements, additions, and deletions combined) and 65,535 surface assignments in total.
+
+An effective batch becomes one compound Undo entry and adds one revision. A failed step publishes nothing: the response keeps the revision, selection, dirty state and both history stacks, and the error carries the zero-based `index`, `tool` and a structured `cause`. For a successful batch, the envelope reports `changed: false` only if all editable state returns to its initial value, including both the EDG bytes and the edge selection. The revision and both history stacks then stay unchanged. A change to edge selection alone still commits with `changed: true`. The result contains `document_id`, the published `revision`, `changed`, and `steps` in input order. Each step repeats its `index`, `tool` and `changed` flag plus its effect: `position`, `object`, `affected_ids` or `surfaces`. A step can report `changed: true` for a change to the working copy even when the envelope reports `changed: false`. Use the envelope flag to tell whether the batch committed.
+
+Edge IDs within a batch refer to the working copy at each step. An append allocates IDs at the end and a deletion immediately compacts the remaining IDs. A step's `affected_ids` describe that step, so use a fresh `list_collision_edges` after the batch to identify edges in the published document. If an edge edit depends on inspecting the compacted list mid-sequence, use separate calls so you can list again after the deletion.
+
+For example, this request moves the selected camera, moves and rotates one placement, changes one edge material, and assigns one route surface:
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 0,
+  "operations": [
+    {
+      "tool": "move_camera",
+      "arguments": {"camera_id": 0, "position": [10.0, 2.0, -15.0]}
+    },
+    {
+      "tool": "move_object",
+      "arguments": {"object_id": 0, "position": [20.0, 0.0, 20.0]}
+    },
+    {
+      "tool": "rotate_object",
+      "arguments": {"object_id": 0, "rotation_degrees": [0.0, 45.0, 0.0]}
+    },
+    {
+      "tool": "replace_collision_edges",
+      "arguments": {"replacements": [{"id": 0, "material": 32}]}
+    },
+    {
+      "tool": "assign_surfaces",
+      "arguments": {
+        "sections": [
+          {"first_section": 1, "end_section": 2, "surface_type": 5}
+        ]
+      }
+    }
+  ]
+}
+```
+
 ### Read track geometry
 
 Call `get_track_geometry` with the current `document_id`, `expected_revision`, a `section`, a zero-based `offset`, and a `limit` from 1 to 256. The call is read-only: it leaves the revision, history, selection, and dirty state unchanged. Read `get_editor_context` first, and fetch every page again after the revision changes.
@@ -467,6 +525,56 @@ Call `get_viewport_screenshot` to receive one inline `image/png` block and struc
 
 The endpoint queues one capture at a time and returns `editor_busy` when another capture is queued or the previous frame is still pending. A capture waits for the next drawn frame with a five-second deadline, so a client that disconnects or cancels before the frame arrives leaves no queued capture behind; a call whose frame misses the deadline returns `timeout`. If the renderer is unavailable, a drag is active, the narrow-window inspector is open, or a panel or dialog covers the viewport, the tool returns `capture_unavailable` without an image. A client can request again after the condition clears.
 
+### Preview an asset
+
+Call `get_asset_preview` with the active `document_id` and `expected_revision` and choose exactly one target. It returns one inline `image/png` block plus structured metadata. The optional `max_dimension` bounds the longest returned side from 1 to 2048 pixels and defaults to 512. The tool does not change the viewport, selection, document, history, or files.
+
+Request a library model with the tag from `list_track_assets`.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 3,
+  "kind": "model",
+  "asset_tag": 1213419078,
+  "max_dimension": 512
+}
+```
+
+The model is rendered alone in a square neutral framebuffer from a fixed three-quarter view with the current material texture bindings and replacements. No other placements, selection accents, panels, or viewport overlays appear. The model metadata adds `kind: "model"`, `asset_tag`, `name`, and `fourcc`.
+
+Request a texture with the exact name from `list_object_textures`.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 3,
+  "kind": "texture",
+  "texture_name": "<fsh-entry-name>",
+  "max_dimension": 512
+}
+```
+
+The image contains the effective pixels for that revision: a pending replacement, or the restored pixels after Undo. Alpha and aspect ratio are preserved and smaller textures are not enlarged. `width` and `height` describe the returned PNG. `original_width` and `original_height` describe the size loaded with the track, `replaced` reports whether a replacement is active, and the metadata also includes `kind: "texture"` and `texture_name`.
+
+A target or frame that becomes stale before the reply returns `conflict` without an image. The following codes identify the other failures.
+
+| Code | Meaning |
+| --- | --- |
+| `no_document` | No track is open. |
+| `invalid_target_kind` | `kind` is not `model` or `texture`. |
+| `mismatched_target_kind` | The request combines a kind with the field of the other kind. With one target field per kind, this is the specification's ambiguous-target case, for example `kind: "model"` with `texture_name`. |
+| `missing_target` | The field required by the kind is absent or the texture name is blank. |
+| `unknown_asset` | The tag is not a drawable library asset at the active revision. |
+| `unknown_texture` | The name is not an effective replaceable texture at the active revision. |
+| `mesh_undrawable` | The library tag resolves but the loaded mesh has no triangles to frame. |
+| `invalid_max_dimension` | `max_dimension` is outside 1 to 2048. |
+| `preview_failed` | The isolated frame or effective pixels could not be encoded. |
+| `preview_unavailable` | The editor renderer is unavailable, stopped framing the model, or a preview was interrupted because `The track is changing` or `The editor is closing`. |
+| `editor_busy` | Another asset preview is already queued. |
+| `timeout` | The editor did not frame the model within five seconds. |
+| `cancelled` | The client cancelled before the model was framed. |
+
 ### Import large GLB models
 
 Call `inspect_object_import_path` and `import_object_path` with the current `document_id`, `expected_revision` and a local `glb_path`. The loopback server reads that path with the permissions of the editor process. Inspection leaves the revision and history intact. It returns the preview fields, `max_glb_bytes`, and `split_plan` with the budget reasons, group bounds, counts, material slots, and texture usage. An invalid path response includes `glb_path` and `max_glb_bytes`. Both tools accept optional `texture_bindings` by slot and `split.max_groups` from 1 to 1024. A value of 1 requires the model to fit in a single asset. The original Base64 tools still accept GLBs up to 8 MiB.
@@ -570,6 +678,71 @@ Start the original v3.5 executable with NFS5 Enhanced from its isolated installa
 $env:NFS5_GAME_PATH = "<isolated-game-data>"
 $env:NFS5_SAVE_DIR = "<temporary-saves>"
 & "<OpenUnleashed.exe>" test_oval --opponents 2
+```
+
+### Update an open circuit through MCP
+
+Call `update_circuit` with the active generated circuit's `document_id` (string) and `expected_revision` (non-negative integer) from `get_editor_context`. Send one complete ordered route in game-space metres (Y up): `centerline` (array of `[x, y, z]`) with `width` (8–24 metres), or `road_edges` (array of `[[left_x, left_y, left_z], [right_x, right_y, right_z]]`). Use the same point order and closing convention as for creation. The track ID, registration and `use_imported_road` setting carry forward from the open circuit.
+
+The optional gameplay fields from the table above go directly in the tool arguments. Omit a field to retain its current value. For `start_position`, `direction`, `forward_line`, `backward_line` and `barriers`, explicit `null` clears the override and restores the default. For `surfaces`, `left_barrier_gaps` and `right_barrier_gaps`, `null` behaves like omission; send `[]` to clear the assignments. If the slice count changes, supply a replacement or `[]` for each nonempty surface or barrier-gap list. Retained starts and authored lines are checked against the new road; replace or clear an incompatible override in the same call.
+
+A stale document ID or revision returns `conflict`. The editor checks both again after detached preparation, so even an equivalent request conflicts if another edit landed during preparation. Refresh the context and review the current edits before retrying. An equivalent route and gameplay return `changed: false` at the same revision, with history intact. A change advances the revision once and creates one Undo entry; Undo and Redo switch the complete route and its dependencies together.
+
+Failed preflight returns `isError: true` and a `structuredContent` object with `code`, `message` and location fields where available. It leaves the document, history and packages intact. For example:
+
+| Code | What to check |
+| --- | --- |
+| `invalid_circuit_marker` | Open a generated circuit with its route marker. The message names the marker path. |
+| `invalid_circuit_route` | Use one route form; the message describes the invalid shape, such as a folded bend. |
+| `circuit_indexed_surface`, `circuit_indexed_barrier_gap` | A range still refers to the previous slice count. The `section` identifies its start; replace or clear the affected list. |
+| `invalid_racing_line`, `off_road_start` | Supply one racing-line point per new slice within the new road corridor or clear the authored line. For an off-road start, move it onto the road or clear it. Look for `point_index` or `position`. |
+| `circuit_edge_override` | Restore the generated EDG if it is missing or directly edited. When a record differs, `edge_id` can identify it. Use route barrier settings to carry the intended change. |
+| `circuit_mesh_override`, `circuit_primitive_surface_override` | Restore the generated road geometry or express a primitive surface edit as a route section assignment. Look for `article_id` and, when available, `primitive_id`. |
+| `circuit_visual_road` | The visual road could not be read or prepared, or no GLB visual road is imported and placed. Import and place a GLB visual road if one is missing. |
+| `circuit_visual_coverage` | Placed GLB road geometry does not cover the replacement ribbon. Align the visual road or revise the proposed ribbon. |
+| `circuit_article_id_conflict` | Shrinking would remove generated articles and shift an authored `article_id`. Widening appends extra generated articles after authored articles without shifting their IDs. |
+
+`update_circuit` edits the active document only. Map bytes are replaced with the generator's fixed map content during staging; the map bytes are not derived from the route shape. Save is disabled while a route update is pending, and direct save callers get `Stage the regenerated circuit to save its changes`. Use **Stage track…** or `stage_track` with the resulting revision and a separate staging directory to build and validate the updated package; the source package stays intact.
+
+#### Example: Widen the test oval
+
+Open a newly generated `test_oval` from the PowerShell example above. At revision `0`, call `update_circuit` with the following arguments, replacing `<document_id>` with the active ID and the whole `<centerline from route.json>` string with the original XYZ array:
+
+```json
+{
+  "document_id": "<document_id>",
+  "expected_revision": 0,
+  "centerline": "<centerline from route.json>",
+  "width": 18
+}
+```
+
+The tool returns this `structuredContent` (with the active document ID):
+
+```json
+{
+  "document_id": "<document_id>",
+  "track_id": "test_oval",
+  "revision": 1,
+  "changed": true,
+  "slice_count": 106,
+  "direction": "forward",
+  "use_imported_road": false
+}
+```
+
+Resend the same route with `expected_revision: 1`. The result is:
+
+```json
+{
+  "document_id": "<document_id>",
+  "track_id": "test_oval",
+  "revision": 1,
+  "changed": false,
+  "slice_count": 106,
+  "direction": "forward",
+  "use_imported_road": false
+}
 ```
 
 ### Export a Track Loader package
@@ -684,10 +857,86 @@ Choose **Stage track…** and select a folder outside the active installation. T
 
 ### Edit and probe gameplay through MCP
 
-- `list_collision_edges` returns the document ID, revision, and existing EDG records. Submit `replacements` to `replace_collision_edges` with the current `document_id` and `expected_revision`. Each replacement has an `id` and optional `endpoints` and `material`. An invalid record rejects the whole batch with its `edge_id`. One Undo restores the batch.
 - `get_surface_map` returns section and source article/primitive IDs with their surface types. `assign_surfaces` accepts `sections` using the route range format and `primitives` containing `article_id`, `primitive_id`, and `surface_type`. On installed tracks use primitive IDs. Each valid change has one Undo step.
 - `set_circuit_start` accepts `position`, `direction`, or both on a generated circuit. `set_racing_line` takes `direction` and optional `points` in route slice order. Omitting the points restores the derived line. Bad positions or points include `position` or `point_index` in the error.
 - Supply the current `document_id` and `expected_revision` on each edit and use **Stage track…** or `stage_track` to export the edited gameplay. A stale revision returns `conflict`.
+
+#### Add, delete, or replace collision edges
+
+Call `list_collision_edges` with `{}` to read `document_id`, `revision`, and the ordered EDG `edges`. IDs are dense, zero-based indices scoped to that document and revision. Deleting records compacts the survivors in order, so a number can identify a different edge after deletion. The selection follows a surviving selected edge to its compacted ID. Deleting the selected edge clears the selection; it never retargets to another edge. Always discard the old IDs and call `list_collision_edges` again after deletion. Identify the intended edge in the fresh list and use its `id` with the list's `document_id` and `revision` (as `expected_revision`). Updating the revision while reusing a cached ID can edit the wrong edge.
+
+| Tool | Argument in addition to `document_id` and `expected_revision` |
+| --- | --- |
+| `create_collision_edges` | `edges`: records with `endpoints` (two ordered game-space XYZ points) and `material` |
+| `delete_collision_edges` | `ids`: unique IDs from the current revision; at least one usable wall must remain |
+| `replace_collision_edges` | `replacements`: records with `id` and optional `endpoints` and `material` |
+
+Creation appends to an existing EDG in input order. Use finite endpoints with a nondegenerate XZ direction and an extent of at most 100 units on each of X and Z. Supported materials are `16` (Metal), `32` (Wood), `48` (Snow), `64` (Ice), `80` (Earth), and `96` (Rock). The topology tools accept nonempty arrays of up to 65,535 entries, and creation cannot raise the EDG above 65,535 records. Each standalone create, delete, or replace call that changes the document is one Undo step. The result's `count` is the number of records after the edit. For create, `affected_ids` lists the new IDs at the returned revision; for delete, it lists the removed IDs in the **pre-delete** numbering.
+
+An invalid record rejects the entire edit. On a document with EDG data, an empty `edges` or `ids` array returns `invalid_edge` with `edge_id: 0` as a placeholder because there is no offending record. A document without EDG data returns `invalid_gameplay_edit`.
+
+The following Streamable HTTP example assumes a starting revision of `0` and uses a synthetic EDG with three walls at X = 0, 1, and 2. Each request block is the `arguments` object for the named `tools/call`; responses show `result.structuredContent`. When adapting the example, use the initial list's `document_id` and `revision` for the first edit. Use the actual revision returned by each edit as `expected_revision` for the next edit, and refresh the list after deletion to get the IDs at that revision. Choose coordinates and IDs that match your document's walls.
+
+1. Append two walls with `create_collision_edges`:
+
+   ```json
+   {
+     "document_id": "<document-id>",
+     "expected_revision": 0,
+     "edges": [
+       {"endpoints": [[10, 0, 0], [10, 0, 5]], "material": 32},
+       {"endpoints": [[11, 0, 0], [11, 0, 5]], "material": 48}
+     ]
+   }
+   ```
+
+   ```json
+   {"revision": 1, "changed": true, "affected_ids": [3, 4], "count": 5}
+   ```
+
+2. At revision 1, `list_collision_edges` with `{}` shows the original wall at X = 0 as ID `0` and the new wall at X = 11 as ID `4`. Remove both with `delete_collision_edges`:
+
+   ```json
+   {"document_id": "<document-id>", "expected_revision": 1, "ids": [0, 4]}
+   ```
+
+   ```json
+   {"revision": 2, "changed": true, "affected_ids": [0, 4], "count": 3}
+   ```
+
+3. Call `list_collision_edges` again with `{}`. The wall at X = 10 was ID `3` and is now ID `2`. This response excerpt shows the fields used to identify the survivors:
+
+   ```json
+   {
+     "document_id": "<document-id>",
+     "revision": 2,
+     "edges": [
+       {"id": 0, "endpoints": [[1, 0, 0], [1, 0, 5]], "material": 32},
+       {"id": 1, "endpoints": [[2, 0, 0], [2, 0, 5]], "material": 48},
+       {"id": 2, "endpoints": [[10, 0, 0], [10, 0, 5]], "material": 32}
+     ]
+   }
+   ```
+
+4. Call `probe_collision` with `{"position": [10, 0, 2.5]}`. At the same `document_id` and `revision`, a probe's `edge.edge_id` matches the list's `id`, and the material agrees. Compare the document ID and revision on both reads before matching an edge. A filtered record can appear in the list without being available to the probe. The response excerpt for the nearest wall is:
+
+   ```json
+   {
+     "document_id": "<document-id>",
+     "revision": 2,
+     "probes": [{"edge": {"edge_id": 2, "material": 32}}]
+   }
+   ```
+
+5. To remove the wall at X = 2, use ID `1` and revision `2` from the fresh list. Its old ID `2` now refers to the wall at X = 10.
+
+   ```json
+   {"document_id": "<document-id>", "expected_revision": 2, "ids": [1]}
+   ```
+
+   ```json
+   {"revision": 3, "changed": true, "affected_ids": [1], "count": 2}
+   ```
 
 #### Read a racing line
 

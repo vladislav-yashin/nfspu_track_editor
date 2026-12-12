@@ -1,21 +1,25 @@
 use crate::{
+    asset_preview::{
+        AssetPreviewError, AssetPreviewSnapshot, PreviewSnapshot, PreviewTargetRequest,
+    },
     circuit::{self, Circuit},
     circuit_gameplay::{
-        Direction, EffectiveRacingLine, GameplayError, PrimitiveSurfaceAssignment,
-        RacingLineSource, SurfaceAssignment,
+        Barriers, Direction, EffectiveRacingLine, Gameplay, GameplayError,
+        PrimitiveSurfaceAssignment, RacingLineSource, SectionRange, SurfaceAssignment,
     },
-    collision_edges::{self, EdgeEditError, EdgeReplacement, EffectiveEdge},
+    collision_edges::{self, EdgeAddition, EdgeEditError, EdgeReplacement, EffectiveEdge},
     collision_probe::CarBox,
     document::{
         Document, EditConflict, HistoryAction, HistoryResult, InvalidObjectEdit, MissingObject,
         MoveRequest, ObjectEdit, Position, SnapError,
+        circuit_update::{CircuitUpdateGameplay, IndexedReplacements},
     },
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     objects::ScaleError,
     textures::MAX_PNG_BYTES,
     track_geometry::{self, SliceAvailability, SliceSource, TrackSnapshot},
     viewport::{
-        CaptureFailure, CapturedFrame,
+        CaptureFailure, CapturedFrame, IsolatedPreviewFailure,
         mcp_image::{ImageResponse, PngImage, RgbaView, resolve_max_dimension},
     },
 };
@@ -54,10 +58,13 @@ pub type SharedDocument = Arc<Mutex<Option<Document>>>;
 type PendingUi = Arc<Mutex<Option<UiCommand>>>;
 type PendingHistory = Arc<Mutex<Option<HistoryCommand>>>;
 type PendingViewport = Arc<Mutex<Option<ViewportRequest>>>;
+type PendingAssetPreview = Arc<Mutex<Option<AssetPreviewCommand>>>;
 pub(crate) type HistoryCancellation = Arc<dyn Fn() -> bool + Send + Sync>;
 
 const DEFAULT_VIEWPORT_MAX_DIMENSION: u32 = 1280;
+const DEFAULT_ASSET_PREVIEW_MAX_DIMENSION: u32 = 512;
 const VIEWPORT_DEADLINE: Duration = Duration::from_secs(5);
+const ASSET_PREVIEW_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The projection cached for one document revision. The cache keeps exactly
 /// one slot, so reading many pages of the same revision projects the effective
@@ -330,6 +337,82 @@ pub(crate) fn viewport_request_for_test(
     )
 }
 
+pub(crate) struct AssetPreviewCommand {
+    snapshot: AssetPreviewSnapshot,
+    max_dimension: u32,
+    result: tokio::sync::oneshot::Sender<Result<CapturedFrame, IsolatedPreviewFailure>>,
+    cancelled: HistoryCancellation,
+    identity: Arc<()>,
+}
+
+pub(crate) struct BoundAssetPreview {
+    snapshot: AssetPreviewSnapshot,
+    max_dimension: u32,
+    result: tokio::sync::oneshot::Sender<Result<CapturedFrame, IsolatedPreviewFailure>>,
+}
+
+impl AssetPreviewCommand {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        (self.cancelled)() || self.result.is_closed()
+    }
+
+    pub(crate) fn bind(self, document: &SharedDocument) -> Option<BoundAssetPreview> {
+        if self.is_cancelled() {
+            return None;
+        }
+        let active = document.lock().expect("editor state");
+        let Some(active) = active.as_ref() else {
+            let _ = self.result.send(Err(IsolatedPreviewFailure::Unavailable(
+                "Open a track before previewing a model".to_owned(),
+            )));
+            return None;
+        };
+        if self.snapshot.check_current(active).is_err() {
+            let _ = self.result.send(Err(IsolatedPreviewFailure::Stale));
+            return None;
+        }
+        Some(BoundAssetPreview {
+            snapshot: self.snapshot,
+            max_dimension: self.max_dimension,
+            result: self.result,
+        })
+    }
+
+    pub(crate) fn fail_unavailable(self, message: impl Into<String>) {
+        let _ = self
+            .result
+            .send(Err(IsolatedPreviewFailure::Unavailable(message.into())));
+    }
+
+    pub(crate) fn fail_busy(self, message: impl Into<String>) {
+        let _ = self
+            .result
+            .send(Err(IsolatedPreviewFailure::Busy(message.into())));
+    }
+}
+
+impl BoundAssetPreview {
+    pub(crate) fn snapshot(&self) -> &AssetPreviewSnapshot {
+        &self.snapshot
+    }
+
+    pub(crate) fn max_dimension(&self) -> u32 {
+        self.max_dimension
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.result.is_closed()
+    }
+
+    pub(crate) fn deliver_frame(self, frame: CapturedFrame) {
+        let _ = self.result.send(Ok(frame));
+    }
+
+    pub(crate) fn deliver_failure(self, failure: IsolatedPreviewFailure) {
+        let _ = self.result.send(Err(failure));
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn ui_command_for_test(
     kind: UiCommandKind,
@@ -463,6 +546,151 @@ fn capture_failure_result(failure: CaptureFailure) -> CallToolResult {
     }
 }
 
+fn asset_preview_error(error: &AssetPreviewError) -> CallToolResult {
+    CallToolResult::structured_error(error.to_json())
+}
+
+fn preview_error(code: &str, message: impl Into<String>) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": code,
+        "message": message.into(),
+    }))
+}
+
+fn asset_preview_is_current(snapshot: &AssetPreviewSnapshot, document: &SharedDocument) -> bool {
+    let active = document.lock().expect("editor state");
+    active
+        .as_ref()
+        .is_some_and(|document| snapshot.check_current(document).is_ok())
+}
+
+fn image_response(image: PngImage, snapshot: &AssetPreviewSnapshot) -> CallToolResult {
+    let mut response = ImageResponse::new(
+        image,
+        snapshot.document_id.clone(),
+        Some(snapshot.track_id.clone()),
+        snapshot.revision,
+    );
+    response.details = snapshot.details();
+    response.into_call_tool_result()
+}
+
+fn complete_texture_preview(
+    snapshot: AssetPreviewSnapshot,
+    max_dimension: u32,
+    document: &SharedDocument,
+) -> CallToolResult {
+    let PreviewSnapshot::Texture(texture) = &snapshot.target else {
+        return preview_error("preview_failed", "The resolved target is not a texture");
+    };
+    let image = match texture.png(max_dimension) {
+        Ok(image) => image,
+        Err(error) => return preview_error("preview_failed", format!("{error:#}")),
+    };
+    if !asset_preview_is_current(&snapshot, document) {
+        return asset_preview_error(&AssetPreviewError::Conflict);
+    }
+    image_response(image, &snapshot)
+}
+
+fn complete_model_preview(
+    snapshot: AssetPreviewSnapshot,
+    frame: CapturedFrame,
+    max_dimension: u32,
+    document: &SharedDocument,
+) -> CallToolResult {
+    let image = RgbaView::new(frame.width, frame.height, &frame.pixels, frame.row_order)
+        .and_then(|view| PngImage::encode(view, max_dimension));
+    let image = match image {
+        Ok(image) => image,
+        Err(error) => return preview_error("preview_failed", format!("{error:#}")),
+    };
+    if !asset_preview_is_current(&snapshot, document) {
+        return asset_preview_error(&AssetPreviewError::Conflict);
+    }
+    image_response(image, &snapshot)
+}
+
+fn asset_preview_failure_result(asset_tag: u32, failure: IsolatedPreviewFailure) -> CallToolResult {
+    match failure {
+        IsolatedPreviewFailure::Stale => asset_preview_error(&AssetPreviewError::Conflict),
+        IsolatedPreviewFailure::Busy(message) => preview_error("editor_busy", message),
+        IsolatedPreviewFailure::Undrawable => {
+            asset_preview_error(&AssetPreviewError::MeshUndrawable(asset_tag))
+        }
+        IsolatedPreviewFailure::Unavailable(message) => {
+            preview_error("preview_unavailable", message)
+        }
+    }
+}
+
+async fn dispatch_asset_preview(
+    pending: PendingAssetPreview,
+    ui: egui::Context,
+    document: SharedDocument,
+    snapshot: AssetPreviewSnapshot,
+    request: AssetPreviewCommand,
+    receive: tokio::sync::oneshot::Receiver<Result<CapturedFrame, IsolatedPreviewFailure>>,
+    cancelled: impl std::future::Future<Output = ()>,
+) -> CallToolResult {
+    let identity = request.identity.clone();
+    let max_dimension = request.max_dimension;
+    let asset_tag = snapshot.asset_tag().unwrap_or_default();
+    {
+        let mut queued = pending.lock().expect("editor state");
+        if queued
+            .as_ref()
+            .is_some_and(AssetPreviewCommand::is_cancelled)
+        {
+            *queued = None;
+        }
+        if queued.is_some() {
+            return preview_error(
+                "editor_busy",
+                "Another asset preview is queued. Wait for it to finish before retrying.",
+            );
+        }
+        *queued = Some(request);
+    }
+    ui.request_repaint();
+    let received = tokio::select! {
+        received = tokio::time::timeout(ASSET_PREVIEW_DEADLINE, receive) => Some(received),
+        _ = cancelled => None,
+    };
+    {
+        let mut queued = pending.lock().expect("editor state");
+        if queued
+            .as_ref()
+            .is_some_and(|queued| Arc::ptr_eq(&queued.identity, &identity))
+        {
+            *queued = None;
+        }
+    }
+    let received = match received {
+        None => {
+            return preview_error(
+                "cancelled",
+                "The asset preview was cancelled before the editor framed the model",
+            );
+        }
+        Some(Err(_)) => {
+            return preview_error(
+                "timeout",
+                "The editor did not frame the model within five seconds",
+            );
+        }
+        Some(Ok(received)) => received,
+    };
+    match received {
+        Ok(Ok(frame)) => complete_model_preview(snapshot, frame, max_dimension, &document),
+        Ok(Err(failure)) => asset_preview_failure_result(asset_tag, failure),
+        Err(error) => preview_error(
+            "preview_unavailable",
+            format!("Editor stopped framing the model: {error}"),
+        ),
+    }
+}
+
 async fn dispatch_history(
     pending: PendingHistory,
     ui: egui::Context,
@@ -591,6 +819,7 @@ struct EditorTools {
     pending_ui: PendingUi,
     pending_history: PendingHistory,
     pending_viewport: PendingViewport,
+    pending_asset_preview: PendingAssetPreview,
     geometry_cache: GeometrySnapshotCache,
     ui: egui::Context,
     tool_router: ToolRouter<Self>,
@@ -606,6 +835,48 @@ struct GenerateCircuitRequest {
     #[serde(default)]
     registration_targets: Vec<crate::circuit_registration::Target>,
 }
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct UpdateCircuitRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// Full ordered centerline in game-space metres. Supply width with it.
+    #[serde(default)]
+    centerline: Vec<Position>,
+    width: Option<f32>,
+    /// Full ordered left/right edge pairs, instead of centerline and width.
+    #[serde(default)]
+    road_edges: Vec<[Position; 2]>,
+    surfaces: Option<Vec<SurfaceAssignment>>,
+    #[serde(default, deserialize_with = "present")]
+    start_position: Option<Option<Position>>,
+    #[serde(default, deserialize_with = "present")]
+    direction: Option<Option<Direction>>,
+    #[serde(default, deserialize_with = "present")]
+    forward_line: Option<Option<Vec<Position>>>,
+    #[serde(default, deserialize_with = "present")]
+    backward_line: Option<Option<Vec<Position>>>,
+    #[serde(default, deserialize_with = "present")]
+    barriers: Option<Option<Barriers>>,
+    left_barrier_gaps: Option<Vec<SectionRange>>,
+    right_barrier_gaps: Option<Vec<SectionRange>>,
+}
+
+/// Omission preserves an authored value; explicit null restores its default.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+#[cfg(test)]
+type CircuitPreparationHook = (String, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+static CIRCUIT_PREPARED: Mutex<Option<CircuitPreparationHook>> = Mutex::new(None);
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
@@ -644,6 +915,21 @@ struct ViewportScreenshotRequest {
     /// Optional revision to check together with document_id.
     expected_revision: Option<u64>,
     /// Longest side of the returned PNG in pixels. Defaults to 1280.
+    max_dimension: Option<u32>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct AssetPreviewRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// `model` or `texture`.
+    kind: String,
+    /// Library asset tag for `kind=model`, from list_track_assets.
+    asset_tag: Option<u32>,
+    /// Exact replaceable texture name for `kind=texture`, from list_object_textures.
+    texture_name: Option<String>,
+    /// Longest side of the returned PNG in pixels. Defaults to 512.
     max_dimension: Option<u32>,
 }
 
@@ -729,6 +1015,24 @@ struct ReplaceEdgesRequest {
     #[serde(flatten)]
     target: GameplayTarget,
     replacements: Vec<EdgeReplacement>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct CreateEdgesRequest {
+    #[serde(flatten)]
+    target: GameplayTarget,
+    /// Ordered records to append. Each receives the next dense ID for this revision.
+    edges: Vec<EdgeAddition>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct DeleteEdgesRequest {
+    #[serde(flatten)]
+    target: GameplayTarget,
+    /// Unique dense IDs from list_collision_edges at expected_revision.
+    ids: Vec<usize>,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -899,6 +1203,133 @@ struct ImportObjectPathRequest {
     model: InspectObjectImportPathRequest,
 }
 
+/// Largest number of ordered operations accepted in one batch envelope.
+const MAX_BATCH_OPERATIONS: usize = 256;
+/// Aggregate EDG replacement, addition and deletion budget, matching the
+/// 16-bit record limit.
+const MAX_BATCH_EDGE_EDITS: usize = 65_535;
+/// Aggregate surface assignment budget, matching the 16-bit primitive limit.
+const MAX_BATCH_SURFACE_ASSIGNMENTS: usize = 65_535;
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct BatchEditRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// Ordered operations, from 1 to 256.
+    #[serde(default)]
+    operations: Vec<BatchOperationRequest>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct BatchOperationRequest {
+    /// One of: move_camera, move_object, rotate_object, delete_object,
+    /// replace_collision_edges, create_collision_edges,
+    /// delete_collision_edges, assign_surfaces.
+    tool: String,
+    /// Tool arguments without `document_id` and `expected_revision`.
+    #[serde(default = "empty_arguments")]
+    arguments: Value,
+}
+
+fn empty_arguments() -> Value {
+    json!({})
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchCameraMove {
+    camera_id: usize,
+    position: Position,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchObjectMove {
+    object_id: usize,
+    position: Position,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchObjectRotate {
+    object_id: usize,
+    rotation_degrees: Position,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchObjectDelete {
+    object_id: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchEdgeReplacements {
+    replacements: Vec<EdgeReplacement>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchEdgeAdditions {
+    edges: Vec<EdgeAddition>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchEdgeDeletions {
+    ids: Vec<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchSurfaceAssignments {
+    #[serde(default)]
+    sections: Vec<SurfaceAssignment>,
+    #[serde(default)]
+    primitives: Vec<PrimitiveSurfaceAssignment>,
+}
+
+/// Closed tagged union of the operations a batch envelope may contain. The
+/// common document ID and revision are supplied by the envelope instead.
+enum BatchOperation {
+    MoveCamera(BatchCameraMove),
+    MoveObject(BatchObjectMove),
+    RotateObject(BatchObjectRotate),
+    DeleteObject(BatchObjectDelete),
+    ReplaceCollisionEdges(BatchEdgeReplacements),
+    CreateCollisionEdges(BatchEdgeAdditions),
+    DeleteCollisionEdges(BatchEdgeDeletions),
+    AssignSurfaces(BatchSurfaceAssignments),
+}
+
+impl BatchOperation {
+    fn tool(&self) -> &'static str {
+        match self {
+            Self::MoveCamera(_) => "move_camera",
+            Self::MoveObject(_) => "move_object",
+            Self::RotateObject(_) => "rotate_object",
+            Self::DeleteObject(_) => "delete_object",
+            Self::ReplaceCollisionEdges(_) => "replace_collision_edges",
+            Self::CreateCollisionEdges(_) => "create_collision_edges",
+            Self::DeleteCollisionEdges(_) => "delete_collision_edges",
+            Self::AssignSurfaces(_) => "assign_surfaces",
+        }
+    }
+}
+
+const BATCH_TOOLS: [&str; 8] = [
+    "move_camera",
+    "move_object",
+    "rotate_object",
+    "delete_object",
+    "replace_collision_edges",
+    "create_collision_edges",
+    "delete_collision_edges",
+    "assign_surfaces",
+];
+
 const MAX_BASE64_GLB: usize = MAX_GLB_BYTES.div_ceil(3) * 4;
 const MAX_MCP_BODY: usize = MAX_BASE64_GLB + 64 * 1024;
 
@@ -964,6 +1395,150 @@ fn gameplay_error(error: anyhow::Error, code: &str) -> CallToolResult {
         }));
     }
     texture_error(error, code)
+}
+
+fn batch_error(message: impl Into<String>) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": "invalid_batch",
+        "message": message.into(),
+    }))
+}
+
+fn batch_error_at(index: usize, tool: &str, message: impl Into<String>) -> CallToolResult {
+    CallToolResult::structured_error(json!({
+        "code": "invalid_batch",
+        "message": message.into(),
+        "index": index,
+        "tool": tool,
+    }))
+}
+
+fn batch_error_cause(error: &anyhow::Error) -> Value {
+    if let Some(error) = error.downcast_ref::<GameplayError>() {
+        return json!(error);
+    }
+    if let Some(error) = error.downcast_ref::<EdgeEditError>() {
+        return json!({
+            "code": "invalid_edge",
+            "edge_id": error.edge_id,
+            "message": error.message,
+        });
+    }
+    json!({
+        "code": if error.is::<EditConflict>() { "conflict" } else { "invalid_batch" },
+        "message": format!("{error:#}"),
+    })
+}
+
+fn batch_step_error(index: usize, tool: &str, error: anyhow::Error) -> CallToolResult {
+    let cause = batch_error_cause(&error);
+    let code = cause["code"].as_str().unwrap_or("invalid_batch").to_owned();
+    CallToolResult::structured_error(json!({
+        "code": code,
+        "message": format!("Operation {index} ({tool}) failed: {error:#}"),
+        "index": index,
+        "tool": tool,
+        "cause": cause,
+    }))
+}
+
+fn parse_batch_arguments<T>(arguments: &Value) -> std::result::Result<T, serde_json::Error>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    T::deserialize(arguments)
+}
+
+fn parse_batch_operations(
+    operations: Vec<BatchOperationRequest>,
+) -> std::result::Result<Vec<BatchOperation>, CallToolResult> {
+    if !(1..=MAX_BATCH_OPERATIONS).contains(&operations.len()) {
+        return Err(batch_error(format!(
+            "A batch needs 1 to {MAX_BATCH_OPERATIONS} operations; received {}",
+            operations.len()
+        )));
+    }
+    let mut parsed = Vec::with_capacity(operations.len());
+    let mut edge_edits = 0usize;
+    let mut surface_assignments = 0usize;
+    for (index, request) in operations.into_iter().enumerate() {
+        let tool = request.tool;
+        let arguments = request.arguments;
+        let invalid_arguments = |error: serde_json::Error| {
+            batch_error_at(index, &tool, format!("Invalid arguments: {error}"))
+        };
+        let operation = match tool.as_str() {
+            "move_camera" => BatchOperation::MoveCamera(
+                parse_batch_arguments(&arguments).map_err(invalid_arguments)?,
+            ),
+            "move_object" => BatchOperation::MoveObject(
+                parse_batch_arguments(&arguments).map_err(invalid_arguments)?,
+            ),
+            "rotate_object" => BatchOperation::RotateObject(
+                parse_batch_arguments(&arguments).map_err(invalid_arguments)?,
+            ),
+            "delete_object" => BatchOperation::DeleteObject(
+                parse_batch_arguments(&arguments).map_err(invalid_arguments)?,
+            ),
+            "replace_collision_edges" => BatchOperation::ReplaceCollisionEdges(
+                parse_batch_arguments(&arguments).map_err(invalid_arguments)?,
+            ),
+            "create_collision_edges" => BatchOperation::CreateCollisionEdges(
+                parse_batch_arguments(&arguments).map_err(invalid_arguments)?,
+            ),
+            "delete_collision_edges" => BatchOperation::DeleteCollisionEdges(
+                parse_batch_arguments(&arguments).map_err(invalid_arguments)?,
+            ),
+            "assign_surfaces" => BatchOperation::AssignSurfaces(
+                parse_batch_arguments(&arguments).map_err(invalid_arguments)?,
+            ),
+            _ => {
+                return Err(batch_error_at(
+                    index,
+                    &tool,
+                    format!(
+                        "Unsupported tool. Allowed tools: {}.",
+                        BATCH_TOOLS.join(", ")
+                    ),
+                ));
+            }
+        };
+        match &operation {
+            BatchOperation::ReplaceCollisionEdges(replacements) => {
+                edge_edits = edge_edits.saturating_add(replacements.replacements.len());
+            }
+            BatchOperation::CreateCollisionEdges(additions) => {
+                edge_edits = edge_edits.saturating_add(additions.edges.len());
+            }
+            BatchOperation::DeleteCollisionEdges(deletions) => {
+                edge_edits = edge_edits.saturating_add(deletions.ids.len());
+            }
+            BatchOperation::AssignSurfaces(surfaces) => {
+                surface_assignments = surface_assignments
+                    .saturating_add(surfaces.sections.len())
+                    .saturating_add(surfaces.primitives.len());
+                if surface_assignments > MAX_BATCH_SURFACE_ASSIGNMENTS {
+                    return Err(batch_error_at(
+                        index,
+                        operation.tool(),
+                        format!(
+                            "At most {MAX_BATCH_SURFACE_ASSIGNMENTS} surface assignments are accepted across one batch"
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+        if edge_edits > MAX_BATCH_EDGE_EDITS {
+            return Err(batch_error_at(
+                index,
+                operation.tool(),
+                format!("At most {MAX_BATCH_EDGE_EDITS} edge edits are accepted across one batch"),
+            ));
+        }
+        parsed.push(operation);
+    }
+    Ok(parsed)
 }
 
 fn parse_direction(direction: &str, position: Option<Position>) -> Result<Direction> {
@@ -1407,12 +1982,17 @@ fn apply_object_edit_to(
     edit: ObjectEdit,
 ) -> (CallToolResult, bool) {
     let mut document = document.lock().expect("editor state");
-    let result = (|| {
+    let result = (|| -> Result<serde_json::Value> {
         let document = document.as_mut().ok_or(EditConflict)?;
         document.check_revision(&target.document_id, target.expected_revision)?;
-        document
-            .edit_object(target.object_id, edit)
-            .map(|result| json!(result))
+        let mut working = document.working_state();
+        let step = working.edit_object(target.object_id, edit)?;
+        working.finish().commit(document);
+        Ok(json!({
+            "revision": document.revision(),
+            "object": step.object,
+            "changed": step.changed,
+        }))
     })();
     match result {
         Ok(result) => (CallToolResult::structured(result), true),
@@ -1505,6 +2085,96 @@ impl EditorTools {
         match result {
             Ok(result) => CallToolResult::structured(result),
             Err(error) => gameplay_error(error, "invalid_circuit"),
+        }
+    }
+
+    #[tool(
+        description = "Replace the active generated circuit's route in game-space metres as one undoable edit. Omitted gameplay fields retain authored settings. Does not stage or publish files."
+    )]
+    async fn update_circuit(
+        &self,
+        context: RequestContext<rmcp::RoleServer>,
+        Parameters(request): Parameters<UpdateCircuitRequest>,
+    ) -> CallToolResult {
+        let shared = self.document.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let snapshot = {
+                let active = shared.lock().expect("editor state");
+                let document = active.as_ref().ok_or(EditConflict)?;
+                document.check_revision(&request.document_id, request.expected_revision)?;
+                document.detached_edit_snapshot()
+            };
+            let route = Circuit {
+                id: String::new(),
+                centerline: request.centerline,
+                width: request.width,
+                road_edges: request.road_edges,
+                use_imported_road: false,
+                gameplay: Gameplay::default(),
+            };
+            let prepared =
+                snapshot.prepare_circuit_replacement(route, |current| CircuitUpdateGameplay {
+                    indexed: IndexedReplacements {
+                        surfaces: request.surfaces.is_some(),
+                        left_barrier_gaps: request.left_barrier_gaps.is_some(),
+                        right_barrier_gaps: request.right_barrier_gaps.is_some(),
+                    },
+                    effective: Gameplay {
+                        surfaces: request.surfaces.unwrap_or_else(|| current.surfaces.clone()),
+                        start_position: request.start_position.unwrap_or(current.start_position),
+                        direction: request.direction.unwrap_or(current.direction),
+                        forward_line: request
+                            .forward_line
+                            .unwrap_or_else(|| current.forward_line.clone()),
+                        backward_line: request
+                            .backward_line
+                            .unwrap_or_else(|| current.backward_line.clone()),
+                        barriers: request.barriers.unwrap_or(current.barriers),
+                        left_barrier_gaps: request
+                            .left_barrier_gaps
+                            .unwrap_or_else(|| current.left_barrier_gaps.clone()),
+                        right_barrier_gaps: request
+                            .right_barrier_gaps
+                            .unwrap_or_else(|| current.right_barrier_gaps.clone()),
+                    },
+                });
+            #[cfg(test)]
+            {
+                let hook = {
+                    let mut hook = CIRCUIT_PREPARED.lock().unwrap();
+                    if hook
+                        .as_ref()
+                        .is_some_and(|(id, _)| id == &request.document_id)
+                    {
+                        hook.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((_, hook)) = hook {
+                    hook();
+                }
+            }
+            let mut active = shared.lock().expect("editor state");
+            let document = active.as_mut().ok_or(EditConflict)?;
+            document.check_revision(&request.document_id, request.expected_revision)?;
+            ensure!(
+                !context.ct.is_cancelled(),
+                GameplayError::new("cancelled", "Circuit update was cancelled")
+            );
+            document.commit_circuit_replacement(prepared?)
+        })
+        .await
+        .context("Circuit update worker stopped")
+        .and_then(|result| result);
+        match result {
+            Ok(result) => {
+                if result.changed {
+                    self.ui.request_repaint();
+                }
+                CallToolResult::structured(json!(result))
+            }
+            Err(error) => gameplay_error(error, "invalid_circuit_update"),
         }
     }
 
@@ -1803,8 +2473,42 @@ impl EditorTools {
         Parameters(request): Parameters<ReplaceEdgesRequest>,
     ) -> CallToolResult {
         self.edit_gameplay(request.target, |document| {
-            let ids = document.replace_edges(&request.replacements)?;
+            let mut working = document.working_state();
+            let ids = working.replace_edges(&request.replacements)?;
+            working.finish().commit(document);
             Ok(json!({ "revision": document.revision(), "changed": !ids.is_empty(), "affected_ids": ids }))
+        })
+    }
+
+    #[tool(
+        description = "Append ordered EDG collision walls from finite endpoints and a supported material. New IDs are valid for this revision; one undo step removes the batch."
+    )]
+    fn create_collision_edges(
+        &self,
+        Parameters(request): Parameters<CreateEdgesRequest>,
+    ) -> CallToolResult {
+        self.edit_gameplay(request.target, |document| {
+            let ids = document.add_edges(&request.edges)?;
+            let count = document.edges.as_ref().map_or(0, |edges| edges.len());
+            Ok(
+                json!({ "revision": document.revision(), "changed": true, "affected_ids": ids, "count": count }),
+            )
+        })
+    }
+
+    #[tool(
+        description = "Delete existing EDG collision walls by unique IDs from the current revision. Survivors compact in order; one undo step restores the records and selection."
+    )]
+    fn delete_collision_edges(
+        &self,
+        Parameters(request): Parameters<DeleteEdgesRequest>,
+    ) -> CallToolResult {
+        self.edit_gameplay(request.target, |document| {
+            let ids = document.delete_edges(&request.ids)?;
+            let count = document.edges.as_ref().map_or(0, |edges| edges.len());
+            Ok(
+                json!({ "revision": document.revision(), "changed": true, "affected_ids": ids, "count": count }),
+            )
         })
     }
 
@@ -1825,8 +2529,10 @@ impl EditorTools {
         Parameters(request): Parameters<AssignSurfacesRequest>,
     ) -> CallToolResult {
         self.edit_gameplay(request.target, |document| {
+            let mut working = document.working_state();
             let (changed, surfaces) =
-                document.assign_surfaces(&request.sections, &request.primitives)?;
+                working.assign_surfaces(&request.sections, &request.primitives)?;
+            working.finish().commit(document);
             Ok(json!({ "revision": document.revision(), "changed": changed, "surfaces": surfaces }))
         })
     }
@@ -1933,6 +2639,64 @@ impl EditorTools {
             ViewportRequest {
                 document_id: request.document_id,
                 expected_revision: request.expected_revision,
+                max_dimension,
+                result,
+                cancelled: Arc::new(move || token.is_cancelled()),
+                identity: Arc::new(()),
+            },
+            receive,
+            context.ct.cancelled(),
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Return one inline PNG of an isolated library model or a named texture's effective pixels with alpha preserved. Requires the active document ID and revision. max_dimension defaults to 512 and allows 1-2048. Does not change the viewport, selection, document, history, or files."
+    )]
+    async fn get_asset_preview(
+        &self,
+        context: RequestContext<rmcp::RoleServer>,
+        Parameters(request): Parameters<AssetPreviewRequest>,
+    ) -> CallToolResult {
+        let max_dimension =
+            match resolve_max_dimension(request.max_dimension, DEFAULT_ASSET_PREVIEW_MAX_DIMENSION)
+            {
+                Ok(max_dimension) => max_dimension,
+                Err(error) => return preview_error("invalid_max_dimension", format!("{error:#}")),
+            };
+        let target = PreviewTargetRequest {
+            kind: request.kind,
+            asset_tag: request.asset_tag,
+            texture_name: request.texture_name,
+        };
+        let snapshot = {
+            let active = self.document.lock().expect("editor state");
+            let Some(document) = active.as_ref() else {
+                return asset_preview_error(&AssetPreviewError::NoDocument);
+            };
+            match AssetPreviewSnapshot::resolve(
+                document,
+                &request.document_id,
+                request.expected_revision,
+                &target,
+            ) {
+                Ok(snapshot) => snapshot,
+                Err(error) => return asset_preview_error(&error),
+            }
+        };
+        if matches!(&snapshot.target, PreviewSnapshot::Texture(_)) {
+            return complete_texture_preview(snapshot, max_dimension, &self.document);
+        }
+        let completion = snapshot.clone();
+        let (result, receive) = tokio::sync::oneshot::channel();
+        let token = context.ct.clone();
+        dispatch_asset_preview(
+            self.pending_asset_preview.clone(),
+            self.ui.clone(),
+            self.document.clone(),
+            completion,
+            AssetPreviewCommand {
+                snapshot,
                 max_dimension,
                 result,
                 cancelled: Arc::new(move || token.is_cancelled()),
@@ -2427,6 +3191,125 @@ impl EditorTools {
             Err(error) => object_transform_error(error, "cannot_snap"),
         }
     }
+
+    #[tool(
+        description = "Apply 1–256 ordered camera, object, edge, and surface edits as one revision-checked undoable change. Each operation has a tool and arguments without the common document ID and revision."
+    )]
+    fn batch_edit(&self, Parameters(request): Parameters<BatchEditRequest>) -> CallToolResult {
+        let mut active = self.document.lock().expect("editor state");
+        let Some(document) = active.as_mut() else {
+            return texture_error(EditConflict.into(), "invalid_batch");
+        };
+        if let Err(error) = document.check_revision(&request.document_id, request.expected_revision)
+        {
+            return texture_error(error, "invalid_batch");
+        }
+        let operations = match parse_batch_operations(request.operations) {
+            Ok(operations) => operations,
+            Err(error) => return error,
+        };
+
+        let mut working = document.working_state();
+        let mut steps = Vec::with_capacity(operations.len());
+        let mut required_cameras = Vec::new();
+        for (index, operation) in operations.iter().enumerate() {
+            let tool = operation.tool();
+            let result: Result<Value> = match operation {
+                BatchOperation::MoveCamera(arguments) => {
+                    required_cameras.push((index, arguments.camera_id));
+                    working
+                        .move_camera(arguments.camera_id, arguments.position)
+                        .map(|step| json!({ "changed": step.changed, "position": step.position }))
+                }
+                BatchOperation::MoveObject(arguments) => working
+                    .edit_object(arguments.object_id, ObjectEdit::Move(arguments.position))
+                    .map(|step| json!({ "changed": step.changed, "object": step.object })),
+                BatchOperation::RotateObject(arguments) => working
+                    .edit_object(
+                        arguments.object_id,
+                        ObjectEdit::Rotate(arguments.rotation_degrees),
+                    )
+                    .map(|step| json!({ "changed": step.changed, "object": step.object })),
+                BatchOperation::DeleteObject(arguments) => working
+                    .edit_object(arguments.object_id, ObjectEdit::Delete)
+                    .map(|step| json!({ "changed": step.changed, "object": step.object })),
+                BatchOperation::ReplaceCollisionEdges(arguments) => working
+                    .replace_edges(&arguments.replacements)
+                    .map(|affected_ids| {
+                        json!({
+                            "changed": !affected_ids.is_empty(),
+                            "affected_ids": affected_ids,
+                        })
+                    }),
+                BatchOperation::CreateCollisionEdges(arguments) => {
+                    working.add_edges(&arguments.edges).map(|affected_ids| {
+                        json!({
+                            "changed": true,
+                            "affected_ids": affected_ids,
+                        })
+                    })
+                }
+                BatchOperation::DeleteCollisionEdges(arguments) => {
+                    working.delete_edges(&arguments.ids).map(|affected_ids| {
+                        json!({
+                            "changed": true,
+                            "affected_ids": affected_ids,
+                        })
+                    })
+                }
+                BatchOperation::AssignSurfaces(arguments) => working
+                    .assign_surfaces(&arguments.sections, &arguments.primitives)
+                    .map(|(changed, surfaces)| json!({ "changed": changed, "surfaces": surfaces })),
+            };
+            let mut step = match result {
+                Ok(step) => step,
+                Err(error) => return batch_step_error(index, tool, error),
+            };
+            let fields = step
+                .as_object_mut()
+                .expect("batch step results are JSON objects");
+            fields.insert("index".into(), json!(index));
+            fields.insert("tool".into(), json!(tool));
+            steps.push(step);
+        }
+
+        // Working-state step revisions are the starting revision because only
+        // Document::commit bumps it. Derive the published revision from the
+        // real document, and cancel a batch whose net effect is zero.
+        let changed = working.differs_from(document);
+        if !changed {
+            return CallToolResult::structured(json!({
+                "document_id": Document::context(Some(document)).document_id,
+                "revision": document.revision(),
+                "changed": false,
+                "steps": steps,
+            }));
+        }
+
+        // These rechecks are defense-in-depth, not live race handling: the
+        // handler holds the document mutex from the revision check through
+        // commit, so the target and selected cameras cannot change between
+        // preparation and publication. Keep them if the lock scope narrows.
+        if let Err(error) = document.check_revision(&request.document_id, request.expected_revision)
+        {
+            return texture_error(error, "invalid_batch");
+        }
+        for &(index, camera_id) in &required_cameras {
+            if document.selected != Some(camera_id) {
+                return batch_step_error(index, "move_camera", EditConflict.into());
+            }
+        }
+
+        working.finish().commit(document);
+        let result = json!({
+            "document_id": Document::context(Some(document)).document_id,
+            "revision": document.revision(),
+            "changed": true,
+            "steps": steps,
+        });
+        self.ui.request_repaint();
+        CallToolResult::structured(result)
+    }
 }
 
 #[tool_handler(router = self.tool_router)]
@@ -2445,6 +3328,7 @@ pub struct Endpoint {
     pending_ui: PendingUi,
     pending_history: PendingHistory,
     pending_viewport: PendingViewport,
+    pending_asset_preview: PendingAssetPreview,
 }
 
 impl Endpoint {
@@ -2469,10 +3353,12 @@ impl Endpoint {
         let pending_ui: PendingUi = Default::default();
         let pending_history: PendingHistory = Default::default();
         let pending_viewport: PendingViewport = Default::default();
+        let pending_asset_preview: PendingAssetPreview = Default::default();
         let geometry_cache: GeometrySnapshotCache = Default::default();
         let requests = pending_ui.clone();
         let history = pending_history.clone();
         let viewport = pending_viewport.clone();
+        let asset_preview = pending_asset_preview.clone();
         let service = StreamableHttpService::new(
             move || {
                 Ok(EditorTools {
@@ -2480,6 +3366,7 @@ impl Endpoint {
                     pending_ui: requests.clone(),
                     pending_history: history.clone(),
                     pending_viewport: viewport.clone(),
+                    pending_asset_preview: asset_preview.clone(),
                     geometry_cache: geometry_cache.clone(),
                     ui: ui.clone(),
                     tool_router: EditorTools::tool_router(),
@@ -2507,6 +3394,7 @@ impl Endpoint {
             pending_ui,
             pending_history,
             pending_viewport,
+            pending_asset_preview,
         })
     }
 
@@ -2553,6 +3441,21 @@ impl Endpoint {
     #[cfg(test)]
     pub(crate) fn has_pending_viewport(&self) -> bool {
         self.pending_viewport
+            .lock()
+            .expect("editor state")
+            .is_some()
+    }
+
+    pub(crate) fn take_asset_preview_request(&self) -> Option<AssetPreviewCommand> {
+        self.pending_asset_preview
+            .lock()
+            .expect("editor state")
+            .take()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending_asset_preview(&self) -> bool {
+        self.pending_asset_preview
             .lock()
             .expect("editor state")
             .is_some()
@@ -2847,6 +3750,609 @@ mod tests {
             document.edges.as_ref().unwrap().serialize().unwrap(),
             expected
         );
+    }
+
+    fn topology_document(root: &std::path::Path) -> Document {
+        use crate::collision_edges::CollisionEdges;
+        use std::fs;
+
+        let mut document = geometry_document_named(root, "topology_probe");
+        let track_dir = root.join("GameData/Track");
+        fs::write(
+            track_dir.join("topology_probe.crp"),
+            crate::document::tests::minimal_crp(),
+        )
+        .unwrap();
+        let texture = crate::textures::test_support::archive();
+        fs::write(track_dir.join("topology_probe.fsh"), &texture).unwrap();
+        fs::write(track_dir.join("topology_probe.env"), &texture).unwrap();
+        fs::write(track_dir.join("topology_probe.map"), b"").unwrap();
+
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for (tag, x) in [(0x10u32, 0.0f32), (0x20, 1.0), (0x30, 2.0)] {
+            edg.extend(tag.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, 0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        document
+    }
+
+    #[test]
+    fn collision_topology_tools_are_discoverable() {
+        let endpoint = Endpoint::start(Default::default(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tools = call(2, "tools/list", json!({}));
+        for (name, collection) in [
+            ("create_collision_edges", "edges"),
+            ("delete_collision_edges", "ids"),
+        ] {
+            let tool = tools["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is not discoverable"));
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name}");
+            for property in ["document_id", "expected_revision", collection] {
+                assert!(
+                    schema["properties"][property].is_object(),
+                    "{name}.{property}"
+                );
+            }
+            let required = schema["required"].as_array().unwrap();
+            for field in ["document_id", "expected_revision", collection] {
+                assert!(
+                    required.iter().any(|value| value == field),
+                    "{name}.{field}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn collision_topology_create_and_delete_are_atomic_over_mcp() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = topology_document(root.path());
+        document.selected_edge = Some(2);
+        let original = document.edges.as_ref().unwrap().serialize().unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]["structuredContent"]
+                .clone()
+        };
+        let list = tool(2, "list_collision_edges", json!({}));
+        assert_eq!(list["revision"], 0);
+        assert_eq!(list["edges"].as_array().unwrap().len(), 3);
+        let document_id = list["document_id"].clone();
+        let request = |revision: u64| json!({"document_id": document_id.clone(), "expected_revision": revision});
+
+        let probe = tool(3, "probe_collision", json!({"position": [2.0, 0.0, 2.5]}));
+        assert_eq!(probe["revision"], 0);
+        assert_eq!(probe["probes"][0]["edge"]["edge_id"], 2);
+        assert_eq!(probe["probes"][0]["edge"]["material"], 48);
+
+        let mut create = request(0);
+        create["edges"] = json!([
+            {"endpoints": [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]], "material": 32},
+            {"endpoints": [[11.0, 0.0, 0.0], [11.0, 0.0, 5.0]], "material": 48},
+        ]);
+        let created = tool(4, "create_collision_edges", create.clone());
+        assert_eq!(
+            created,
+            json!({"revision": 1, "changed": true, "affected_ids": [3, 4], "count": 5})
+        );
+        {
+            let active = shared.lock().unwrap();
+            assert_eq!(active.as_ref().unwrap().history_lengths(), (1, 0));
+        }
+        let list_after_create = tool(5, "list_collision_edges", json!({}));
+        assert_eq!(list_after_create["revision"], 1);
+        assert_eq!(
+            list_after_create["edges"][3]["endpoints"][0],
+            json!([10.0, 0.0, 0.0])
+        );
+        assert_eq!(list_after_create["edges"][3]["material"], 32);
+        assert_eq!(list_after_create["edges"][4]["material"], 48);
+
+        let probe = tool(6, "probe_collision", json!({"position": [10.0, 0.0, 2.5]}));
+        assert_eq!(probe["probes"][0]["edge"]["edge_id"], 3);
+        assert_eq!(probe["probes"][0]["edge"]["material"], 32);
+
+        let conflict = tool(7, "create_collision_edges", create);
+        assert_eq!(conflict["code"], "conflict");
+
+        let mut delete = request(1);
+        delete["ids"] = json!([0, 4]);
+        let deleted = tool(8, "delete_collision_edges", delete);
+        assert_eq!(
+            deleted,
+            json!({"revision": 2, "changed": true, "affected_ids": [0, 4], "count": 3})
+        );
+        let after_delete = {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.selected_edge, Some(1));
+            assert_eq!(document.history_lengths(), (2, 0));
+            document.edges.as_ref().unwrap().serialize().unwrap()
+        };
+
+        // Dense IDs belong to one revision: list again before the next edit.
+        let list_after_delete = tool(9, "list_collision_edges", json!({}));
+        assert_eq!(list_after_delete["revision"], 2);
+        assert_eq!(list_after_delete["document_id"], document_id);
+        let survivors = list_after_delete["edges"].as_array().unwrap();
+        assert_eq!(survivors.len(), 3);
+        for (id, (x, material)) in [(1.0, 32), (2.0, 48), (10.0, 32)].into_iter().enumerate() {
+            assert_eq!(survivors[id]["id"], id);
+            assert_eq!(
+                survivors[id]["endpoints"],
+                json!([[x, 0.0, 0.0], [x, 0.0, 5.0]])
+            );
+            assert_eq!(survivors[id]["material"], material);
+        }
+
+        // Probes resolve the same compacted IDs the fresh list exposes.
+        let probe = tool(10, "probe_collision", json!({"position": [10.0, 0.0, 2.5]}));
+        assert_eq!(probe["document_id"], list_after_delete["document_id"]);
+        assert_eq!(probe["revision"], list_after_delete["revision"]);
+        assert_eq!(probe["probes"][0]["edge"]["edge_id"], survivors[2]["id"]);
+        assert_eq!(
+            probe["probes"][0]["edge"]["material"],
+            survivors[2]["material"]
+        );
+        let probe = tool(11, "probe_collision", json!({"position": [1.0, 0.0, 2.5]}));
+        assert_eq!(probe["probes"][0]["edge"]["edge_id"], 0);
+        assert_eq!(probe["probes"][0]["edge"]["material"], 32);
+
+        let mut stale = request(2);
+        stale["ids"] = json!([4]);
+        let stale = tool(12, "delete_collision_edges", stale);
+        assert_eq!(stale["code"], "invalid_edge");
+        assert_eq!(stale["edge_id"], 4);
+        let mut stale_revision = request(1);
+        stale_revision["ids"] = json!([0]);
+        assert_eq!(
+            tool(13, "delete_collision_edges", stale_revision)["code"],
+            "conflict"
+        );
+        assert_eq!(
+            tool(14, "list_collision_edges", json!({})),
+            list_after_delete
+        );
+
+        let wall_at_x2 = survivors
+            .iter()
+            .find(|edge| edge["endpoints"][0][0] == 2.0)
+            .unwrap();
+        let deleted = tool(
+            15,
+            "delete_collision_edges",
+            json!({
+                "document_id": list_after_delete["document_id"],
+                "expected_revision": list_after_delete["revision"],
+                "ids": [wall_at_x2["id"]],
+            }),
+        );
+        assert_eq!(
+            deleted,
+            json!({"revision": 3, "changed": true, "affected_ids": [1], "count": 2})
+        );
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.selected_edge, None);
+        assert_eq!(document.history_lengths(), (3, 0));
+        let final_bytes = document.edges.as_ref().unwrap().serialize().unwrap();
+        document.undo();
+        assert_eq!(document.revision(), 4);
+        assert_eq!(document.selected_edge, Some(1));
+        assert_eq!(document.history_lengths(), (2, 1));
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            after_delete
+        );
+        document.redo();
+        assert_eq!(document.revision(), 5);
+        assert_eq!(document.selected_edge, None);
+        assert_eq!(document.history_lengths(), (3, 0));
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            final_bytes
+        );
+
+        document.undo();
+        document.undo();
+        document.undo();
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            original
+        );
+        assert_eq!(document.selected_edge, Some(2));
+        assert!(!document.has_edge_changes());
+    }
+
+    #[test]
+    fn collision_topology_rejects_invalid_inputs_without_side_effects_over_mcp() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = topology_document(root.path());
+        document.selected_edge = Some(1);
+        let original = document.edges.as_ref().unwrap().serialize().unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]["structuredContent"]
+                .clone()
+        };
+        let list = tool(2, "list_collision_edges", json!({}));
+        let document_id = list["document_id"].clone();
+        let request = |revision: u64| json!({"document_id": document_id.clone(), "expected_revision": revision});
+
+        let mut empty = request(0);
+        empty["edges"] = json!([]);
+        let error = tool(3, "create_collision_edges", empty);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 0);
+
+        let mut empty = request(0);
+        empty["ids"] = json!([]);
+        let error = tool(14, "delete_collision_edges", empty);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 0);
+
+        let mut mixed = request(0);
+        mixed["edges"] = json!([
+            {"endpoints": [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]], "material": 32},
+            {"endpoints": [[11.0, 0.0, 0.0], [11.0, 0.0, 0.0]], "material": 48},
+        ]);
+        let error = tool(4, "create_collision_edges", mixed);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 4);
+        assert!(error["message"].as_str().unwrap().contains("too close"));
+
+        let mut extent = request(0);
+        extent["edges"] =
+            json!([{"endpoints": [[0.0, 0.0, 0.0], [101.0, 0.0, 0.0]], "material": 16}]);
+        let error = tool(5, "create_collision_edges", extent);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 3);
+        assert!(error["message"].as_str().unwrap().contains("extent"));
+
+        let mut material = request(0);
+        material["edges"] =
+            json!([{"endpoints": [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]], "material": 112}]);
+        let error = tool(6, "create_collision_edges", material);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 3);
+
+        let mut stale = request(0);
+        stale["ids"] = json!([0, 99]);
+        let error = tool(7, "delete_collision_edges", stale);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 99);
+
+        let mut duplicate = request(0);
+        duplicate["ids"] = json!([0, 0]);
+        let error = tool(8, "delete_collision_edges", duplicate);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 0);
+        assert!(error["message"].as_str().unwrap().contains("Duplicate"));
+
+        let mut last = request(0);
+        last["ids"] = json!([0, 1, 2]);
+        let error = tool(9, "delete_collision_edges", last);
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["edge_id"], 0);
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("last usable collision edge")
+        );
+
+        let mut stale_revision = request(9);
+        stale_revision["edges"] =
+            json!([{"endpoints": [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]], "material": 32}]);
+        assert_eq!(
+            tool(10, "create_collision_edges", stale_revision)["code"],
+            "conflict"
+        );
+
+        assert_eq!(tool(11, "list_collision_edges", json!({})), list);
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.revision(), 0);
+            assert_eq!(document.history_lengths(), (0, 0));
+            assert_eq!(document.selected_edge, Some(1));
+            assert_eq!(
+                document.edges.as_ref().unwrap().serialize().unwrap(),
+                original
+            );
+        }
+
+        shared.lock().unwrap().as_mut().unwrap().edges = None;
+        let mut missing = request(0);
+        missing["edges"] =
+            json!([{"endpoints": [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]], "material": 32}]);
+        let error = tool(12, "create_collision_edges", missing);
+        assert_eq!(error["code"], "invalid_gameplay_edit");
+        assert!(error["message"].as_str().unwrap().contains("no EDG"));
+        let mut missing = request(0);
+        missing["ids"] = json!([0]);
+        let error = tool(13, "delete_collision_edges", missing);
+        assert_eq!(error["code"], "invalid_gameplay_edit");
+        assert!(error["message"].as_str().unwrap().contains("no EDG"));
+        let active = shared.lock().unwrap();
+        assert_eq!(active.as_ref().unwrap().revision(), 0);
+    }
+
+    #[test]
+    fn batch_collision_topology_commits_one_compound_edit_over_mcp() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = topology_document(root.path());
+        document.selected_edge = Some(2);
+        let original = document.edges.as_ref().unwrap().serialize().unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let response = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": [
+                    {
+                        "tool": "create_collision_edges",
+                        "arguments": {"edges": [
+                            {"endpoints": [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]], "material": 32}
+                        ]}
+                    },
+                    {
+                        "tool": "replace_collision_edges",
+                        "arguments": {"replacements": [{"id": 0, "material": 64}]}
+                    },
+                    {
+                        "tool": "delete_collision_edges",
+                        "arguments": {"ids": [2]}
+                    }
+                ]
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let result = &response["structuredContent"];
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["changed"], true);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["tool"], "create_collision_edges");
+        assert_eq!(steps[0]["affected_ids"], json!([3]));
+        assert_eq!(steps[1]["tool"], "replace_collision_edges");
+        assert_eq!(steps[1]["affected_ids"], json!([0]));
+        assert_eq!(steps[2]["tool"], "delete_collision_edges");
+        assert_eq!(steps[2]["affected_ids"], json!([2]));
+
+        let mut expected = 29087u32.to_le_bytes().to_vec();
+        expected.extend(0x40u32.to_le_bytes());
+        expected.extend(crate::crp_export::floats([0.0, 0.0, 0.0, 0.0, 0.0, 5.0]));
+        expected.extend(0x20u32.to_le_bytes());
+        expected.extend(crate::crp_export::floats([1.0, 0.0, 0.0, 1.0, 0.0, 5.0]));
+        expected.extend(0x20u32.to_le_bytes());
+        expected.extend(crate::crp_export::floats([10.0, 0.0, 0.0, 10.0, 0.0, 5.0]));
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(3));
+        assert_eq!(document.selected_edge, None);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            expected
+        );
+        document.undo();
+        assert_eq!(document.revision(), 2);
+        assert_eq!(document.selected_edge, Some(2));
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            original
+        );
+        document.redo();
+        assert_eq!(document.revision(), 3);
+        assert_eq!(document.selected_edge, None);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            expected
+        );
+        drop(active);
+
+        let list = tool(4, "list_collision_edges", json!({}));
+        let failed = tool(
+            5,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 3,
+                "operations": [
+                    {
+                        "tool": "create_collision_edges",
+                        "arguments": {"edges": [
+                            {"endpoints": [[20.0, 0.0, 0.0], [20.0, 0.0, 5.0]], "material": 16}
+                        ]}
+                    },
+                    {
+                        "tool": "delete_collision_edges",
+                        "arguments": {"ids": [99]}
+                    }
+                ]
+            }),
+        );
+        assert_eq!(failed["isError"], true, "{failed:#}");
+        let error = &failed["structuredContent"];
+        assert_eq!(error["index"], 1);
+        assert_eq!(error["tool"], "delete_collision_edges");
+        assert_eq!(error["code"], "invalid_edge");
+        assert_eq!(error["cause"]["edge_id"], 99);
+        assert_eq!(tool(6, "list_collision_edges", json!({})), list);
+
+        let operations: Vec<Value> = (0..2)
+            .map(|_| {
+                json!({
+                    "tool": "delete_collision_edges",
+                    "arguments": {"ids": (0..40_000).collect::<Vec<usize>>()},
+                })
+            })
+            .collect();
+        let over_budget = tool(
+            7,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 3,
+                "operations": operations,
+            }),
+        );
+        let error = &over_budget["structuredContent"];
+        assert_eq!(error["code"], "invalid_batch");
+        assert_eq!(error["index"], 1);
+        assert!(
+            error["message"].as_str().unwrap().contains("65535"),
+            "{over_budget:#}"
+        );
+
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.revision(), 3);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.selected_edge, None);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn batch_publication_guard_keeps_a_selection_only_topology_change() {
+        use crate::collision_edges::CollisionEdges;
+
+        // Both operations cancel in the effective EDG bytes, but the delete
+        // clears the selected edge. The batch envelope must publish that
+        // selection-only effect as one compound history entry.
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for (tag, x) in [(0x10u32, 0.0f32), (0x20, 1.0), (0x30, 2.0)] {
+            edg.extend(tag.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        let original = edg.clone();
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        document.selected_edge = Some(2);
+        let survivor = document.edges.as_ref().unwrap().get(2).unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(1, "get_editor_context", json!({}))["structuredContent"].clone();
+        let response = tool(
+            2,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": [
+                    {
+                        "tool": "delete_collision_edges",
+                        "arguments": {"ids": [2]}
+                    },
+                    {
+                        "tool": "create_collision_edges",
+                        "arguments": {"edges": [
+                            {
+                                "endpoints": [survivor.p1, survivor.p2],
+                                "material": survivor.tag as u8
+                            }
+                        ]}
+                    }
+                ]
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let result = &response["structuredContent"];
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["changed"], true);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps[0]["tool"], "delete_collision_edges");
+        assert_eq!(steps[0]["changed"], true);
+        assert_eq!(steps[1]["tool"], "create_collision_edges");
+        assert_eq!(steps[1]["affected_ids"], json!([2]));
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            original
+        );
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(2));
+        assert_eq!(document.selected_edge, None);
+        // The appended record is owned, but the effective EDG bytes are
+        // identical, so the document is neither dirty nor staging an edge edit.
+        assert!(!document.has_edge_changes());
+        assert!(!document.has_unsaved_changes());
+
+        document.undo();
+        assert_eq!(document.selected_edge, Some(2));
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            original
+        );
+        assert!(!document.has_edge_changes());
+        assert!(!document.has_unsaved_changes());
+        document.redo();
+        assert_eq!(document.selected_edge, None);
+        assert!(!document.has_edge_changes());
+        assert!(!document.has_unsaved_changes());
+
+        // Genuine field edits still mark the EDG and the document dirty.
+        document
+            .replace_edges(&[crate::collision_edges::EdgeReplacement {
+                id: 0,
+                endpoints: None,
+                material: Some(0x40),
+            }])
+            .unwrap();
+        assert!(document.has_edge_changes());
+        assert!(document.has_unsaved_changes());
+        document.undo();
+        assert!(!document.has_edge_changes());
+        assert!(!document.has_unsaved_changes());
     }
 
     #[test]
@@ -3201,6 +4707,7 @@ mod tests {
             pending_ui: Default::default(),
             pending_history: Default::default(),
             pending_viewport: Default::default(),
+            pending_asset_preview: Default::default(),
             geometry_cache: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
@@ -3333,6 +4840,1654 @@ mod tests {
         assert!(!objects.is_empty());
         document.load_objects(objects, None, geometry);
         document
+    }
+
+    fn batch_document(root: &std::path::Path) -> Document {
+        let mut document = geometry_document_named(root, "test_oval");
+        document.select(0);
+        let mut edg = 29087_u32.to_le_bytes().to_vec();
+        for x in [0.0_f32, 1.0, 2.0] {
+            edg.extend(0x4000_0010_u32.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.edges = Some(crate::collision_edges::CollisionEdges::parse(edg).unwrap());
+        document
+    }
+
+    #[test]
+    fn readme_batch_edit_example_commits_one_history_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let document = batch_document(root.path());
+        let camera_before = document.selected_camera().unwrap().position;
+        let object_before = document.object(0).unwrap().transform;
+        let edge_before = document.edges.as_ref().unwrap().serialize().unwrap();
+        let surfaces_before = serde_json::to_value(document.surface_map().unwrap()).unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        // This request is the example from the README.
+        let response = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": [
+                    {
+                        "tool": "move_camera",
+                        "arguments": {"camera_id": 0, "position": [10.0, 2.0, -15.0]}
+                    },
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [20.0, 0.0, 20.0]}
+                    },
+                    {
+                        "tool": "rotate_object",
+                        "arguments": {"object_id": 0, "rotation_degrees": [0.0, 45.0, 0.0]}
+                    },
+                    {
+                        "tool": "replace_collision_edges",
+                        "arguments": {"replacements": [{"id": 0, "material": 32}]}
+                    },
+                    {
+                        "tool": "assign_surfaces",
+                        "arguments": {
+                            "sections": [
+                                {"first_section": 1, "end_section": 2, "surface_type": 5}
+                            ]
+                        }
+                    }
+                ]
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let result = &response["structuredContent"];
+        assert_eq!(result["document_id"], context["document_id"]);
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["changed"], true);
+        let steps = result["steps"].as_array().unwrap();
+        let tools = [
+            "move_camera",
+            "move_object",
+            "rotate_object",
+            "replace_collision_edges",
+            "assign_surfaces",
+        ];
+        assert_eq!(steps.len(), tools.len());
+        for (index, step) in steps.iter().enumerate() {
+            assert_eq!(step["index"], json!(index));
+            assert_eq!(step["tool"], tools[index]);
+            assert_eq!(step["changed"], true);
+            assert!(step.get("revision").is_none(), "{step:#}");
+        }
+        assert_eq!(steps[0]["position"], json!([10.0, 2.0, -15.0]));
+        assert_eq!(steps[1]["object"]["position"], json!([20.0, 0.0, 20.0]));
+        assert_eq!(
+            steps[2]["object"]["rotation_degrees"],
+            json!([0.0, 45.0, 0.0])
+        );
+        assert_eq!(steps[3]["affected_ids"], json!([0]));
+        assert!(
+            steps[4]["surfaces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["section"] == 1 && entry["surface_type"] == 5),
+            "{:#}",
+            steps[4]
+        );
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(5));
+        document.undo();
+        assert_eq!(document.history_lengths(), (0, 1));
+        assert_eq!(document.selected_camera().unwrap().position, camera_before);
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            edge_before
+        );
+        assert_eq!(
+            serde_json::to_value(document.surface_map().unwrap()).unwrap(),
+            surfaces_before
+        );
+    }
+
+    #[test]
+    fn batch_edit_cancels_net_zero_without_history() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = batch_document(root.path());
+        let camera_before = document.selected_camera().unwrap().position;
+        let object_before = document.object(0).unwrap().transform;
+        let edge_before = document.edges.as_ref().unwrap().serialize().unwrap();
+        let original_surface = document
+            .surface_map()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.section == Some(1))
+            .unwrap()
+            .surface_type;
+        let changed_surface = if original_surface == 5 { 6 } else { 5 };
+        let surfaces_before = serde_json::to_value(document.surface_map().unwrap()).unwrap();
+        document.select(0);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let response = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": [
+                    {
+                        "tool": "move_camera",
+                        "arguments": {"camera_id": 0, "position": [10.0, 2.0, -15.0]}
+                    },
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [20.0, 0.0, 20.0]}
+                    },
+                    {
+                        "tool": "rotate_object",
+                        "arguments": {"object_id": 0, "rotation_degrees": [0.0, 45.0, 0.0]}
+                    },
+                    {
+                        "tool": "replace_collision_edges",
+                        "arguments": {"replacements": [{"id": 0, "material": 32}]}
+                    },
+                    {
+                        "tool": "assign_surfaces",
+                        "arguments": {
+                            "sections": [
+                                {"first_section": 1, "end_section": 2, "surface_type": changed_surface}
+                            ]
+                        }
+                    },
+                    {
+                        "tool": "move_camera",
+                        "arguments": {"camera_id": 0, "position": camera_before}
+                    },
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": object_before.position}
+                    },
+                    {
+                        "tool": "rotate_object",
+                        "arguments": {
+                            "object_id": 0,
+                            "rotation_degrees": object_before.rotation_degrees
+                        }
+                    },
+                    {
+                        "tool": "replace_collision_edges",
+                        "arguments": {"replacements": [{"id": 0, "material": 16}]}
+                    },
+                    {
+                        "tool": "assign_surfaces",
+                        "arguments": {
+                            "sections": [
+                                {"first_section": 1, "end_section": 2, "surface_type": original_surface}
+                            ]
+                        }
+                    }
+                ]
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let result = &response["structuredContent"];
+        assert_eq!(result["revision"], 0);
+        assert_eq!(result["changed"], false);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 10);
+        assert!(
+            steps.iter().all(|step| step["changed"] == true),
+            "{steps:#?}"
+        );
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.history_lengths(), (0, 0));
+        assert_eq!(document.revision(), 0);
+        assert_eq!(document.selected_camera().unwrap().position, camera_before);
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            edge_before
+        );
+        assert_eq!(
+            serde_json::to_value(document.surface_map().unwrap()).unwrap(),
+            surfaces_before
+        );
+    }
+
+    #[test]
+    fn batch_edit_validates_envelopes_and_never_publishes_a_failed_prefix() {
+        let root = tempfile::tempdir().unwrap();
+        let document = batch_document(root.path());
+        let camera_before = document.selected_camera().unwrap().position;
+        let object_before = document.object(0).unwrap().transform;
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let batch = |id, operations| {
+            tool(
+                id,
+                "batch_edit",
+                json!({
+                    "document_id": context["document_id"],
+                    "expected_revision": 0,
+                    "operations": operations,
+                }),
+            )
+        };
+
+        let empty = batch(3, json!([]));
+        assert_eq!(empty["structuredContent"]["code"], "invalid_batch");
+        assert!(
+            empty["structuredContent"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("1 to 256"),
+            "{empty:#}"
+        );
+
+        let too_many: Vec<Value> = (0..257)
+            .map(|_| json!({"tool": "delete_object", "arguments": {"object_id": 0}}))
+            .collect();
+        let oversized = batch(4, Value::Array(too_many));
+        assert_eq!(oversized["structuredContent"]["code"], "invalid_batch");
+        assert!(
+            oversized["structuredContent"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("257"),
+            "{oversized:#}"
+        );
+
+        for (id, tool_name) in [(5, "save_changes"), (6, "batch_edit")] {
+            let rejected = batch(id, json!([{"tool": tool_name, "arguments": {}}]));
+            let error = &rejected["structuredContent"];
+            assert_eq!(error["code"], "invalid_batch", "{rejected:#}");
+            assert_eq!(error["index"], 0);
+            assert_eq!(error["tool"], tool_name);
+            assert!(
+                error["message"].as_str().unwrap().contains("Allowed tools"),
+                "{rejected:#}"
+            );
+        }
+
+        let invalid_arguments = batch(
+            7,
+            json!([{"tool": "move_object", "arguments": {"object_id": 0}}]),
+        );
+        let error = &invalid_arguments["structuredContent"];
+        assert_eq!(error["index"], 0);
+        assert_eq!(error["tool"], "move_object");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("Invalid arguments"),
+            "{invalid_arguments:#}"
+        );
+
+        let failed = batch(
+            8,
+            json!([
+                {
+                    "tool": "move_camera",
+                    "arguments": {"camera_id": 0, "position": [10.0, 2.0, -15.0]}
+                },
+                {
+                    "tool": "move_object",
+                    "arguments": {"object_id": 999, "position": [1.0, 1.0, 1.0]}
+                }
+            ]),
+        );
+        assert_eq!(failed["isError"], true, "{failed:#}");
+        let error = &failed["structuredContent"];
+        assert_eq!(error["index"], 1);
+        assert_eq!(error["tool"], "move_object");
+        assert!(
+            error["cause"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Object does not exist"),
+            "{failed:#}"
+        );
+
+        let replacements: Vec<Value> = (0..256).map(|_| json!({"id": 0})).collect();
+        let aggregate: Vec<Value> = (0..256)
+            .map(|_| {
+                json!({
+                    "tool": "replace_collision_edges",
+                    "arguments": {"replacements": replacements.clone()},
+                })
+            })
+            .collect();
+        let over_budget = batch(9, Value::Array(aggregate));
+        let error = &over_budget["structuredContent"];
+        assert_eq!(error["index"], 255, "{over_budget:#}");
+        assert_eq!(error["tool"], "replace_collision_edges");
+        assert!(
+            error["message"].as_str().unwrap().contains("65535"),
+            "{over_budget:#}"
+        );
+
+        let stale = tool(
+            10,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 1,
+                "operations": [
+                    {"tool": "delete_object", "arguments": {"object_id": 0}}
+                ]
+            }),
+        );
+        assert_eq!(stale["structuredContent"]["code"], "conflict");
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.revision(), 0);
+        assert_eq!(document.history_lengths(), (0, 0));
+        assert_eq!(document.selected.unwrap(), 0);
+        assert_eq!(document.selected_camera().unwrap().position, camera_before);
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+    }
+
+    const TWO_CAMERA_SCENE: &str = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nFirst\n\nCAMERA_ELEMENT 4\n7 8 9\n1 0 0 0 1 0 0 0 1\nSecond";
+
+    fn scene_document(
+        root: &std::path::Path,
+        scene: &str,
+        objects: Vec<crate::objects::Object>,
+    ) -> Document {
+        use nfs_formats::scn::Scene;
+        let mut document = Document::new(
+            root.to_owned(),
+            crate::document::track_fixture(),
+            scene.as_bytes().to_vec(),
+            &Scene::parse(scene).unwrap(),
+        )
+        .unwrap();
+        document.load_objects(objects, Some(Vec::new()), Vec::new());
+        document.select(0);
+        document
+    }
+
+    fn batch_group_document(root: &std::path::Path) -> Document {
+        use crate::objects::{Object, Transform};
+        const SCENE: &str = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nFirst";
+        let placement = |id, name: &str| {
+            Object::scene_placement(
+                id,
+                name.into(),
+                name.into(),
+                1,
+                Transform::new([10.0, 0.0, 10.0]),
+            )
+        };
+        let mut first = placement(0, "Linked A");
+        let mut second = placement(1, "Linked B");
+        first.model_group = Some(7);
+        second.model_group = Some(7);
+        scene_document(root, SCENE, vec![first, second])
+    }
+
+    fn batch_camera_document(root: &std::path::Path) -> Document {
+        use crate::objects::{Object, Transform};
+        let object = Object::scene_placement(
+            0,
+            "Placement".into(),
+            "Placement".into(),
+            1,
+            Transform::new([10.0, 0.0, 10.0]),
+        );
+        scene_document(root, TWO_CAMERA_SCENE, vec![object])
+    }
+
+    fn call_in_background(
+        host: &str,
+        session: &str,
+        id: u32,
+        name: &str,
+        arguments: Value,
+    ) -> std::thread::JoinHandle<Value> {
+        let host = host.to_owned();
+        let session = session.to_owned();
+        let name = name.to_owned();
+        std::thread::spawn(move || {
+            send_http(
+                &host,
+                &session,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .1
+        })
+    }
+
+    #[test]
+    fn readme_update_circuit_example_matches_http_responses() {
+        use crate::{
+            circuit::{generate, tests::oval},
+            document::tests::{circuit_template, reopen_circuit, with_unchanged_sources},
+        };
+
+        let template = tempfile::tempdir().unwrap();
+        let packages = tempfile::tempdir().unwrap();
+        circuit_template(template.path());
+        let mut route = oval();
+        route.id = "test_oval".to_owned();
+        let package = generate(&route, template.path(), "coastal", packages.path(), &[]).unwrap();
+        let document = reopen_circuit(&package, &route.id);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let context = call(2, "tools/call", json!({"name": "get_editor_context"}));
+        let context = &context["result"]["structuredContent"];
+
+        let example = include_str!("../README.md")
+            .split_once("#### Example: Widen the test oval")
+            .unwrap()
+            .1
+            .split_once("### Export a Track Loader package")
+            .unwrap()
+            .0;
+        let [mut request, mut changed, mut unchanged]: [Value; 3] = example
+            .split("```json")
+            .skip(1)
+            .map(|block| serde_json::from_str(block.split_once("```").unwrap().0).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        for value in [&mut request, &mut changed, &mut unchanged] {
+            assert_eq!(value["document_id"], "<document_id>");
+            value["document_id"] = context["document_id"].clone();
+        }
+        assert_eq!(request["centerline"], "<centerline from route.json>");
+        request["centerline"] = json!(route.centerline);
+        assert_eq!(context["revision"], request["expected_revision"]);
+
+        with_unchanged_sources(&[template.path(), &package], || {
+            for (id, expected) in [(3, changed), (4, unchanged)] {
+                let response = call(
+                    id,
+                    "tools/call",
+                    json!({"name": "update_circuit", "arguments": request}),
+                );
+                let result = &response["result"];
+                assert_ne!(result["isError"], true, "{response:#}");
+                assert_eq!(result["structuredContent"], expected);
+                request["expected_revision"] = result["structuredContent"]["revision"].clone();
+            }
+        });
+        let active = shared.lock().unwrap();
+        assert_eq!(active.as_ref().unwrap().history_lengths(), (1, 0));
+    }
+
+    #[test]
+    fn update_circuit_round_trips_one_history_entry_over_http() {
+        use crate::{
+            circuit::tests::oval,
+            document::circuit_update::tests::{http_fixture, probe_bytes, resized},
+            document::tests::with_unchanged_sources,
+            objects::MeshKey,
+        };
+        use nfs_formats::crp::Crp;
+
+        let root = tempfile::tempdir().unwrap();
+        let original = oval();
+        let mut replacement = resized(&original);
+        for point in &mut replacement.centerline {
+            point[1] += 3.0;
+        }
+        let (mut document, placement) = http_fixture(root.path(), &original);
+        let visual = document
+            .objects()
+            .find(|object| object.name.starts_with("Circuit surface "))
+            .unwrap()
+            .id;
+        let visual_source = document.object(visual).unwrap().source;
+        document.selected_object_id = Some(visual);
+        document.selected_edge = Some(2);
+        document
+            .edit_object(placement, ObjectEdit::Move([20.0, 0.0, 30.0]))
+            .unwrap();
+        document.undo();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 2);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let read = |id, name, arguments| {
+            let response = tool(id, name, arguments);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let context = read(2, "get_editor_context", json!({}));
+        let target = |revision| json!({"document_id": context["document_id"], "expected_revision": revision});
+        let request = |revision, route: &Circuit| {
+            let mut args = target(revision);
+            args["centerline"] = json!(route.centerline);
+            args["width"] = json!(route.width);
+            args
+        };
+        let bytes = || probe_bytes(shared.lock().unwrap().as_ref().unwrap());
+        let placement_state = || {
+            let active = shared.lock().unwrap();
+            json!(active.as_ref().unwrap().object(placement).unwrap())
+        };
+        let probes = |id, revision| {
+            let mut geometry = target(revision);
+            geometry["section"] = json!("slices");
+            geometry["offset"] = json!(0);
+            geometry["limit"] = json!(2);
+            let mut forward = target(revision);
+            forward["direction"] = json!("forward");
+            let mut backward = target(revision);
+            backward["direction"] = json!("backward");
+            [
+                read(id, "get_track_geometry", geometry)["entries"].clone(),
+                read(id + 1, "list_collision_edges", json!({}))["edges"].clone(),
+                read(id + 2, "get_racing_line", forward)["points"].clone(),
+                read(id + 3, "get_racing_line", backward)["points"].clone(),
+                read(
+                    id + 4,
+                    "probe_collision",
+                    json!({"position": original.centerline[0]}),
+                )["probes"]
+                    .clone(),
+                read(
+                    id + 5,
+                    "probe_collision",
+                    json!({"position": replacement.centerline[0]}),
+                )["probes"]
+                    .clone(),
+            ]
+        };
+        let before = bytes();
+        let before_probes = probes(10, 3);
+        let authored = placement_state();
+        let initial_history = (1, 1);
+        assert_eq!(context["revision"], 3);
+
+        let mut equivalent = original.clone();
+        equivalent.centerline.push(original.centerline[0]);
+        let no_op = read(20, "update_circuit", request(3, &equivalent));
+        assert_eq!(no_op["revision"], 3);
+        assert_eq!(no_op["document_id"], context["document_id"]);
+        assert_eq!(no_op["changed"], false);
+        assert_eq!(no_op["slice_count"], original.slices().unwrap().len());
+        let mut wrong_document = request(3, &replacement);
+        wrong_document["document_id"] = json!("other document");
+        let mut mixed = request(3, &replacement);
+        mixed["road_edges"] = json!([[[0, 0, 0], [1, 0, 0]]]);
+        for (id, args, code) in [
+            (21, wrong_document, "conflict"),
+            (22, request(2, &replacement), "conflict"),
+            (23, mixed, "invalid_circuit_route"),
+        ] {
+            let error = tool(id, "update_circuit", args);
+            assert_eq!(error["isError"], true, "{error:#}");
+            assert_eq!(error["structuredContent"]["code"], code, "{error:#}");
+        }
+        assert_eq!(bytes(), before);
+        assert_eq!(placement_state(), authored);
+        assert_eq!(
+            shared.lock().unwrap().as_ref().unwrap().history_lengths(),
+            initial_history
+        );
+
+        let changed = with_unchanged_sources(&[root.path()], || {
+            read(24, "update_circuit", request(3, &replacement))
+        });
+        assert_eq!(changed["revision"], 4);
+        assert_eq!(changed["changed"], true);
+        assert_eq!(changed["track_id"], original.id);
+        assert_eq!(changed["slice_count"], replacement.slices().unwrap().len());
+        let after = bytes();
+        let retry = with_unchanged_sources(&[root.path()], || {
+            tool(25, "update_circuit", request(3, &replacement))
+        });
+        assert_eq!(retry["isError"], true, "{retry:#}");
+        assert_eq!(retry["structuredContent"]["code"], "conflict", "{retry:#}");
+        assert_eq!(read(26, "get_editor_context", json!({}))["revision"], 4);
+        assert_eq!(bytes(), after);
+        let after_probes = probes(30, 4);
+        for (before, after) in before_probes.iter().zip(&after_probes) {
+            assert!(
+                before.as_array().is_some_and(|items| !items.is_empty()),
+                "{before}"
+            );
+            assert_ne!(before, after);
+        }
+        assert_ne!(before.geometry, after.geometry);
+        assert_ne!(before.edges, after.edges);
+        assert_ne!(before.lines[0], after.lines[0]);
+        assert_ne!(before.lines[1], after.lines[1]);
+        assert_eq!(before.scene, after.scene);
+        assert_eq!(placement_state(), authored);
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.history_lengths(), (2, 0));
+            assert_eq!(document.selected_edge, None);
+            assert_eq!(document.selected_object_id, Some(visual));
+            assert_ne!(document.object(visual).unwrap().source, visual_source);
+            let crp = Crp::parse(&after.geometry).unwrap();
+            let articles = crp.articles(&after.geometry).unwrap();
+            let mut visual_count = 0;
+            for object in document.objects() {
+                if let MeshKey::Crp(article) = object.source {
+                    let decoded = crp
+                        .article_geometry(&after.geometry, &articles[article])
+                        .unwrap();
+                    assert_eq!(object.name, decoded.name);
+                    assert!(object.name.starts_with("Circuit surface "));
+                    visual_count += 1;
+                }
+            }
+            assert_eq!(
+                visual_count,
+                document
+                    .circuit_render_state()
+                    .1
+                    .unwrap()
+                    .display
+                    .world
+                    .len()
+            );
+        }
+        assert_eq!(read(40, "undo", target(4))["revision"], 5);
+        assert_eq!(bytes(), before);
+        assert_eq!(probes(41, 5), before_probes);
+        assert_eq!(placement_state(), authored);
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.history_lengths(), (1, 1));
+            assert_eq!(document.selected_edge, Some(2));
+            assert!(document.circuit_render_state().1.is_none());
+        }
+        assert_eq!(read(50, "redo", target(5))["revision"], 6);
+        assert_eq!(bytes(), after);
+        assert_eq!(probes(51, 6), after_probes);
+        assert_eq!(placement_state(), authored);
+        assert_eq!(
+            shared.lock().unwrap().as_ref().unwrap().history_lengths(),
+            (2, 0)
+        );
+        pump.join().unwrap();
+
+        // A later placement still has a reserved slot when its Redo follows
+        // the route Redo.
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        let crate::objects::MeshKey::Scn(tag) = document.object(placement).unwrap().source else {
+            panic!("Expected an authored SCN placement");
+        };
+        let later = document
+            .create_object(tag, [12.0, 0.0, 0.0], [0.0; 3])
+            .unwrap()
+            .object
+            .unwrap()
+            .id;
+        document.undo();
+        document.undo();
+        document.redo();
+        document.redo();
+        assert_eq!(
+            document.object(later).unwrap().transform.position,
+            [12.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn update_circuit_rejects_a_missing_marker_over_http() {
+        use crate::{
+            circuit::{marker, tests::oval},
+            document::{
+                circuit_update::tests::{http_fixture, resized},
+                tests::with_unchanged_sources,
+            },
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let original = oval();
+        let replacement = resized(&original);
+        let (document, placement) = http_fixture(root.path(), &original);
+        let marker = marker(&original.id);
+        std::fs::remove_file(root.path().join(&marker)).unwrap();
+        let revision = document.revision();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let scene = json!(document.object(placement).unwrap());
+        let edges = document.edges.as_ref().unwrap().serialize().unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let response = with_unchanged_sources(&[root.path()], || {
+            call(
+                2,
+                "tools/call",
+                json!({
+                    "name": "update_circuit",
+                    "arguments": {
+                        "document_id": document_id, "expected_revision": revision,
+                        "centerline": replacement.centerline, "width": replacement.width,
+                    }
+                }),
+            )
+        });
+        let error = &response["result"]["structuredContent"];
+        assert_eq!(response["result"]["isError"], true, "{response:#}");
+        assert_eq!(error["code"], "invalid_circuit_marker");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains(marker.to_str().unwrap())
+        );
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert!(document.circuit_render_state().1.is_none());
+        assert_eq!(document.edges.as_ref().unwrap().serialize().unwrap(), edges);
+        assert_eq!(json!(document.object(placement).unwrap()), scene);
+    }
+
+    // Both tests use the single detached-preparation hook.
+    static CIRCUIT_PREPARATION_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn update_circuit_reports_missing_edg_over_http() {
+        use crate::{
+            circuit::tests::oval,
+            document::{
+                circuit_update::tests::{http_fixture, resized},
+                tests::with_unchanged_sources,
+            },
+        };
+
+        let _preparation = CIRCUIT_PREPARATION_TEST.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let original = oval();
+        let (document, placement) = http_fixture(root.path(), &original);
+        let replacement = resized(&original);
+        let revision = document.revision();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let object = json!(document.object(placement).unwrap());
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let active = shared.clone();
+        *CIRCUIT_PREPARED.lock().unwrap() = Some((
+            document_id.clone(),
+            Box::new(move || active.lock().unwrap().as_mut().unwrap().edges = None),
+        ));
+
+        // The first call loses EDG at commit time; the second has no EDG at preflight.
+        with_unchanged_sources(&[root.path()], || {
+            for id in [2, 3] {
+                let response = call(
+                    id,
+                    "tools/call",
+                    json!({
+                        "name": "update_circuit",
+                        "arguments": {
+                            "document_id": document_id, "expected_revision": revision,
+                            "centerline": replacement.centerline, "width": replacement.width,
+                        }
+                    }),
+                );
+                assert_eq!(response["result"]["isError"], true, "{response:#}");
+                assert_eq!(
+                    response["result"]["structuredContent"],
+                    json!({
+                        "code": "circuit_edge_override",
+                        "message": "The generated EDG edge resource is missing"
+                    })
+                );
+            }
+        });
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert!(document.edges.is_none());
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert!(document.circuit_render_state().1.is_none());
+        assert_eq!(json!(document.object(placement).unwrap()), object);
+    }
+
+    #[test]
+    fn update_circuit_rechecks_revision_after_detached_preparation_over_http() {
+        use crate::{
+            circuit::tests::oval,
+            document::circuit_update::tests::{http_fixture, probe_bytes, resized},
+        };
+
+        let _preparation = CIRCUIT_PREPARATION_TEST.lock().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let original = oval();
+        let replacement = resized(&original);
+        let (document, placement) = http_fixture(root.path(), &original);
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let before = probe_bytes(&document);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let concurrent_call = connect(&endpoint);
+
+        for (index, route) in [&replacement, &original].into_iter().enumerate() {
+            let (detached, ready) = std::sync::mpsc::channel();
+            let (resume, released) = std::sync::mpsc::channel();
+            *CIRCUIT_PREPARED.lock().unwrap() = Some((
+                document_id.clone(),
+                Box::new(move || {
+                    detached.send(()).unwrap();
+                    released.recv_timeout(Duration::from_secs(5)).unwrap();
+                }),
+            ));
+            let revision = index as u64 + 1;
+            let caller = call_in_background(
+                &host,
+                &session,
+                70 + index as u32,
+                "update_circuit",
+                json!({
+                    "document_id": document_id, "expected_revision": revision,
+                    "centerline": route.centerline, "width": route.width,
+                }),
+            );
+            ready
+                .recv_timeout(Duration::from_secs(5))
+                .expect("Detached circuit result");
+            let position = [25.0 + index as f32, 0.0, 30.0];
+            let moved = concurrent_call(
+                80 + index as u32,
+                "tools/call",
+                json!({
+                    "name": "move_object",
+                    "arguments": {
+                        "document_id": document_id, "expected_revision": revision,
+                        "object_id": placement, "position": position,
+                    }
+                }),
+            );
+            assert_ne!(moved["result"]["isError"], true, "{moved:#}");
+            let edited = probe_bytes(shared.lock().unwrap().as_ref().unwrap());
+            resume.send(()).unwrap();
+            let response = caller.join().unwrap();
+            assert_eq!(response["result"]["isError"], true, "{response:#}");
+            assert_eq!(
+                response["result"]["structuredContent"]["code"], "conflict",
+                "{response:#}"
+            );
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.revision(), revision + 1);
+            assert_eq!(document.history_lengths(), (index + 2, 0));
+            assert_eq!(probe_bytes(document), edited);
+            assert_eq!(edited.geometry, before.geometry);
+            assert_eq!(edited.edges, before.edges);
+            assert_eq!(edited.lines, before.lines);
+            assert_eq!(
+                document.object(placement).unwrap().transform.position,
+                position
+            );
+        }
+    }
+
+    #[test]
+    fn update_circuit_explains_missing_imported_starter_visuals_over_http() {
+        use crate::{
+            circuit::tests::oval,
+            document::circuit_update::tests::{http_fixture, probe_bytes},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let mut original = oval();
+        original.use_imported_road = true;
+        let (document, placement) = http_fixture(root.path(), &original);
+        let before = probe_bytes(&document);
+        let authored = json!(document.object(placement).unwrap());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let road_edges: Vec<_> = original
+            .slices()
+            .unwrap()
+            .iter()
+            .map(|slice| {
+                [slice.left_edge, slice.right_edge]
+                    .map(|point| (point + glam::Vec3::Y * 3.0).to_array())
+            })
+            .collect();
+        let response = call(
+            2,
+            "tools/call",
+            json!({
+                "name": "update_circuit",
+                "arguments": {
+                    "document_id": document_id, "expected_revision": 1,
+                    "road_edges": road_edges,
+                }
+            }),
+        );
+        let error = &response["result"]["structuredContent"];
+        assert_eq!(response["result"]["isError"], true, "{response:#}");
+        assert_eq!(error["code"], "circuit_visual_road", "{error:#}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("GLB visual road imported and placed")
+        );
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.revision(), 1);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(probe_bytes(document), before);
+        assert_eq!(json!(document.object(placement).unwrap()), authored);
+    }
+
+    #[test]
+    fn batch_edit_applies_repeated_targets_in_order_over_http() {
+        let root = tempfile::tempdir().unwrap();
+        let document = batch_document(root.path());
+        let object_before = document.object(0).unwrap().transform;
+        let edge_before = document.edges.as_ref().unwrap().serialize().unwrap();
+        let original_surface = document
+            .surface_map()
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.section == Some(1))
+            .unwrap()
+            .surface_type;
+        let first_surface = if original_surface == 5 { 6 } else { 5 };
+        let second_surface = if first_surface == 7 { 8 } else { 7 };
+        let surfaces_before = serde_json::to_value(document.surface_map().unwrap()).unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let response = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": [
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [10.0, 0.0, 10.0]}
+                    },
+                    {
+                        "tool": "rotate_object",
+                        "arguments": {"object_id": 0, "rotation_degrees": [0.0, 45.0, 0.0]}
+                    },
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [20.0, 0.0, 20.0]}
+                    },
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [20.0, 0.0, 20.0]}
+                    },
+                    {
+                        "tool": "replace_collision_edges",
+                        "arguments": {"replacements": [{"id": 0, "material": 32}]}
+                    },
+                    {
+                        "tool": "replace_collision_edges",
+                        "arguments": {"replacements": [{"id": 0, "material": 48}]}
+                    },
+                    {
+                        "tool": "assign_surfaces",
+                        "arguments": {
+                            "sections": [
+                                {"first_section": 1, "end_section": 2, "surface_type": first_surface}
+                            ]
+                        }
+                    },
+                    {
+                        "tool": "assign_surfaces",
+                        "arguments": {
+                            "sections": [
+                                {"first_section": 1, "end_section": 2, "surface_type": second_surface}
+                            ]
+                        }
+                    },
+                    {"tool": "delete_object", "arguments": {"object_id": 0}}
+                ]
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let result = &response["structuredContent"];
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["changed"], true);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 9);
+        for (index, step) in steps.iter().enumerate() {
+            assert_eq!(step["index"], json!(index));
+        }
+        assert_eq!(steps[0]["object"]["position"], json!([10.0, 0.0, 10.0]));
+        assert_eq!(steps[1]["object"]["position"], json!([10.0, 0.0, 10.0]));
+        assert_eq!(
+            steps[1]["object"]["rotation_degrees"],
+            json!([0.0, 45.0, 0.0])
+        );
+        assert_eq!(steps[2]["object"]["position"], json!([20.0, 0.0, 20.0]));
+        assert_eq!(
+            steps[2]["object"]["rotation_degrees"],
+            json!([0.0, 45.0, 0.0])
+        );
+        assert_eq!(steps[3]["changed"], false);
+        assert_eq!(steps[4]["affected_ids"], json!([0]));
+        assert_eq!(steps[5]["affected_ids"], json!([0]));
+        for (index, expected) in [(6, first_surface), (7, second_surface)] {
+            assert!(
+                steps[index]["surfaces"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["section"] == 1 && entry["surface_type"] == json!(expected)),
+                "{:#}",
+                steps[index]
+            );
+        }
+        assert_eq!(steps[8]["changed"], true);
+        assert_eq!(steps[8]["object"], Value::Null);
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert!(document.object(0).is_none());
+        let mut edge_after = edge_before.clone();
+        edge_after[4] = 48;
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            edge_after
+        );
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(8));
+        document.undo();
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            edge_before
+        );
+        assert_eq!(
+            serde_json::to_value(document.surface_map().unwrap()).unwrap(),
+            surfaces_before
+        );
+    }
+
+    #[test]
+    fn batch_edit_moves_linked_groups_and_member_edits_over_http() {
+        let root = tempfile::tempdir().unwrap();
+        let document = batch_group_document(root.path());
+        let first_before = document.object(0).unwrap().transform;
+        let second_before = document.object(1).unwrap().transform;
+        assert_eq!(first_before, second_before);
+        assert_eq!(document.object(0).unwrap().model_group, Some(7));
+        assert_eq!(document.object(1).unwrap().model_group, Some(7));
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let response = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": [
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [20.0, 0.0, 20.0]}
+                    },
+                    {
+                        "tool": "rotate_object",
+                        "arguments": {"object_id": 1, "rotation_degrees": [0.0, 90.0, 0.0]}
+                    },
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [30.0, 0.0, 30.0]}
+                    }
+                ]
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let result = &response["structuredContent"];
+        assert_eq!(result["revision"], 1);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0]["object"]["position"], json!([20.0, 0.0, 20.0]));
+        assert_eq!(steps[1]["object"]["position"], json!([20.0, 0.0, 20.0]));
+        assert_eq!(
+            steps[1]["object"]["rotation_degrees"],
+            json!([0.0, 90.0, 0.0])
+        );
+        assert_eq!(steps[2]["object"]["position"], json!([30.0, 0.0, 30.0]));
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        let first = document.object(0).unwrap().transform;
+        assert_eq!(first.position, [30.0, 0.0, 30.0]);
+        assert_eq!(first.rotation_degrees, [0.0, 90.0, 0.0]);
+        assert_eq!(document.object(1).unwrap().transform, first);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(3));
+        document.undo();
+        assert_eq!(document.object(0).unwrap().transform, first_before);
+        assert_eq!(document.object(1).unwrap().transform, second_before);
+    }
+
+    #[test]
+    fn batch_edit_rejects_a_camera_selection_changed_in_flight_over_http() {
+        let root = tempfile::tempdir().unwrap();
+        let document = batch_camera_document(root.path());
+        assert_eq!(document.cameras.len(), 2);
+        let camera_before = document.cameras[0].position;
+        let object_before = document.object(0).unwrap().transform;
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(context["revision"], 0);
+        assert_eq!(context["selected_camera"]["id"], 0);
+        let request = json!({
+            "document_id": context["document_id"],
+            "expected_revision": 0,
+            "operations": [
+                {
+                    "tool": "move_object",
+                    "arguments": {"object_id": 0, "position": [5.0, 0.0, 5.0]}
+                },
+                {
+                    "tool": "move_camera",
+                    "arguments": {"camera_id": 0, "position": [10.0, 2.0, -15.0]}
+                }
+            ]
+        });
+
+        let rejected = {
+            let mut active = shared.lock().unwrap();
+            active.as_mut().unwrap().select(0);
+            let caller = call_in_background(&host, &session, 20, "batch_edit", request.clone());
+            std::thread::sleep(Duration::from_millis(100));
+            active.as_mut().unwrap().select(1);
+            drop(active);
+            caller.join().unwrap()
+        };
+        assert_eq!(rejected["result"]["isError"], true, "{rejected:#}");
+        let error = &rejected["result"]["structuredContent"];
+        assert_eq!(error["code"], "conflict", "{rejected:#}");
+        assert_eq!(error["index"], 1, "{rejected:#}");
+        assert_eq!(error["tool"], "move_camera", "{rejected:#}");
+        assert_eq!(error["cause"]["code"], "conflict", "{rejected:#}");
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.revision(), 0);
+            assert_eq!(document.history_lengths(), (0, 0));
+            assert_eq!(document.selected, Some(1));
+            assert_eq!(document.object(0).unwrap().transform, object_before);
+            assert_eq!(document.cameras[0].position, camera_before);
+        }
+
+        shared.lock().unwrap().as_mut().unwrap().select(0);
+        let committed = tool(3, "batch_edit", request);
+        assert_ne!(committed["isError"], true, "{committed:#}");
+        assert_eq!(committed["structuredContent"]["revision"], 1);
+        let steps = committed["structuredContent"]["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["object"]["position"], json!([5.0, 0.0, 5.0]));
+        assert_eq!(steps[1]["position"], json!([10.0, 2.0, -15.0]));
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.selected, Some(0));
+            assert_eq!(document.cameras[0].position, [10.0, 2.0, -15.0]);
+            assert_eq!(document.cameras[1].position, [7.0, 8.0, 9.0]);
+            assert_eq!(document.history_lengths(), (1, 0));
+        }
+
+        let rejected = {
+            let mut active = shared.lock().unwrap();
+            active.as_mut().unwrap().select(0);
+            let caller = call_in_background(
+                &host,
+                &session,
+                21,
+                "batch_edit",
+                json!({
+                    "document_id": context["document_id"],
+                    "expected_revision": 1,
+                    "operations": [
+                        {
+                            "tool": "move_object",
+                            "arguments": {"object_id": 0, "position": [30.0, 0.0, 30.0]}
+                        },
+                        {
+                            "tool": "move_camera",
+                            "arguments": {"camera_id": 0, "position": [1.0, 1.0, 1.0]}
+                        }
+                    ]
+                }),
+            );
+            std::thread::sleep(Duration::from_millis(100));
+            active.as_mut().unwrap().select(1);
+            drop(active);
+            caller.join().unwrap()
+        };
+        assert_eq!(rejected["result"]["isError"], true, "{rejected:#}");
+        let error = &rejected["result"]["structuredContent"];
+        assert_eq!(error["index"], 1, "{rejected:#}");
+        assert_eq!(error["tool"], "move_camera", "{rejected:#}");
+        {
+            let mut active = shared.lock().unwrap();
+            let document = active.as_mut().unwrap();
+            assert_eq!(document.revision(), 1);
+            assert_eq!(document.history_lengths(), (1, 0));
+            assert_eq!(document.selected, Some(1));
+            assert_eq!(
+                document.object(0).unwrap().transform.position,
+                [5.0, 0.0, 5.0]
+            );
+            assert_eq!(document.cameras[0].position, [10.0, 2.0, -15.0]);
+            document.undo();
+            assert_eq!(document.object(0).unwrap().transform, object_before);
+            assert_eq!(document.cameras[0].position, camera_before);
+            assert_eq!(document.selected, Some(1));
+        }
+    }
+
+    #[test]
+    fn batch_edit_failure_preserves_a_pending_redo_stack_over_http() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = batch_document(root.path());
+        let object_before = document.object(0).unwrap().transform;
+        let moved = [20.0, 0.0, 20.0];
+        document.edit_object(0, ObjectEdit::Move(moved)).unwrap();
+        document.undo();
+        let revision = document.revision();
+        assert_eq!(revision, 2);
+        assert_eq!(document.history_lengths(), (0, 1));
+        let dirty_before = document.has_unsaved_changes();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        assert_eq!(context["revision"], json!(revision));
+        assert_eq!(context["can_redo"], true);
+        let response = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": revision,
+                "operations": [
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": [30.0, 0.0, 30.0]}
+                    },
+                    {"tool": "delete_object", "arguments": {"object_id": 999}}
+                ]
+            }),
+        );
+        assert_eq!(response["isError"], true, "{response:#}");
+        let error = &response["structuredContent"];
+        assert_eq!(error["index"], 1, "{response:#}");
+        assert_eq!(error["tool"], "delete_object", "{response:#}");
+        assert!(
+            error["cause"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("Object does not exist"),
+            "{response:#}"
+        );
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (0, 1));
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+        assert_eq!(document.selected, Some(0));
+        assert_eq!(document.has_unsaved_changes(), dirty_before);
+        document.redo();
+        assert_eq!(document.revision(), revision + 1);
+        assert_eq!(document.object(0).unwrap().transform.position, moved);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert!(!document.can_redo());
+    }
+
+    #[test]
+    fn batch_edit_cancels_net_zero_and_preserves_a_pending_redo_over_http() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = batch_document(root.path());
+        let object_before = document.object(0).unwrap().transform;
+        document
+            .edit_object(0, ObjectEdit::Move([20.0, 0.0, 0.0]))
+            .unwrap();
+        document.undo();
+        let revision = document.revision();
+        assert_eq!(document.history_lengths(), (0, 1));
+        let mut temporary = object_before.position;
+        temporary[0] += 1.0;
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let response = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": revision,
+                "operations": [
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": temporary}
+                    },
+                    {
+                        "tool": "move_object",
+                        "arguments": {"object_id": 0, "position": object_before.position}
+                    }
+                ]
+            }),
+        );
+        assert_ne!(response["isError"], true, "{response:#}");
+        let result = &response["structuredContent"];
+        assert_eq!(result["revision"], json!(revision));
+        assert_eq!(result["changed"], false);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert!(
+            steps.iter().all(|step| step["changed"] == true),
+            "{steps:#?}"
+        );
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (0, 1));
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+        document.redo();
+        assert_eq!(
+            document.object(0).unwrap().transform.position,
+            [20.0, 0.0, 0.0]
+        );
+        assert_eq!(document.history_lengths(), (1, 0));
+    }
+
+    #[test]
+    fn batch_edit_accepts_256_operations_and_rejects_257_over_http() {
+        let root = tempfile::tempdir().unwrap();
+        let document = batch_document(root.path());
+        let object_before = document.object(0).unwrap().transform;
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let operations = |count: usize| {
+            Value::Array(
+                (1..=count)
+                    .map(|index| {
+                        json!({
+                            "tool": "move_object",
+                            "arguments": {
+                                "object_id": 0,
+                                "position": [index as f32, 0.0, 0.0]
+                            }
+                        })
+                    })
+                    .collect(),
+            )
+        };
+
+        let oversized = tool(
+            3,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": operations(257),
+            }),
+        );
+        let error = &oversized["structuredContent"];
+        assert_eq!(error["code"], "invalid_batch", "{oversized:#}");
+        assert!(
+            error["message"].as_str().unwrap().contains("257"),
+            "{oversized:#}"
+        );
+        {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            assert_eq!(document.revision(), 0);
+            assert_eq!(document.history_lengths(), (0, 0));
+            assert_eq!(document.object(0).unwrap().transform, object_before);
+        }
+
+        let committed = tool(
+            4,
+            "batch_edit",
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": 0,
+                "operations": operations(256),
+            }),
+        );
+        assert_ne!(committed["isError"], true, "{committed:#}");
+        let result = &committed["structuredContent"];
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["changed"], true);
+        let steps = result["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 256);
+        assert_eq!(steps[0]["index"], 0);
+        assert_eq!(steps[0]["tool"], "move_object");
+        assert_eq!(steps[0]["object"]["position"], json!([1.0, 0.0, 0.0]));
+        assert_eq!(steps[255]["index"], 255);
+        assert_eq!(steps[255]["object"]["position"], json!([256.0, 0.0, 0.0]));
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(
+            document.object(0).unwrap().transform.position,
+            [256.0, 0.0, 0.0]
+        );
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(256));
+        document.undo();
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+        assert_eq!(document.history_lengths(), (0, 1));
+        document.redo();
+        assert_eq!(
+            document.object(0).unwrap().transform.position,
+            [256.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn batch_edit_rejects_unsafe_tools_without_side_effects_over_http() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let document = batch_document(root.path());
+        let object_before = document.object(0).unwrap().transform;
+        let camera_before = document.selected_camera().unwrap().position;
+        let edge_before = document.edges.as_ref().unwrap().serialize().unwrap();
+        let surfaces_before = serde_json::to_value(document.surface_map().unwrap()).unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let context = tool(2, "get_editor_context", json!({}))["structuredContent"].clone();
+        let rejected = [
+            ("not_a_tool", json!({})),
+            (
+                "batch_edit",
+                json!({
+                    "operations": [
+                        {"tool": "delete_object", "arguments": {"object_id": 0}}
+                    ]
+                }),
+            ),
+            ("save_changes", json!({})),
+            (
+                "export_enhanced_package",
+                json!({"staging_directory": staging.path(), "name": "Rejected"}),
+            ),
+            ("import_object", json!({})),
+            ("replace_track_texture", json!({})),
+            ("undo", json!({})),
+            ("redo", json!({})),
+        ];
+        for (offset, (tool_name, arguments)) in rejected.into_iter().enumerate() {
+            let response = tool(
+                3 + offset as u32,
+                "batch_edit",
+                json!({
+                    "document_id": context["document_id"],
+                    "expected_revision": 0,
+                    "operations": [
+                        {
+                            "tool": "move_object",
+                            "arguments": {"object_id": 0, "position": [20.0, 0.0, 20.0]}
+                        },
+                        {"tool": tool_name, "arguments": arguments}
+                    ]
+                }),
+            );
+            assert_eq!(response["isError"], true, "{response:#}");
+            let error = &response["structuredContent"];
+            assert_eq!(error["code"], "invalid_batch", "{response:#}");
+            assert_eq!(error["index"], 1, "{response:#}");
+            assert_eq!(error["tool"], tool_name, "{response:#}");
+            assert!(
+                error["message"].as_str().unwrap().contains("Allowed tools"),
+                "{response:#}"
+            );
+        }
+        assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
+        assert!(!endpoint.has_pending_history());
+        assert!(endpoint.take_ui_request().is_none());
+
+        let mut active = shared.lock().unwrap();
+        let document = active.as_mut().unwrap();
+        assert_eq!(document.revision(), 0);
+        assert_eq!(document.history_lengths(), (0, 0));
+        assert_eq!(document.object(0).unwrap().transform, object_before);
+        assert_eq!(document.selected_camera().unwrap().position, camera_before);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            edge_before
+        );
+        assert_eq!(
+            serde_json::to_value(document.surface_map().unwrap()).unwrap(),
+            surfaces_before
+        );
     }
 
     #[test]
@@ -3739,6 +6894,7 @@ mod tests {
             pending_ui: Default::default(),
             pending_history: Default::default(),
             pending_viewport: Default::default(),
+            pending_asset_preview: Default::default(),
             geometry_cache: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
@@ -3818,6 +6974,7 @@ mod tests {
             pending_ui: Default::default(),
             pending_history: Default::default(),
             pending_viewport: Default::default(),
+            pending_asset_preview: Default::default(),
             geometry_cache: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
@@ -4391,6 +7548,730 @@ mod tests {
         let _ = caller.join().unwrap();
         let active = shared.lock().unwrap();
         assert_eq!(active.as_ref().unwrap().revision(), revision);
+    }
+
+    #[test]
+    fn asset_preview_tool_is_discoverable() {
+        let endpoint = Endpoint::start(Default::default(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tools = call(2, "tools/list", json!({}));
+        let tool = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "get_asset_preview")
+            .unwrap();
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        for property in [
+            "document_id",
+            "expected_revision",
+            "kind",
+            "asset_tag",
+            "texture_name",
+            "max_dimension",
+        ] {
+            assert!(schema["properties"][property].is_object(), "{property}");
+        }
+        let required = schema["required"].as_array().unwrap();
+        for field in ["document_id", "expected_revision", "kind"] {
+            assert!(required.iter().any(|value| value == field), "{field}");
+        }
+    }
+
+    #[test]
+    fn asset_preview_texture_returns_one_alpha_png_over_http() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .replace_texture(
+                "base",
+                &crate::textures::test_support::encode_png(4, 4, [255, 0, 50, 120]),
+            )
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let request = |max_dimension| {
+            json!({
+                "name": "get_asset_preview",
+                "arguments": {
+                    "document_id": document_id,
+                    "expected_revision": revision,
+                    "kind": "texture",
+                    "texture_name": "base",
+                    "max_dimension": max_dimension,
+                },
+            })
+        };
+        let response = call(3, "tools/call", request(16));
+        let result = &response["result"];
+        assert_ne!(result["isError"], true, "{response:#}");
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        assert_eq!(result["content"][0]["type"], "image");
+        assert_eq!(result["content"][0]["mimeType"], "image/png");
+        assert_eq!(
+            result["structuredContent"],
+            json!({
+                "document_id": document_id,
+                "track_id": "coastal",
+                "revision": revision,
+                "width": 4,
+                "height": 4,
+                "kind": "texture",
+                "texture_name": "base",
+                "original_width": 2,
+                "original_height": 2,
+                "replaced": true,
+            }),
+            "{response:#}"
+        );
+        let png = STANDARD
+            .decode(result["content"][0]["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decode_png(&png), (4, 4, [255, 0, 50, 120].repeat(16)));
+
+        let bounded = call(4, "tools/call", request(2));
+        let bounded = &bounded["result"];
+        assert_eq!(bounded["structuredContent"]["width"], 2);
+        assert_eq!(bounded["structuredContent"]["height"], 2);
+        let png = STANDARD
+            .decode(bounded["content"][0]["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decode_png(&png).2, [255, 0, 50, 120].repeat(4));
+        assert_eq!(
+            shared.lock().unwrap().as_ref().unwrap().revision(),
+            revision
+        );
+    }
+
+    #[test]
+    fn asset_preview_model_returns_a_delayed_isolated_frame_over_http() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let selection = document.selected_object_id;
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let caller = {
+            let host = host.clone();
+            let session = session.clone();
+            let document_id = document_id.clone();
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {
+                            "name": "get_asset_preview",
+                            "arguments": {
+                                "document_id": document_id,
+                                "expected_revision": revision,
+                                "kind": "model",
+                                "asset_tag": 1213419078,
+                                "max_dimension": 2,
+                            },
+                        },
+                    }),
+                    Duration::from_secs(5),
+                )
+            })
+        };
+        wait_for_pending_asset_preview(&endpoint);
+        let request = take_queued_asset_preview(&endpoint);
+        assert!(!request.is_cancelled());
+        let bound = request.bind(&shared).expect("active document");
+        let pixels = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        bound.deliver_frame(CapturedFrame {
+            width: 2,
+            height: 2,
+            pixels: pixels.to_vec(),
+            row_order: crate::viewport::mcp_image::RowOrder::TopDown,
+        });
+
+        let (_, reply) = caller.join().unwrap().unwrap();
+        let result = &reply["result"];
+        assert_ne!(result["isError"], true, "{reply:#}");
+        assert_eq!(
+            result["structuredContent"],
+            json!({
+                "document_id": document_id,
+                "track_id": "coastal",
+                "revision": revision,
+                "width": 2,
+                "height": 2,
+                "kind": "model",
+                "asset_tag": 1213419078,
+                "name": "fixture",
+                "fourcc": "FNSH",
+            }),
+            "{reply:#}"
+        );
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        assert_eq!(result["content"][0]["type"], "image");
+        assert_eq!(result["content"][0]["mimeType"], "image/png");
+        let png = STANDARD
+            .decode(result["content"][0]["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decode_png(&png), (2, 2, pixels.to_vec()));
+
+        let active = shared.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.selected_object_id, selection);
+    }
+
+    #[test]
+    fn asset_preview_rejects_a_stale_revision_before_rendering() {
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let response = call(
+            3,
+            "tools/call",
+            json!({
+                "name": "get_asset_preview",
+                "arguments": {
+                    "document_id": document_id,
+                    "expected_revision": revision + 1,
+                    "kind": "model",
+                    "asset_tag": 1213419078,
+                },
+            }),
+        );
+        let result = &response["result"];
+        assert_eq!(
+            result["structuredContent"]["code"], "conflict",
+            "{response:#}"
+        );
+        assert!(
+            !result["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"))
+        );
+        assert!(!endpoint.has_pending_asset_preview());
+    }
+
+    #[test]
+    fn asset_preview_rejects_a_frame_delivered_after_the_document_changed() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let caller = {
+            let host = host.clone();
+            let session = session.clone();
+            let document_id = document_id.clone();
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {
+                            "name": "get_asset_preview",
+                            "arguments": {
+                                "document_id": document_id,
+                                "expected_revision": revision,
+                                "kind": "model",
+                                "asset_tag": 1213419078,
+                            },
+                        },
+                    }),
+                    Duration::from_secs(5),
+                )
+            })
+        };
+        wait_for_pending_asset_preview(&endpoint);
+        let bound = take_queued_asset_preview(&endpoint)
+            .bind(&shared)
+            .expect("active document");
+        {
+            let mut active = shared.lock().unwrap();
+            active
+                .as_mut()
+                .unwrap()
+                .edit_object(0, ObjectEdit::Move([9.0, 8.0, 7.0]))
+                .unwrap();
+        }
+        bound.deliver_frame(CapturedFrame {
+            width: 1,
+            height: 1,
+            pixels: vec![0, 0, 0, 255],
+            row_order: crate::viewport::mcp_image::RowOrder::BottomUp,
+        });
+        let (_, reply) = caller.join().unwrap().unwrap();
+        let result = &reply["result"];
+        assert_eq!(result["structuredContent"]["code"], "conflict", "{reply:#}");
+        assert!(
+            !result["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"))
+        );
+    }
+
+    #[test]
+    fn asset_preview_reports_an_undrawable_mesh() {
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let caller = {
+            let host = host.clone();
+            let session = session.clone();
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                        "params": {
+                            "name": "get_asset_preview",
+                            "arguments": {
+                                "document_id": document_id,
+                                "expected_revision": revision,
+                                "kind": "model",
+                                "asset_tag": 1213419078,
+                            },
+                        },
+                    }),
+                    Duration::from_secs(5),
+                )
+            })
+        };
+        wait_for_pending_asset_preview(&endpoint);
+        take_queued_asset_preview(&endpoint)
+            .bind(&shared)
+            .expect("active document")
+            .deliver_failure(IsolatedPreviewFailure::Undrawable);
+        let (_, reply) = caller.join().unwrap().unwrap();
+        let result = &reply["result"];
+        assert_eq!(
+            result["structuredContent"]["code"], "mesh_undrawable",
+            "{reply:#}"
+        );
+        assert_eq!(result["structuredContent"]["asset_tag"], 1213419078);
+        assert!(
+            !result["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image"))
+        );
+    }
+
+    fn wait_for_pending_asset_preview(endpoint: &Endpoint) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !endpoint.has_pending_asset_preview() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for a queued asset preview"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn asset_preview_texture_round_trips_replacement_and_undo_over_http() {
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document.selected = Some(0);
+        document.selected_object_id = Some(0);
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let preview = |id, revision| {
+            tool(
+                id,
+                "get_asset_preview",
+                json!({
+                    "document_id": document_id,
+                    "expected_revision": revision,
+                    "kind": "texture",
+                    "texture_name": "base",
+                }),
+            )
+        };
+        let image = |result: &Value| {
+            assert_single_image_block(result);
+            let png = STANDARD
+                .decode(result["content"][0]["data"].as_str().unwrap())
+                .unwrap();
+            decode_png(&png)
+        };
+
+        let baseline = editor_state(&shared);
+        let original = preview(3, 0);
+        assert_ne!(original["isError"], true, "{original:#}");
+        assert_eq!(original["structuredContent"]["kind"], "texture");
+        assert_eq!(original["structuredContent"]["texture_name"], "base");
+        assert_eq!(original["structuredContent"]["replaced"], false);
+        assert_eq!(original["structuredContent"]["original_width"], 2);
+        assert_eq!(original["structuredContent"]["original_height"], 2);
+        assert_eq!(image(&original), (2, 2, [0, 0, 0, 255].repeat(4)));
+        assert_eq!(editor_state(&shared), baseline);
+
+        let replacement = tool(
+            4,
+            "replace_track_texture",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "texture_name": "base",
+                "png_base64": STANDARD.encode(
+                    crate::textures::test_support::encode_png(4, 4, [255, 0, 50, 120]),
+                ),
+            }),
+        );
+        assert_ne!(replacement["isError"], true, "{replacement:#}");
+        assert_eq!(replacement["structuredContent"]["revision"], 1);
+        assert_eq!(replacement["structuredContent"]["changed"], true);
+
+        let baseline = editor_state(&shared);
+        let replaced = preview(5, 1);
+        assert_ne!(replaced["isError"], true, "{replaced:#}");
+        assert_eq!(replaced["structuredContent"]["replaced"], true);
+        assert_eq!(replaced["structuredContent"]["original_width"], 2);
+        assert_eq!(replaced["structuredContent"]["original_height"], 2);
+        assert_eq!(image(&replaced), (4, 4, [255, 0, 50, 120].repeat(16)));
+        assert_eq!(editor_state(&shared), baseline);
+
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 1);
+        let undone = tool(
+            6,
+            "undo",
+            json!({"document_id": document_id, "expected_revision": 1}),
+        );
+        assert_ne!(undone["isError"], true, "{undone:#}");
+        assert_eq!(undone["structuredContent"]["revision"], 2);
+        assert_eq!(undone["structuredContent"]["changed"], true);
+        pump.join().unwrap();
+
+        let baseline = editor_state(&shared);
+        let restored = preview(7, 2);
+        assert_ne!(restored["isError"], true, "{restored:#}");
+        assert_eq!(restored["structuredContent"]["replaced"], false);
+        assert_eq!(image(&restored), (2, 2, [0, 0, 0, 255].repeat(4)));
+        assert_eq!(editor_state(&shared), baseline);
+        assert_eq!(editor_state(&shared).0, Some(0));
+    }
+
+    #[test]
+    fn asset_preview_model_http_keeps_editor_state_and_rejects_invalid_targets() {
+        const TAG: u32 = 1_213_419_078;
+
+        let mut document = crate::textures::test_support::document(std::path::Path::new(""));
+        document.selected = Some(0);
+        document.selected_object_id = Some(0);
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let revision = document.revision();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let (host, session) = open_session(&endpoint, Duration::from_secs(5));
+        let call = |id, name, arguments| {
+            send_http(
+                &host,
+                &session,
+                json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }),
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .1["result"]
+                .clone()
+        };
+
+        let baseline = editor_state(&shared);
+        let target = |extra: Value| {
+            let mut arguments = json!({
+                "document_id": document_id,
+                "expected_revision": revision,
+            });
+            arguments
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            arguments
+        };
+        let cases = [
+            (
+                target(json!({"kind": "mesh", "asset_tag": TAG})),
+                "invalid_target_kind",
+            ),
+            (
+                target(json!({"kind": "model", "texture_name": "base"})),
+                "mismatched_target_kind",
+            ),
+            (
+                target(json!({"kind": "texture", "asset_tag": TAG})),
+                "mismatched_target_kind",
+            ),
+            (target(json!({"kind": "model"})), "missing_target"),
+            (
+                target(json!({"kind": "texture", "texture_name": "  "})),
+                "missing_target",
+            ),
+            (
+                target(json!({"kind": "model", "asset_tag": 42})),
+                "unknown_asset",
+            ),
+            (
+                target(json!({"kind": "texture", "texture_name": "missing"})),
+                "unknown_texture",
+            ),
+        ];
+        for (index, (arguments, code)) in cases.into_iter().enumerate() {
+            let result = call(3 + index as u32, "get_asset_preview", arguments);
+            assert_eq!(result["structuredContent"]["code"], code, "{result:#}");
+            assert_no_image(&result);
+        }
+        assert!(!endpoint.has_pending_asset_preview());
+        assert_eq!(editor_state(&shared), baseline);
+
+        let caller = {
+            let host = host.clone();
+            let session = session.clone();
+            let document_id = document_id.clone();
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                        "params": {
+                            "name": "get_asset_preview",
+                            "arguments": {
+                                "document_id": document_id,
+                                "expected_revision": revision,
+                                "kind": "model",
+                                "asset_tag": TAG,
+                                "max_dimension": 2,
+                            },
+                        },
+                    }),
+                    Duration::from_secs(5),
+                )
+            })
+        };
+        wait_for_pending_asset_preview(&endpoint);
+        let bound = take_queued_asset_preview(&endpoint)
+            .bind(&shared)
+            .expect("active document");
+        let pixels = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        bound.deliver_frame(CapturedFrame {
+            width: 2,
+            height: 2,
+            pixels: pixels.to_vec(),
+            row_order: crate::viewport::mcp_image::RowOrder::TopDown,
+        });
+        let (_, reply) = caller.join().unwrap().unwrap();
+        let result = &reply["result"];
+        assert_ne!(result["isError"], true, "{reply:#}");
+        assert_single_image_block(result);
+        assert_eq!(result["structuredContent"]["kind"], "model");
+        assert_eq!(result["structuredContent"]["asset_tag"], TAG);
+        let png = STANDARD
+            .decode(result["content"][0]["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decode_png(&png), (2, 2, pixels.to_vec()));
+        assert_eq!(editor_state(&shared), baseline);
+        assert!(!endpoint.has_pending_asset_preview());
+    }
+
+    #[test]
+    fn asset_preview_rejects_an_old_document_after_a_track_switch_over_http() {
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let old_document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let call = connect(&endpoint);
+        let preview = |id, document_id: &str, revision| {
+            call(
+                id,
+                "tools/call",
+                json!({
+                    "name": "get_asset_preview",
+                    "arguments": {
+                        "document_id": document_id,
+                        "expected_revision": revision,
+                        "kind": "texture",
+                        "texture_name": "base",
+                    },
+                }),
+            )["result"]
+                .clone()
+        };
+
+        let before = preview(3, &old_document_id, 0);
+        assert_ne!(before["isError"], true, "{before:#}");
+        assert_single_image_block(&before);
+
+        let replacement = crate::textures::test_support::document(std::path::Path::new(""));
+        let replacement_id = Document::context(Some(&replacement)).document_id.unwrap();
+        assert_ne!(replacement_id, old_document_id);
+        *shared.lock().expect("editor state") = Some(replacement);
+
+        let stale = preview(4, &old_document_id, 0);
+        assert_eq!(stale["structuredContent"]["code"], "conflict", "{stale:#}");
+        assert_no_image(&stale);
+
+        let fresh = preview(5, &replacement_id, 0);
+        assert_ne!(fresh["isError"], true, "{fresh:#}");
+        assert_single_image_block(&fresh);
+        assert_eq!(fresh["structuredContent"]["document_id"], replacement_id);
+        assert_eq!(fresh["structuredContent"]["revision"], 0);
+
+        let repeated = preview(6, &replacement_id, 0);
+        assert_ne!(repeated["isError"], true, "{repeated:#}");
+        assert_single_image_block(&repeated);
+
+        shared
+            .lock()
+            .expect("editor state")
+            .as_mut()
+            .unwrap()
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let fresh_revision = preview(7, &replacement_id, 1);
+        assert_ne!(fresh_revision["isError"], true, "{fresh_revision:#}");
+        assert_single_image_block(&fresh_revision);
+        assert_eq!(fresh_revision["structuredContent"]["revision"], 1);
+    }
+
+    #[test]
+    fn asset_preview_timeout_releases_the_queue_over_http() {
+        let document = crate::textures::test_support::document(std::path::Path::new(""));
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let (host, session) = open_session(&endpoint, Duration::from_secs(10));
+        let request = |id: u32| {
+            let host = host.clone();
+            let session = session.clone();
+            let document_id = document_id.clone();
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                        "params": {
+                            "name": "get_asset_preview",
+                            "arguments": {
+                                "document_id": document_id,
+                                "expected_revision": 0,
+                                "kind": "model",
+                                "asset_tag": 1213419078,
+                                "max_dimension": 2,
+                            },
+                        },
+                    }),
+                    Duration::from_secs(10),
+                )
+            })
+        };
+
+        let caller = request(3);
+        wait_for_pending_asset_preview(&endpoint);
+        let (_, reply) = caller.join().unwrap().unwrap();
+        let result = &reply["result"];
+        assert_eq!(result["structuredContent"]["code"], "timeout", "{reply:#}");
+        assert_no_image(result);
+        assert!(!endpoint.has_pending_asset_preview());
+
+        let caller = request(4);
+        wait_for_pending_asset_preview(&endpoint);
+        take_queued_asset_preview(&endpoint)
+            .bind(&shared)
+            .expect("active document")
+            .deliver_frame(CapturedFrame {
+                width: 2,
+                height: 2,
+                pixels: vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255],
+                row_order: crate::viewport::mcp_image::RowOrder::TopDown,
+            });
+        let (_, reply) = caller.join().unwrap().unwrap();
+        let result = &reply["result"];
+        assert_ne!(result["isError"], true, "{reply:#}");
+        assert_single_image_block(result);
+    }
+
+    fn take_queued_asset_preview(endpoint: &Endpoint) -> AssetPreviewCommand {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(request) = endpoint.take_asset_preview_request() {
+                return request;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for a queued asset preview request"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn assert_single_image_block(result: &Value) {
+        let blocks = result["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("expected one image content block: {result:#}"));
+        assert_eq!(blocks.len(), 1, "{result:#}");
+        assert_eq!(blocks[0]["type"], "image", "{result:#}");
+        assert_eq!(blocks[0]["mimeType"], "image/png", "{result:#}");
+    }
+
+    fn assert_no_image(result: &Value) {
+        assert!(
+            !result["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "image")),
+            "{result:#}"
+        );
+    }
+
+    fn editor_state(
+        document: &SharedDocument,
+    ) -> (Option<usize>, Option<usize>, u64, bool, bool, bool) {
+        let active = document.lock().expect("editor state");
+        let document = active.as_ref().expect("active document");
+        (
+            document.selected,
+            document.selected_object_id,
+            document.revision(),
+            document.can_undo(),
+            document.can_redo(),
+            document.has_unsaved_changes(),
+        )
     }
 
     fn wait_for_pending_viewport(endpoint: &Endpoint) {

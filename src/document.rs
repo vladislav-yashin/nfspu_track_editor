@@ -12,6 +12,7 @@ use std::{
 use uuid::Uuid;
 
 use crate::{
+    circuit_gameplay::{PrimitiveSurfaceAssignment, SurfaceAssignment, SurfaceEntry},
     collision_edges::{self, CollisionEdges},
     collision_probe,
     file_transaction::{self, PendingWrite},
@@ -26,6 +27,8 @@ use glam::Vec3;
 #[cfg(test)]
 use nfs_physics::collision::TriangleGrid;
 
+#[path = "document_circuit_update.rs"]
+pub(crate) mod circuit_update;
 #[path = "document_gameplay.rs"]
 mod gameplay;
 
@@ -51,10 +54,15 @@ struct Move {
 
 enum Edit {
     Camera(Move),
-    Edges(Vec<collision_edges::EdgeChange>),
+    Edges(collision_edges::EdgeEdit),
+    Compound(Vec<Edit>),
     Gameplay {
         before: Arc<gameplay::GameplayEdits>,
         after: Arc<gameplay::GameplayEdits>,
+    },
+    CircuitRoad {
+        before: Box<circuit_update::RoadState>,
+        after: Box<circuit_update::RoadState>,
     },
     Object {
         id: usize,
@@ -66,6 +74,9 @@ enum Edit {
         before: Option<Arc<TexturePixels>>,
         after: Option<Arc<TexturePixels>>,
     },
+    /// Import history. Must never be produced by a working state: working
+    /// copies intentionally hold no texture catalogue (`textures: None`), and
+    /// applying this edit requires it. Imports are outside the batch allowlist.
     Import {
         assets: Vec<Arc<Asset>>,
         first_texture: usize,
@@ -271,6 +282,51 @@ fn ensure_member_separation(before: &[f32], after: &[f32]) -> Result<()> {
     Ok(())
 }
 
+/// The result of one object operation in a working state.
+#[derive(Debug)]
+pub(crate) struct ObjectStep {
+    pub(crate) changed: bool,
+    pub(crate) object: Option<Object>,
+}
+
+/// A mutable copy of the document used to prepare a sequence of edits without
+/// touching the document, its revision, history stacks, selection or dirty
+/// state. Each prepared edit is replayed on the copy so later operations
+/// validate against the effects of earlier ones.
+///
+/// Do not use the copy to answer dirty-state or save questions:
+/// [`Document::has_unsaved_changes`] and the other save queries are invalid on
+/// a working copy because its saved baselines, texture catalogue and import
+/// records are intentionally absent. Its per-step revisions are also the
+/// starting revision, because only `Document::commit` bumps revisions.
+pub(crate) struct WorkingState {
+    document: Document,
+    edits: Vec<Edit>,
+}
+
+/// Reversible edits collected from a working state. Committing them records
+/// one compound history entry that is applied forward and undone in reverse.
+pub(crate) struct PreparedBatch {
+    edits: Vec<Edit>,
+}
+
+struct PreparedCameraMove {
+    edit: Option<Edit>,
+    position: Position,
+    changed: bool,
+}
+
+struct PreparedObjectEdit {
+    edit: Option<Edit>,
+    changed: bool,
+}
+
+struct PreparedEdges {
+    edit: collision_edges::EdgeEdit,
+    affected: Vec<usize>,
+    changed: bool,
+}
+
 #[derive(Serialize)]
 pub struct TextureEditResult<'a> {
     pub revision: u64,
@@ -283,6 +339,10 @@ pub struct Document {
     revision: u64,
     pub selected: Option<usize>,
     pub selected_object_id: Option<usize>,
+    /// Dense edge selection. It is transient editor state, but topology edits
+    /// record its before and after values so undo and redo remap it together
+    /// with the records.
+    pub selected_edge: Option<usize>,
     objects_mode: bool,
     pub cameras: Vec<Camera>,
     undo: Vec<Edit>,
@@ -297,11 +357,13 @@ pub struct Document {
     import_generation: u64,
     object_scene: Option<Vec<u8>>,
     track_geometry: Vec<u8>,
+    circuit_road: Option<Arc<circuit_update::CircuitRoad>>,
+    circuit_road_generation: u64,
     pub edges: Option<CollisionEdges>,
     gameplay: Arc<gameplay::GameplayEdits>,
     saved_cameras: Option<Saved<Vec<Position>>>,
     saved_scene: Option<Saved<Vec<Option<ObjectTransform>>>>,
-    saved_geometry: Option<Saved<Vec<Option<ObjectTransform>>>>,
+    saved_geometry: Option<Saved<BTreeMap<usize, Option<ObjectTransform>>>>,
     saved_textures: Option<Saved<Replacements>>,
     textures: Option<TextureCatalog>,
     replacements: Replacements,
@@ -471,6 +533,7 @@ impl Document {
             revision: 0,
             selected: None,
             selected_object_id: None,
+            selected_edge: None,
             objects_mode: true,
             cameras,
             undo: Vec::new(),
@@ -485,6 +548,8 @@ impl Document {
             import_generation: 0,
             object_scene: None,
             track_geometry: Vec::new(),
+            circuit_road: None,
+            circuit_road_generation: 0,
             edges: None,
             gameplay: Arc::default(),
             saved_cameras: None,
@@ -521,6 +586,52 @@ impl Document {
         &self,
     ) -> Result<(Vec<u8>, Option<Arc<crate::circuit::Circuit>>)> {
         Ok((self.gameplay_geometry_bytes()?, self.generated_circuit()?))
+    }
+
+    /// Creates an isolated copy for preparing a sequence of edits. The copy
+    /// shares no mutable state with this document; prepared edits are replayed
+    /// on the copy and committed here only after every step succeeds.
+    pub(crate) fn working_state(&self) -> WorkingState {
+        WorkingState {
+            document: self.detached_edit_snapshot(),
+            edits: Vec::new(),
+        }
+    }
+
+    pub(crate) fn detached_edit_snapshot(&self) -> Self {
+        Self {
+            id: self.id,
+            revision: self.revision,
+            selected: self.selected,
+            selected_object_id: self.selected_object_id,
+            selected_edge: self.selected_edge,
+            objects_mode: self.objects_mode,
+            cameras: self.cameras.clone(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            installation: self.installation.clone(),
+            files: self.files.clone(),
+            original: self.original.clone(),
+            objects: self.objects.clone(),
+            assets: self.assets.clone(),
+            imports: self.imports.clone(),
+            saved_imports: Vec::new(),
+            import_generation: self.import_generation,
+            object_scene: self.object_scene.clone(),
+            track_geometry: self.track_geometry.clone(),
+            circuit_road: self.circuit_road.clone(),
+            circuit_road_generation: self.circuit_road_generation,
+            edges: self.edges.clone(),
+            gameplay: Arc::clone(&self.gameplay),
+            saved_cameras: None,
+            saved_scene: None,
+            saved_geometry: None,
+            saved_textures: None,
+            // Detached edit preparation never reads the texture catalogue.
+            textures: None,
+            replacements: Replacements::new(),
+            exported_textures: Replacements::new(),
+        }
     }
 
     pub fn load_assets(&mut self, assets: Vec<LibraryAsset>) {
@@ -649,7 +760,7 @@ impl Document {
                 .iter()
                 .filter_map(|object| match object.source {
                     MeshKey::Scn(tag) => Some(tag),
-                    MeshKey::Crp(_) => None,
+                    MeshKey::Crp(_) | MeshKey::Retired => None,
                 }),
         );
         (0..count)
@@ -723,6 +834,24 @@ impl Document {
 
     pub fn object_textures(&self, id: usize) -> Result<Vec<TextureState<'_>>> {
         let object = self.object(id).context("Object does not exist")?;
+        if let (Some(road), MeshKey::Crp(article), Some(catalog)) =
+            (&self.circuit_road, object.source, &self.textures)
+            && road.generated.contains(&article)
+        {
+            let indices: std::collections::BTreeSet<_> = road
+                .display
+                .world
+                .iter()
+                .filter(|mesh| mesh.index == article)
+                .flat_map(|mesh| mesh.meshes())
+                .filter_map(|mesh| road.materials.get(usize::from(mesh.material)))
+                .filter_map(|(material, _)| catalog.index(&material.texture_name()).ok())
+                .collect();
+            return Ok(indices
+                .into_iter()
+                .map(|index| catalog.state(index, self.replacements.get(&index).map(Arc::as_ref)))
+                .collect());
+        }
         Ok(self
             .textures
             .iter()
@@ -788,6 +917,18 @@ impl Document {
     }
 
     pub fn edit_object(&mut self, id: usize, edit: ObjectEdit) -> Result<ObjectEditResult<'_>> {
+        let prepared = self.prepare_object_edit(id, edit)?;
+        if let Some(edit) = prepared.edit {
+            self.commit(edit);
+        }
+        Ok(ObjectEditResult {
+            revision: self.revision,
+            object: self.object(id),
+            changed: prepared.changed,
+        })
+    }
+
+    fn prepare_object_edit(&self, id: usize, edit: ObjectEdit) -> Result<PreparedObjectEdit> {
         let object = self.object(id).context("Object does not exist")?;
         let before = object.placement();
         let after = match edit {
@@ -819,7 +960,26 @@ impl Document {
             }
             ObjectEdit::Delete => None,
         };
-        self.commit_placement(id, after)
+        if Some(before) == after {
+            return Ok(PreparedObjectEdit {
+                edit: None,
+                changed: false,
+            });
+        }
+        let edit = match (object.model_group, after) {
+            (Some(group), Some(after)) => Edit::GroupTransform {
+                members: self.prepare_group_transform(group, before, after)?,
+            },
+            _ => Edit::Object {
+                id,
+                before: Some(before),
+                after,
+            },
+        };
+        Ok(PreparedObjectEdit {
+            edit: Some(edit),
+            changed: true,
+        })
     }
 
     /// Applies one absolute local multiplier to every live member of the
@@ -895,42 +1055,6 @@ impl Document {
                 }
             })
             .collect()
-    }
-
-    fn commit_placement(
-        &mut self,
-        id: usize,
-        after: Option<ObjectTransform>,
-    ) -> Result<ObjectEditResult<'_>> {
-        let object = self.object(id).context("Object does not exist")?;
-        let before = object.placement();
-        let group = object.model_group;
-        let changed = Some(before) != after;
-        if changed {
-            let edit = match (group, after) {
-                (Some(group), Some(after)) => Edit::GroupTransform {
-                    members: self.prepare_group_transform(group, before, after)?,
-                },
-                _ => {
-                    if let Some(after) = after
-                        && after.scale != before.scale
-                    {
-                        self.objects[id].check_scale(after.scale, self.forward_scene_version())?;
-                    }
-                    Edit::Object {
-                        id,
-                        before: Some(before),
-                        after,
-                    }
-                }
-            };
-            self.commit(edit);
-        }
-        Ok(ObjectEditResult {
-            revision: self.revision,
-            object: self.object(id),
-            changed,
-        })
     }
 
     /// Captures every live group member under the same transform change.
@@ -1417,7 +1541,11 @@ impl Document {
         if self.selected != Some(request.camera_id) {
             return Err(EditConflict.into());
         }
-        self.move_selected(request.position)
+        let mut working = self.working_state();
+        let mut result = working.move_camera(request.camera_id, request.position)?;
+        working.finish().commit(self);
+        result.revision = self.revision;
+        Ok(result)
     }
 
     #[cfg(test)]
@@ -1455,17 +1583,35 @@ impl Document {
     pub fn move_selected(&mut self, position: Position) -> Result<MoveResult> {
         validate_position(position)?;
         let camera = self.selected_camera().context("Select a camera first")?;
-        let changed = camera.position != position;
-        if changed {
-            let movement = Move {
-                id: camera.id,
-                before: camera.position,
-                after: position,
-            };
-            self.commit(Edit::Camera(movement));
+        let prepared = self.prepare_camera_move(camera.id, position)?;
+        if let Some(edit) = prepared.edit {
+            self.commit(edit);
         }
         Ok(MoveResult {
             revision: self.revision,
+            position: prepared.position,
+            changed: prepared.changed,
+        })
+    }
+
+    fn prepare_camera_move(
+        &self,
+        camera_id: usize,
+        position: Position,
+    ) -> Result<PreparedCameraMove> {
+        validate_position(position)?;
+        let camera = self
+            .cameras
+            .get(camera_id)
+            .context("Camera does not exist")?;
+        let changed = camera.position != position;
+        let edit = changed.then_some(Edit::Camera(Move {
+            id: camera_id,
+            before: camera.position,
+            after: position,
+        }));
+        Ok(PreparedCameraMove {
+            edit,
             position,
             changed,
         })
@@ -1498,19 +1644,95 @@ impl Document {
         &mut self,
         replacements: &[collision_edges::EdgeReplacement],
     ) -> Result<Vec<usize>> {
-        let changes = self
-            .edges
-            .as_ref()
-            .context("The active track has no EDG collision records")?
-            .prepare_many(replacements)?;
-        let affected = changes.iter().map(|change| change.id).collect();
-        if !changes.is_empty() {
-            self.commit(Edit::Edges(changes));
+        let prepared = self.prepare_edge_replacements(replacements)?;
+        let affected = prepared.affected;
+        if prepared.changed {
+            self.commit(Edit::Edges(prepared.edit));
         }
         Ok(affected)
     }
+
+    /// Appends validated records as one undoable edit and returns their new
+    /// dense IDs in this revision.
+    pub fn add_edges(&mut self, additions: &[collision_edges::EdgeAddition]) -> Result<Vec<usize>> {
+        let prepared = self.prepare_edge_additions(additions)?;
+        let affected = prepared.affected;
+        self.commit(Edit::Edges(prepared.edit));
+        Ok(affected)
+    }
+
+    /// Removes validated records as one undoable edit, compacts survivors and
+    /// remaps the edge selection.
+    pub fn delete_edges(&mut self, ids: &[usize]) -> Result<Vec<usize>> {
+        let prepared = self.prepare_edge_deletions(ids)?;
+        let affected = prepared.affected;
+        self.commit(Edit::Edges(prepared.edit));
+        Ok(affected)
+    }
+
+    fn prepare_edge_replacements(
+        &self,
+        replacements: &[collision_edges::EdgeReplacement],
+    ) -> Result<PreparedEdges> {
+        let mutation = self
+            .edges
+            .as_ref()
+            .context("The active track has no EDG collision records")?
+            .prepare_replacements(replacements)?;
+        Ok(PreparedEdges {
+            edit: mutation.edit,
+            affected: mutation.affected,
+            changed: mutation.changed,
+        })
+    }
+
+    fn prepare_edge_additions(
+        &self,
+        additions: &[collision_edges::EdgeAddition],
+    ) -> Result<PreparedEdges> {
+        let mutation = self
+            .edges
+            .as_ref()
+            .context("The active track has no EDG collision records")?
+            .prepare_additions(additions, self.selected_edge)?;
+        Ok(PreparedEdges {
+            edit: mutation.edit,
+            affected: mutation.affected,
+            changed: mutation.changed,
+        })
+    }
+
+    fn prepare_edge_deletions(&self, ids: &[usize]) -> Result<PreparedEdges> {
+        let mutation = self
+            .edges
+            .as_ref()
+            .context("The active track has no EDG collision records")?
+            .prepare_deletions(ids, self.selected_edge)?;
+        Ok(PreparedEdges {
+            edit: mutation.edit,
+            affected: mutation.affected,
+            changed: mutation.changed,
+        })
+    }
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+
+    /// Undo and redo stack depths. Test support for asserting that one MCP
+    /// batch produced exactly one history entry.
+    #[cfg(test)]
+    pub(crate) fn history_lengths(&self) -> (usize, usize) {
+        (self.undo.len(), self.redo.len())
+    }
+
+    /// Number of reversible edits in the newest undo entry when it is a
+    /// compound batch. Test support for inspecting published envelopes.
+    #[cfg(test)]
+    pub(crate) fn last_undo_compound_len(&self) -> Option<usize> {
+        match self.undo.last() {
+            Some(Edit::Compound(edits)) => Some(edits.len()),
+            _ => None,
+        }
     }
 
     pub fn undo(&mut self) {
@@ -1538,11 +1760,26 @@ impl Document {
 
     fn apply(&mut self, edit: &Edit, forward: bool) {
         match *edit {
-            Edit::Edges(ref changes) => {
+            Edit::Compound(ref edits) => {
+                if forward {
+                    for edit in edits {
+                        self.apply(edit, true);
+                    }
+                } else {
+                    for edit in edits.iter().rev() {
+                        self.apply(edit, false);
+                    }
+                }
+            }
+            Edit::Edges(ref edit) => {
+                let selection = edit.selection(forward);
                 self.edges
                     .as_mut()
                     .expect("Edge history has an EDG")
-                    .set_many(changes, forward);
+                    .apply(edit, forward);
+                if let Some(selection) = selection {
+                    self.selected_edge = selection;
+                }
             }
             Edit::Gameplay {
                 ref before,
@@ -1550,6 +1787,10 @@ impl Document {
             } => {
                 self.gameplay = Arc::clone(if forward { after } else { before });
             }
+            Edit::CircuitRoad {
+                ref before,
+                ref after,
+            } => self.apply_circuit_road(if forward { after } else { before }),
             Edit::Camera(ref movement) => {
                 self.cameras[movement.id].position = if forward {
                     movement.after
@@ -1665,8 +1906,60 @@ impl Document {
         }
     }
 
+    /// Whether the real document differs from its saved baselines, EDG source
+    /// or gameplay baseline. This must not be called on a working copy: save
+    /// baselines, textures and imports are intentionally absent there, so the
+    /// answer would be meaningless. Use [`WorkingState::differs_from`] before
+    /// publishing a prepared batch instead.
     pub fn has_unsaved_changes(&self) -> bool {
         self.has_in_place_changes() || self.has_edge_changes() || self.gameplay.changed()
+    }
+
+    /// Compares the state that the batch edit allowlist can change. Revision,
+    /// history, textures, assets and imports are excluded. The dense edge
+    /// selection is included: a topology edit can change it even when the
+    /// serialized EDG bytes return to their initial value.
+    fn editable_state_differs(&self, other: &Self) -> bool {
+        self.cameras.len() != other.cameras.len()
+            || self.camera_positions().ne(other.camera_positions())
+            || self.objects.len() != other.objects.len()
+            || self
+                .objects
+                .iter()
+                .zip(&other.objects)
+                .any(|(a, b)| a.deleted != b.deleted || a.transform != b.transform)
+            || Self::edges_differ(self.edges.as_ref(), other.edges.as_ref())
+            || self.selected_edge != other.selected_edge
+            || self.gameplay_differs(other)
+    }
+
+    fn edges_differ(a: Option<&CollisionEdges>, b: Option<&CollisionEdges>) -> bool {
+        match (a, b) {
+            (None, None) => false,
+            (Some(a), Some(b)) => match (a.serialize(), b.serialize()) {
+                (Ok(a), Ok(b)) => a != b,
+                _ => true,
+            },
+            _ => true,
+        }
+    }
+
+    /// Compares only the effective geometry bytes, which is all the current
+    /// allowlist can change. Racing lines, the exact start position and the
+    /// race direction are not compared: any future union operation that
+    /// touches them must extend [`WorkingState::differs_from`] as well, or a
+    /// net cancellation would silently discard a real change.
+    fn gameplay_differs(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.gameplay, &other.gameplay) {
+            return false;
+        }
+        match (
+            self.gameplay_geometry_bytes(),
+            other.gameplay_geometry_bytes(),
+        ) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => true,
+        }
     }
 
     pub(crate) fn racing_line(
@@ -1700,11 +1993,12 @@ impl Document {
     }
 
     pub fn has_in_place_changes(&self) -> bool {
-        self.cameras_changed()
-            || objects_changed(self.scene_objects(), &self.saved_scene)
-            || objects_changed(self.geometry_objects(), &self.saved_geometry)
-            || self.textures_changed()
-            || self.imports_changed()
+        self.circuit_road.is_none()
+            && (self.cameras_changed()
+                || objects_changed(self.scene_objects(), &self.saved_scene)
+                || self.geometry_objects_changed()
+                || self.textures_changed()
+                || self.imports_changed())
     }
 
     fn imports_changed(&self) -> bool {
@@ -1879,15 +2173,16 @@ impl Document {
             (native_path(&self.files.geometry, ".crp"), crp),
             (native_path(&self.files.fsh, ".fsh"), fsh),
         ];
-        let active_gameplay = circuit
+        let active_road = circuit
             .as_ref()
             .filter(|circuit| {
                 self.gameplay.route.is_some()
                     || circuit.gameplay.start_position.is_some()
                     || circuit.gameplay.direction.is_some()
             })
-            .map(|circuit| circuit.prepare_gameplay())
+            .map(|circuit| circuit.prepare_road())
             .transpose()?;
+        let active_gameplay = active_road.as_ref().map(|road| &road.gameplay);
         if let Some((path, _)) = self
             .files
             .object_scene
@@ -1903,7 +2198,7 @@ impl Document {
             )?;
             let path = native_path(path, "_fstart.scn");
             if generated {
-                let backwards = active_gameplay.as_ref().map_or_else(
+                let backwards = active_gameplay.map_or_else(
                     || {
                         if let Some(package) = &self.files.package {
                             let backwards =
@@ -1923,7 +2218,7 @@ impl Document {
                     backwards,
                 ));
             }
-            let scene = if let Some(gameplay) = &active_gameplay {
+            let scene = if let Some(gameplay) = active_gameplay {
                 crate::circuit_gameplay::merge_start_scene(&scene, &gameplay.scenes[0])?
             } else {
                 scene
@@ -1942,9 +2237,9 @@ impl Document {
                 registrations.retain(|entry| entry.directory.as_os_str().is_empty());
             }
             let mut paths = Vec::new();
-            if let (Some(circuit), Some(gameplay)) = (&self.gameplay.route, &active_gameplay) {
+            if let (Some(circuit), Some(road)) = (&self.gameplay.route, &active_road) {
                 resources.push((marker, serde_json::to_vec(circuit.as_ref())?));
-                for (index, bytes) in gameplay.lines.iter().enumerate() {
+                for (index, bytes) in road.gameplay.lines.iter().enumerate() {
                     resources.push((
                         crate::circuit::line_path(&self.files.id, index != 0),
                         bytes.clone(),
@@ -1989,7 +2284,14 @@ impl Document {
                 resources.push(registration::manifest(&registrations)?);
             }
             for suffix in crate::circuit::EXTRA_FILES {
-                paths.push(crate::import::package_track_path(&self.files.id, suffix));
+                let path = crate::import::package_track_path(&self.files.id, suffix);
+                if *suffix == ".map"
+                    && let (Some(_), Some(road)) = (&self.circuit_road, &active_road)
+                {
+                    resources.push((path, road.map.to_vec()));
+                } else {
+                    paths.push(path);
+                }
             }
             paths.extend(
                 crate::circuit::SKY_EXTENSIONS
@@ -2079,10 +2381,7 @@ impl Document {
             Ok(())
         };
         let imports_changed = self.imports_changed();
-        if self.gameplay.changed()
-            || imports_changed
-            || objects_changed(self.geometry_objects(), &self.saved_geometry)
-        {
+        if self.gameplay.changed() || imports_changed || self.geometry_objects_changed() {
             add_edit(
                 self.files.geometry.as_path(),
                 self.gameplay_geometry_bytes()?,
@@ -2293,7 +2592,12 @@ impl Document {
         // the snap, while rotation and horizontal movement leave it pending.
         let mut last_y_edit = HashMap::new();
         let mut clone_ids = HashSet::new();
-        for edit in &self.undo {
+        // A batch stores its steps in order; an explicit move in a batch can
+        // supersede a snap in the same way as a standalone move.
+        for edit in self.undo.iter().flat_map(|edit| match edit {
+            Edit::Compound(edits) => edits.as_slice(),
+            _ => std::slice::from_ref(edit),
+        }) {
             match edit {
                 Edit::GroundSnap(members) | Edit::GroupTransform { members } => {
                     let is_snap = matches!(edit, Edit::GroundSnap(_));
@@ -2334,11 +2638,31 @@ impl Document {
         })
     }
 
+    fn geometry_objects_changed(&self) -> bool {
+        self.geometry_objects().any(|object| {
+            let generated = self.circuit_road.as_ref().is_some_and(|road| {
+                matches!(object.source, MeshKey::Crp(article) if road.generated.contains(&article))
+            });
+            let saved = self
+                .saved_geometry
+                .as_ref()
+                .filter(|_| !generated)
+                .and_then(|saved| saved.state.get(&object.id));
+            saved.map_or_else(|| object.changed(), |state| object_state(object) != *state)
+        })
+    }
+
     pub fn save_changes(&mut self) -> SaveReport {
         let mut report = SaveReport::default();
+        if self.circuit_road.is_some() {
+            report
+                .failed
+                .push("Stage the regenerated circuit to save its changes".to_owned());
+            return report;
+        }
         let imports_changed = self.imports_changed();
         let scene_changed = objects_changed(self.scene_objects(), &self.saved_scene);
-        let geometry_changed = objects_changed(self.geometry_objects(), &self.saved_geometry);
+        let geometry_changed = self.geometry_objects_changed();
         let textures_changed = self.textures_changed();
         let mut prepared = Vec::new();
         let result = (|| -> Result<()> {
@@ -2453,7 +2777,10 @@ impl Document {
                     self.saved_scene = Some(Saved { state, bytes });
                 }
                 SavedResource::Geometry => {
-                    let state = self.geometry_objects().map(object_state).collect();
+                    let state = self
+                        .geometry_objects()
+                        .map(|object| (object.id, object_state(object)))
+                        .collect();
                     self.saved_geometry = Some(Saved { state, bytes });
                 }
                 SavedResource::Textures => {
@@ -2465,6 +2792,104 @@ impl Document {
         self.saved_imports = self.imports.clone();
         report.saved = paths;
         report
+    }
+}
+
+impl WorkingState {
+    pub(crate) fn move_camera(
+        &mut self,
+        camera_id: usize,
+        position: Position,
+    ) -> Result<MoveResult> {
+        if self.document.selected != Some(camera_id) {
+            return Err(EditConflict.into());
+        }
+        let prepared = self.document.prepare_camera_move(camera_id, position)?;
+        if let Some(edit) = prepared.edit {
+            self.apply(edit);
+        }
+        Ok(MoveResult {
+            revision: self.document.revision,
+            position: prepared.position,
+            changed: prepared.changed,
+        })
+    }
+
+    pub(crate) fn edit_object(&mut self, id: usize, edit: ObjectEdit) -> Result<ObjectStep> {
+        let prepared = self.document.prepare_object_edit(id, edit)?;
+        if let Some(edit) = prepared.edit {
+            self.apply(edit);
+        }
+        Ok(ObjectStep {
+            changed: prepared.changed,
+            object: self.document.object(id).cloned(),
+        })
+    }
+
+    pub(crate) fn replace_edges(
+        &mut self,
+        replacements: &[collision_edges::EdgeReplacement],
+    ) -> Result<Vec<usize>> {
+        let prepared = self.document.prepare_edge_replacements(replacements)?;
+        let affected = prepared.affected;
+        if prepared.changed {
+            self.apply(Edit::Edges(prepared.edit));
+        }
+        Ok(affected)
+    }
+
+    pub(crate) fn add_edges(
+        &mut self,
+        additions: &[collision_edges::EdgeAddition],
+    ) -> Result<Vec<usize>> {
+        let prepared = self.document.prepare_edge_additions(additions)?;
+        let affected = prepared.affected;
+        self.apply(Edit::Edges(prepared.edit));
+        Ok(affected)
+    }
+
+    pub(crate) fn delete_edges(&mut self, ids: &[usize]) -> Result<Vec<usize>> {
+        let prepared = self.document.prepare_edge_deletions(ids)?;
+        let affected = prepared.affected;
+        self.apply(Edit::Edges(prepared.edit));
+        Ok(affected)
+    }
+
+    pub(crate) fn assign_surfaces(
+        &mut self,
+        sections: &[SurfaceAssignment],
+        primitives: &[PrimitiveSurfaceAssignment],
+    ) -> Result<(bool, Vec<SurfaceEntry>)> {
+        let prepared = self.document.prepare_surfaces(sections, primitives)?;
+        let changed = prepared.changed;
+        if let Some(edit) = prepared.edit {
+            self.apply(edit);
+        }
+        Ok((changed, prepared.surfaces))
+    }
+
+    pub(crate) fn finish(self) -> PreparedBatch {
+        PreparedBatch { edits: self.edits }
+    }
+
+    /// True when publishing the prepared edits would change any field the
+    /// batch allowlist can touch. A false answer means the batch's net effect
+    /// is zero, so it must not create a revision or history entry.
+    pub(crate) fn differs_from(&self, initial: &Document) -> bool {
+        self.document.editable_state_differs(initial)
+    }
+
+    fn apply(&mut self, edit: Edit) {
+        self.document.apply(&edit, true);
+        self.edits.push(edit);
+    }
+}
+
+impl PreparedBatch {
+    pub(crate) fn commit(self, document: &mut Document) {
+        if !self.edits.is_empty() {
+            document.commit(Edit::Compound(self.edits));
+        }
     }
 }
 
@@ -4736,6 +5161,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_batch_move_supersedes_a_snap_only_when_it_changes_y() {
+        let source = tempfile::tempdir().unwrap();
+        let mut document = active_snap_fixture(source.path(), 4.0);
+        document.snap_object_to_active_ground(0).unwrap();
+        assert!(document.has_pending_staged_object_edits());
+
+        let [x, y, z] = document.object(0).unwrap().transform.position;
+        let mut working = document.working_state();
+        working
+            .edit_object(0, ObjectEdit::Move([x + 1.0, y, z]))
+            .unwrap();
+        working.finish().commit(&mut document);
+        assert!(document.has_pending_staged_object_edits());
+
+        let mut working = document.working_state();
+        working
+            .edit_object(0, ObjectEdit::Move([x + 1.0, y + 1.0, z]))
+            .unwrap();
+        working.finish().commit(&mut document);
+        assert!(!document.has_pending_staged_object_edits());
+        document.undo();
+        assert!(document.has_pending_staged_object_edits());
+        document.redo();
+        assert!(!document.has_pending_staged_object_edits());
+    }
+
+    #[test]
     fn active_repeated_snap_stays_on_external_ground_instead_of_its_own_deck() {
         let source = tempfile::tempdir().unwrap();
         let mut document = active_snap_fixture(source.path(), 4.0);
@@ -5967,6 +6419,1850 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&scene).unwrap(), SCENE.as_bytes());
         document.redo();
         assert_eq!(document.save_changes().saved, [scene.as_path()]);
+    }
+
+    #[derive(Debug, PartialEq)]
+    struct StateSnapshot {
+        cameras: Vec<Position>,
+        objects: Vec<(Transform, bool, Option<usize>)>,
+        edges: Option<Vec<u8>>,
+        gameplay: Vec<u8>,
+        route: Option<serde_json::Value>,
+        dirty: bool,
+        selected: Option<usize>,
+        selected_edge: Option<usize>,
+    }
+
+    fn state_snapshot(document: &Document) -> StateSnapshot {
+        StateSnapshot {
+            cameras: document
+                .cameras
+                .iter()
+                .map(|camera| camera.position)
+                .collect(),
+            objects: document
+                .objects
+                .iter()
+                .map(|object| (object.transform, object.deleted, object.model_group))
+                .collect(),
+            edges: document
+                .edges
+                .as_ref()
+                .map(|edges| edges.serialize().unwrap()),
+            gameplay: document.gameplay_geometry_bytes().unwrap(),
+            route: document
+                .gameplay
+                .route
+                .as_deref()
+                .map(|route| serde_json::to_value(route).unwrap()),
+            dirty: document.has_unsaved_changes(),
+            selected: document.selected,
+            selected_edge: document.selected_edge,
+        }
+    }
+
+    fn batch_fixture(root: &Path) -> Document {
+        const OBJECTS: &str = "GEOM_ELEMENT 5\r\n10 0 10\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nLinked A\r\n\r\nGEOM_ELEMENT 5\r\n10 0 10\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nLinked B\r\n\r\nGEOM_ELEMENT 5\r\n50 0 50\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nSingleton";
+        let mut document = coastal_fixture(root, &[0; nfs_formats::career::TRACK_RECORD_SIZE]);
+        let geometry = document.track_geometry.clone();
+        let mut objects = Vec::new();
+        crate::objects::read_scn(OBJECTS.as_bytes(), &mut objects).unwrap();
+        document.load_objects(objects, Some(OBJECTS.as_bytes().to_vec()), geometry);
+        document.objects[0].model_group = Some(7);
+        document.objects[1].model_group = Some(7);
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for x in [0.0f32, 1.0, 2.0] {
+            edg.extend(0x40000010u32.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.files.edg = Some(PathBuf::from("GameData/Track/coastal.edg"));
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        document.select(0);
+        document
+    }
+
+    fn assign_surfaces_once(
+        document: &mut Document,
+        sections: &[SurfaceAssignment],
+        primitives: &[PrimitiveSurfaceAssignment],
+    ) -> (bool, Vec<SurfaceEntry>) {
+        let mut working = document.working_state();
+        let result = working.assign_surfaces(sections, primitives).unwrap();
+        working.finish().commit(document);
+        result
+    }
+
+    #[test]
+    fn compound_replay_matches_standalone_operations() {
+        let batch_source = tempfile::tempdir().unwrap();
+        let standalone_source = tempfile::tempdir().unwrap();
+        let mut batch = batch_fixture(batch_source.path());
+        let mut standalone = batch_fixture(standalone_source.path());
+        let initial = state_snapshot(&standalone);
+        assert_eq!(state_snapshot(&batch), initial);
+
+        let mut working = batch.working_state();
+        assert!(working.move_camera(0, [9.0, 8.0, 7.0]).unwrap().changed);
+        assert!(
+            working
+                .edit_object(0, ObjectEdit::Move([30.0, 0.0, 30.0]))
+                .unwrap()
+                .changed
+        );
+        assert!(
+            working
+                .edit_object(1, ObjectEdit::Rotate([0.0, 45.0, 0.0]))
+                .unwrap()
+                .changed
+        );
+        assert!(working.edit_object(2, ObjectEdit::Delete).unwrap().changed);
+        assert_eq!(
+            working
+                .replace_edges(&[
+                    collision_edges::EdgeReplacement {
+                        id: 0,
+                        endpoints: None,
+                        material: Some(0x20),
+                    },
+                    collision_edges::EdgeReplacement {
+                        id: 1,
+                        endpoints: Some([[0.0, 0.0, 0.0], [2.0, 0.0, 5.0]]),
+                        material: None,
+                    },
+                ])
+                .unwrap(),
+            [0, 1]
+        );
+        assert_eq!(
+            working
+                .replace_edges(&[collision_edges::EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x30),
+                }])
+                .unwrap(),
+            [0]
+        );
+        let (changed, surfaces) = working
+            .assign_surfaces(
+                &[SurfaceAssignment {
+                    first_section: 0,
+                    end_section: 2,
+                    surface_type: 5,
+                }],
+                &[],
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(surfaces[0].surface_type, 5);
+        let (changed, surfaces) = working
+            .assign_surfaces(
+                &[SurfaceAssignment {
+                    first_section: 1,
+                    end_section: 3,
+                    surface_type: 3,
+                }],
+                &[],
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(surfaces[1].surface_type, 3);
+        working.finish().commit(&mut batch);
+
+        standalone
+            .move_from_mcp(MoveRequest {
+                document_id: standalone.id.to_string(),
+                expected_revision: standalone.revision(),
+                camera_id: 0,
+                position: [9.0, 8.0, 7.0],
+            })
+            .unwrap();
+        standalone
+            .edit_object(0, ObjectEdit::Move([30.0, 0.0, 30.0]))
+            .unwrap();
+        standalone
+            .edit_object(1, ObjectEdit::Rotate([0.0, 45.0, 0.0]))
+            .unwrap();
+        standalone.edit_object(2, ObjectEdit::Delete).unwrap();
+        standalone
+            .replace_edges(&[
+                collision_edges::EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x20),
+                },
+                collision_edges::EdgeReplacement {
+                    id: 1,
+                    endpoints: Some([[0.0, 0.0, 0.0], [2.0, 0.0, 5.0]]),
+                    material: None,
+                },
+            ])
+            .unwrap();
+        standalone
+            .replace_edges(&[collision_edges::EdgeReplacement {
+                id: 0,
+                endpoints: None,
+                material: Some(0x30),
+            }])
+            .unwrap();
+        assert!(
+            assign_surfaces_once(
+                &mut standalone,
+                &[SurfaceAssignment {
+                    first_section: 0,
+                    end_section: 2,
+                    surface_type: 5,
+                }],
+                &[],
+            )
+            .0
+        );
+        assert!(
+            assign_surfaces_once(
+                &mut standalone,
+                &[SurfaceAssignment {
+                    first_section: 1,
+                    end_section: 3,
+                    surface_type: 3,
+                }],
+                &[],
+            )
+            .0
+        );
+
+        assert_eq!(batch.revision(), 1);
+        assert_eq!(standalone.revision(), 8);
+        assert_eq!(batch.undo.len(), 1);
+        let Edit::Compound(edits) = &batch.undo[0] else {
+            panic!("The batch was not recorded as one compound edit");
+        };
+        assert_eq!(edits.len(), 8);
+        assert!(edits.iter().any(|edit| matches!(edit, Edit::Camera(_))));
+        assert!(
+            edits
+                .iter()
+                .any(|edit| matches!(edit, Edit::GroupTransform { .. }))
+        );
+        assert!(edits.iter().any(|edit| matches!(edit, Edit::Object { .. })));
+        assert!(edits.iter().any(|edit| matches!(edit, Edit::Edges(_))));
+        assert!(
+            edits
+                .iter()
+                .any(|edit| matches!(edit, Edit::Gameplay { .. }))
+        );
+        assert_eq!(state_snapshot(&batch), state_snapshot(&standalone));
+
+        batch.undo();
+        assert_eq!(state_snapshot(&batch), initial);
+        assert_eq!(batch.revision(), 2);
+        assert!(!batch.can_undo() && batch.can_redo());
+        while standalone.can_undo() {
+            standalone.undo();
+        }
+        assert_eq!(state_snapshot(&standalone), initial);
+        assert!(!standalone.can_undo() && standalone.can_redo());
+
+        batch.redo();
+        while standalone.can_redo() {
+            standalone.redo();
+        }
+        assert_eq!(state_snapshot(&batch), state_snapshot(&standalone));
+        assert_eq!(batch.revision(), 3);
+        assert!(batch.can_undo() && !batch.can_redo());
+    }
+
+    #[test]
+    fn collision_topology_remaps_selection_and_replays_history() {
+        use crate::collision_edges::EdgeAddition;
+        use nfs_formats::edg::EdgeSegment;
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        document.selected_edge = Some(1);
+        let initial: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        let revision = document.revision();
+
+        let added = document
+            .add_edges(&[
+                EdgeAddition {
+                    endpoints: [[10.0, 0.0, 0.0], [11.0, 0.0, 0.0]],
+                    material: 0x20,
+                },
+                EdgeAddition {
+                    endpoints: [[12.0, 0.0, 0.0], [13.0, 0.0, 0.0]],
+                    material: 0x30,
+                },
+            ])
+            .unwrap();
+        assert_eq!(added, [3, 4]);
+        assert_eq!(document.revision(), revision + 1);
+        assert_eq!(document.selected_edge, Some(1));
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.edges.as_ref().unwrap().get(3).unwrap().tag, 0x20);
+
+        let affected = document
+            .replace_edges(&[collision_edges::EdgeReplacement {
+                id: 4,
+                endpoints: None,
+                material: Some(0x40),
+            }])
+            .unwrap();
+        assert_eq!(affected, [4]);
+        assert_eq!(document.revision(), revision + 2);
+
+        let deleted = document.delete_edges(&[0, 3]).unwrap();
+        assert_eq!(deleted, [0, 3]);
+        assert_eq!(document.revision(), revision + 3);
+        assert_eq!(document.selected_edge, Some(0));
+        let compacted: Vec<(usize, EdgeSegment)> =
+            document.edges.as_ref().unwrap().iter().collect();
+        assert_eq!(
+            compacted.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(compacted[0].1.p1[0], 1.0);
+        assert_eq!(compacted[2].1.tag, 0x40);
+        assert_eq!(compacted[2].1.p1, [12.0, 0.0, 0.0]);
+
+        document.undo();
+        assert_eq!(document.selected_edge, Some(1));
+        assert_eq!(document.edges.as_ref().unwrap().len(), 5);
+        assert_eq!(document.edges.as_ref().unwrap().get(4).unwrap().tag, 0x40);
+        assert_eq!(document.edges.as_ref().unwrap().get(3).unwrap().tag, 0x20);
+        document.undo();
+        assert_eq!(document.edges.as_ref().unwrap().get(4).unwrap().tag, 0x30);
+        document.undo();
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            initial
+        );
+        assert_eq!(document.selected_edge, Some(1));
+        assert_eq!(document.revision(), revision + 6);
+        assert!(!document.has_edge_changes());
+        assert_eq!(document.history_lengths(), (0, 3));
+
+        document.redo();
+        document.redo();
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.revision(), revision + 9);
+        assert_eq!(document.edges.as_ref().unwrap().len(), 3);
+        assert_eq!(document.edges.as_ref().unwrap().get(2).unwrap().tag, 0x40);
+
+        let before_clear = document.edges.as_ref().unwrap().iter().collect::<Vec<_>>();
+        assert_eq!(document.delete_edges(&[0]).unwrap(), [0]);
+        assert_eq!(document.selected_edge, None);
+        document.undo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            before_clear
+        );
+    }
+
+    #[test]
+    fn topology_history_restores_exact_selection_for_additions_and_deletions() {
+        use crate::collision_edges::EdgeAddition;
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        document.selected_edge = Some(0);
+
+        document
+            .add_edges(&[EdgeAddition {
+                endpoints: [[10.0, 0.0, 0.0], [11.0, 0.0, 0.0]],
+                material: 0x20,
+            }])
+            .unwrap();
+        assert_eq!(document.selected_edge, Some(0));
+        document.selected_edge = Some(3);
+        document.undo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().len(), 3);
+        document.selected_edge = Some(1);
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().len(), 4);
+
+        // Deleting B does not change A's numeric ID, but undo must still
+        // restore the selection captured by that topology edit.
+        document.selected_edge = Some(0);
+        let b = document.edges.as_ref().unwrap().get(1).unwrap();
+        document.delete_edges(&[1]).unwrap();
+        assert_eq!(document.selected_edge, Some(0));
+        document.selected_edge = Some(1);
+        document.undo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().get(1).unwrap(), b);
+        document.selected_edge = Some(1);
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().get(1).unwrap().p1[0], 2.0);
+    }
+
+    #[test]
+    fn invalid_collision_topology_preserves_state_selection_and_history() {
+        use crate::collision_edges::EdgeAddition;
+
+        fn addition() -> EdgeAddition {
+            EdgeAddition {
+                endpoints: [[10.0, 0.0, 0.0], [11.0, 0.0, 0.0]],
+                material: 0x20,
+            }
+        }
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        document.selected_edge = Some(1);
+        let initial = state_snapshot(&document);
+        let revision = document.revision();
+
+        let error = document
+            .add_edges(&[
+                addition(),
+                EdgeAddition {
+                    endpoints: [[20.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+                    material: 0x10,
+                },
+            ])
+            .unwrap_err();
+        assert!(error.to_string().contains("too close"), "{error:#}");
+        assert_eq!(state_snapshot(&document), initial);
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (0, 0));
+
+        let error = document.delete_edges(&[0, 99]).unwrap_err();
+        assert!(error.to_string().contains("does not exist"), "{error:#}");
+        assert_eq!(state_snapshot(&document), initial);
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (0, 0));
+
+        let error = document.delete_edges(&[0, 1, 2]).unwrap_err();
+        assert!(error.to_string().contains("last usable"), "{error:#}");
+        assert!(document.delete_edges(&[]).is_err());
+        assert_eq!(state_snapshot(&document), initial);
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (0, 0));
+
+        // A working batch keeps earlier prepared edits isolated when a later
+        // step is invalid, and the document still sees none of them.
+        let mut working = document.working_state();
+        assert_eq!(working.add_edges(&[addition()]).unwrap(), [3]);
+        assert_eq!(
+            working
+                .replace_edges(&[collision_edges::EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x50),
+                }])
+                .unwrap(),
+            [0]
+        );
+        assert!(working.delete_edges(&[0, 99]).is_err());
+        drop(working);
+        assert_eq!(state_snapshot(&document), initial);
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (0, 0));
+
+        document.edges = None;
+        let error = document.add_edges(&[addition()]).unwrap_err();
+        assert!(error.to_string().contains("no EDG"), "{error:#}");
+        let error = document.delete_edges(&[0]).unwrap_err();
+        assert!(error.to_string().contains("no EDG"), "{error:#}");
+    }
+
+    #[test]
+    fn working_state_commits_collision_topology_as_one_compound_history_entry() {
+        use crate::collision_edges::EdgeAddition;
+        use nfs_formats::edg::EdgeSegment;
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        document.selected_edge = Some(1);
+        let initial = state_snapshot(&document);
+
+        let mut working = document.working_state();
+        assert_eq!(
+            working
+                .add_edges(&[EdgeAddition {
+                    endpoints: [[10.0, 0.0, 0.0], [11.0, 0.0, 0.0]],
+                    material: 0x30,
+                }])
+                .unwrap(),
+            [3]
+        );
+        assert_eq!(
+            working
+                .replace_edges(&[collision_edges::EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x50),
+                }])
+                .unwrap(),
+            [0]
+        );
+        assert_eq!(working.delete_edges(&[0]).unwrap(), [0]);
+        working.finish().commit(&mut document);
+
+        assert_eq!(document.revision(), 1);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(3));
+        assert_eq!(document.selected_edge, Some(0));
+        let records: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].1.p1[0], 1.0);
+        assert_eq!(records[2].1.tag, 0x30);
+        assert!(document.has_edge_changes());
+
+        document.undo();
+        assert_eq!(state_snapshot(&document), initial);
+        assert_eq!(document.revision(), 2);
+        assert_eq!(document.history_lengths(), (0, 1));
+
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        let redone: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        assert_eq!(redone, records);
+        assert_eq!(document.revision(), 3);
+        assert_eq!(document.history_lengths(), (1, 0));
+    }
+
+    #[test]
+    fn collision_topology_redoes_a_second_compaction_and_clears_redo() {
+        use crate::collision_edges::{EdgeAddition, EdgeReplacement};
+        use nfs_formats::edg::EdgeSegment;
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        let initial: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        document.selected_edge = Some(1);
+
+        let mut working = document.working_state();
+        assert_eq!(working.delete_edges(&[0]).unwrap(), [0]);
+        working.finish().commit(&mut document);
+        assert_eq!(document.selected_edge, Some(0));
+        let once: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        assert_eq!(once.len(), 2);
+        assert_eq!(once[0].1.p1[0], 1.0);
+
+        // Select the survivor before the second deletion so the compound edit
+        // records a remap from ID 1 to its twice-compacted ID 0.
+        document.selected_edge = Some(1);
+        let mut working = document.working_state();
+        assert_eq!(working.delete_edges(&[0]).unwrap(), [0]);
+        working.finish().commit(&mut document);
+        assert_eq!(document.selected_edge, Some(0));
+        let twice: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        assert_eq!(twice.len(), 1);
+        assert_eq!(twice[0].0, 0);
+        assert_eq!(twice[0].1.p1[0], 2.0);
+
+        // The survivor is reachable and replaceable through the twice-compacted ID.
+        assert_eq!(document.edges.as_ref().unwrap().get(0).unwrap(), twice[0].1);
+        assert_eq!(
+            document
+                .replace_edges(&[EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x40),
+                }])
+                .unwrap(),
+            [0]
+        );
+        let replaced: Vec<(usize, EdgeSegment)> = document.edges.as_ref().unwrap().iter().collect();
+        assert_eq!(replaced.len(), 1);
+        assert_eq!(replaced[0].0, 0);
+        assert_eq!(replaced[0].1.tag, 0x4000_0040);
+        assert_eq!(replaced[0].1.p1, [2.0, -0.0, 0.0]);
+        assert_eq!(replaced[0].1.p2, [2.0, 0.0, 5.0]);
+
+        document.undo();
+        document.undo();
+        assert_eq!(document.selected_edge, Some(1));
+        assert_eq!(document.edges.as_ref().unwrap().get(1).unwrap().p1[0], 2.0);
+        document.undo();
+        assert_eq!(document.selected_edge, Some(1));
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            initial
+        );
+        assert_eq!(document.history_lengths(), (0, 3));
+
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            once
+        );
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            twice
+        );
+        assert!(document.can_redo());
+
+        // Redo the replacement against the twice-compacted survivor ID and
+        // check its whole effective sequence and the retained selection.
+        document.redo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            replaced
+        );
+        assert!(!document.can_redo());
+
+        // Undo it again so the new edit has a real pending redo to clear.
+        document.undo();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(
+            document.edges.as_ref().unwrap().iter().collect::<Vec<_>>(),
+            twice
+        );
+        assert!(document.can_redo());
+
+        // A new edit after the redos clears the pending replacement redo.
+        assert_eq!(
+            document
+                .add_edges(&[EdgeAddition {
+                    endpoints: [[20.0, 0.0, 0.0], [21.0, 0.0, 0.0]],
+                    material: 0x20,
+                }])
+                .unwrap(),
+            [1]
+        );
+        assert!(!document.can_redo());
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().len(), 2);
+    }
+
+    /// Build a synthetic generated circuit whose road, textures, start scenes
+    /// and racing lines pass the staging preflight. The source EDG keeps a
+    /// custom opaque header and legacy tag bytes so byte preservation is
+    /// observable. Sections in `gap_sections` are declared as intentional right
+    /// barrier gaps after the source EDG is generated, leaving manual records
+    /// that staging must keep.
+    fn collision_topology_staging_fixture(root: &Path, gap_sections: &[usize]) -> Document {
+        use crate::{
+            circuit::{self, Circuit},
+            collision_edges::CollisionEdges,
+            textures::test_support::archive,
+        };
+
+        const CAMERAS: &str = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nTopology camera\n";
+
+        let id = "coastal";
+        let mut document = coastal_fixture(root, &[0; nfs_formats::career::TRACK_RECORD_SIZE]);
+        let marker = root.join(circuit::marker(id));
+        let mut route: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+        let slices = serde_json::from_value::<Circuit>(route.clone())
+            .unwrap()
+            .slices()
+            .unwrap();
+        route["start_position"] = serde_json::json!(slices[0].center.to_array());
+        // Prepare the source EDG before declaring gaps: the file therefore
+        // holds manual walls on sections that the route later declares open.
+        let mut route_source = route.clone();
+        route_source["right_barrier_gaps"] = serde_json::json!([]);
+        let source: Circuit = serde_json::from_value(route_source).unwrap();
+        let prepared = source.prepare_gameplay().unwrap();
+        route["right_barrier_gaps"] = serde_json::json!(
+            gap_sections
+                .iter()
+                .map(|&section| serde_json::json!({
+                    "first_section": section,
+                    "end_section": section + 1,
+                }))
+                .collect::<Vec<_>>()
+        );
+        let circuit: Circuit = serde_json::from_value(route).unwrap();
+
+        let mut edg = prepared.edges;
+        let header = 0xfeed_face_u32;
+        edg[..4].copy_from_slice(&header.to_le_bytes());
+        for index in 0..(edg.len() - 4) / 28 {
+            let start = 4 + index * 28;
+            let material = u32::from(edg[start]);
+            let high = 0x10 + (index as u32 % 0x60);
+            let tag = (high << 8) | material;
+            edg[start..start + 4].copy_from_slice(&tag.to_le_bytes());
+        }
+
+        write_resource(
+            &document.installation,
+            &document.files.geometry,
+            &document.track_geometry,
+        );
+        write_resource(&document.installation, &document.files.fsh, &archive());
+        write_resource(
+            &document.installation,
+            &document.files.geometry.with_extension("env"),
+            &archive(),
+        );
+        write_resource(
+            &document.installation,
+            document.files.camera_scene.as_deref().unwrap(),
+            CAMERAS.as_bytes(),
+        );
+        write_resource(
+            &document.installation,
+            document.files.object_scene.as_deref().unwrap(),
+            &prepared.scenes[0],
+        );
+        write_resource(
+            &document.installation,
+            &PathBuf::from(format!("GameData/Track/{id}_bstart.scn")),
+            &prepared.scenes[1],
+        );
+        for (backs, line) in [false, true].into_iter().zip(&prepared.lines) {
+            write_resource(&document.installation, &circuit::line_path(id, backs), line);
+        }
+        let edg_relative = PathBuf::from(format!("GameData/Track/{id}.edg"));
+        write_resource(&document.installation, &edg_relative, &edg);
+        write_resource(
+            &document.installation,
+            &circuit::marker(id),
+            &serde_json::to_vec(&circuit).unwrap(),
+        );
+
+        document.files.edg = Some(edg_relative);
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        document
+    }
+
+    fn tree_fingerprint(root: &Path) -> BTreeMap<PathBuf, u64> {
+        use std::hash::{Hash, Hasher};
+
+        fn visit(root: &Path, directory: &Path, hashes: &mut BTreeMap<PathBuf, u64>) {
+            let mut entries: Vec<_> = fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    visit(root, &path, hashes);
+                    continue;
+                }
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                fs::read(&path).unwrap().hash(&mut hasher);
+                hashes.insert(path.strip_prefix(root).unwrap().to_owned(), hasher.finish());
+            }
+        }
+
+        let mut hashes = BTreeMap::new();
+        visit(root, root, &mut hashes);
+        hashes
+    }
+
+    fn tree_contents(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let mut entries: Vec<_> = fs::read_dir(directory)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .collect();
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    visit(root, &path, files);
+                } else {
+                    files.insert(
+                        path.strip_prefix(root).unwrap().to_owned(),
+                        fs::read(&path).unwrap(),
+                    );
+                }
+            }
+        }
+
+        let mut files = BTreeMap::new();
+        visit(root, root, &mut files);
+        files
+    }
+
+    fn edg_record(bytes: &[u8], index: usize) -> &[u8] {
+        &bytes[4 + index * 28..4 + (index + 1) * 28]
+    }
+
+    pub(crate) fn with_unchanged_sources<T>(roots: &[&Path], operation: impl FnOnce() -> T) -> T {
+        let before: Vec<_> = roots
+            .iter()
+            .map(|root| (tree_fingerprint(root), tree_contents(root)))
+            .collect();
+        let result = operation();
+        for (root, (hashes, bytes)) in roots.iter().zip(before) {
+            assert_eq!(tree_fingerprint(root), hashes, "{}", root.display());
+            assert_eq!(tree_contents(root), bytes, "{}", root.display());
+        }
+        result
+    }
+
+    pub(crate) fn circuit_template(root: &Path) {
+        use crate::{circuit, circuit_registration as registration, import::package_track_path};
+
+        let mut catalogue = vec![0; nfs_formats::career::TRACK_RECORD_SIZE];
+        catalogue[0] = 1;
+        catalogue[4] = 5;
+        catalogue[8..15].copy_from_slice(b"coastal");
+        catalogue[0x6e] = 1;
+        let fixture = coastal_fixture(root, &catalogue);
+        let textures = crate::textures::test_support::archive();
+        for (suffix, bytes) in [
+            (".crp", fixture.track_geometry.as_slice()),
+            (".fsh", textures.as_slice()),
+            (".env", textures.as_slice()),
+            ("_cameras.scn", SOURCE.as_bytes()),
+        ] {
+            write_resource(root, &package_track_path("coastal", suffix), bytes);
+        }
+        write_resource(
+            root,
+            Path::new(registration::LOCALE),
+            &registration::tests::locale(5, [b"Coastal", b"Cote"]),
+        );
+        write_resource(
+            root,
+            Path::new(registration::ENHANCED_LOCALE),
+            &registration::tests::locale(60, [b"Enhanced", b"Ameliore"]),
+        );
+        write_resource(root, Path::new(registration::RECORDS), &catalogue);
+        for (extension, bytes) in [
+            ("txt", b"fixture sky\n".as_slice()),
+            ("bin", b"fixture sky binary".as_slice()),
+            ("fsh", textures.as_slice()),
+        ] {
+            write_resource(root, &circuit::sky_path("coastal", extension), bytes);
+        }
+    }
+
+    pub(crate) fn reopen_circuit(root: &Path, id: &str) -> Document {
+        let track = crate::import::Installation::discover(root)
+            .unwrap()
+            .load(id)
+            .unwrap();
+        assert_eq!(track.files.id, id);
+        let mut document =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        document.load_objects(track.objects, track.object_scene, track.track_geometry);
+        document.load_assets(track.assets);
+        document.load_textures(track.texture_catalog);
+        document.edges = track.edges;
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.history_lengths(), (0, 0));
+        document
+    }
+
+    fn replace_circuit_route(document: &mut Document, route: &crate::circuit::Circuit) {
+        use circuit_update::{CircuitUpdateGameplay, IndexedReplacements};
+
+        let prepared = document
+            .prepare_circuit_replacement(route.clone(), |_| CircuitUpdateGameplay {
+                effective: route.gameplay.clone(),
+                indexed: IndexedReplacements::default(),
+            })
+            .unwrap();
+        let revision = document.revision();
+        assert!(
+            document
+                .commit_circuit_replacement(prepared)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(document.revision(), revision + 1);
+        assert!(document.has_unsaved_changes());
+    }
+
+    const AUTHORED_SCENERY: &str = "Authored scenery";
+
+    fn prepend_circuit_scenery(bytes: &[u8], scenery: Vec<crate::crp_export::NewPart>) -> Vec<u8> {
+        use crate::crp_export::{copy_parts, write_circuit};
+        use nfs_formats::crp::{Crp, tags};
+
+        let crp = Crp::parse(bytes).unwrap();
+        let mut articles = vec![scenery];
+        for article in crp.articles(bytes).unwrap() {
+            articles.push(copy_parts(&crp, bytes, &article.parts).unwrap());
+        }
+        let levels = crp
+            .level
+            .iter()
+            .filter(|entry| !entry.is_level(tags::ARTI))
+            .chain(&crp.material_entries);
+        write_circuit(articles, copy_parts(&crp, bytes, levels).unwrap()).unwrap()
+    }
+
+    fn seed_circuit_scenery(root: &Path, id: &str) -> Vec<crate::crp_export::NewPart> {
+        use crate::crp_export::{NewPart, copy_parts, primitive_parts, sort_parts};
+        use nfs_formats::crp::{Crp, tags};
+
+        let path = crate::import::package_track_path(id, ".crp");
+        let bytes = fs::read(root.join(&path)).unwrap();
+        let crp = Crp::parse(&bytes).unwrap();
+        let (article, mut geometry) = crp
+            .articles(&bytes)
+            .unwrap()
+            .into_iter()
+            .find_map(|article| {
+                let geometry = crp.article_geometry(&bytes, &article).unwrap();
+                geometry
+                    .name
+                    .starts_with("Circuit surface ")
+                    .then_some((article, geometry))
+            })
+            .unwrap();
+        let mut scenery = copy_parts(&crp, &bytes, [article.level(tags::BASE).unwrap()]).unwrap();
+        scenery.push(NewPart::level(
+            tags::NAME,
+            format!("{AUTHORED_SCENERY}\0").into_bytes(),
+        ));
+        for primitive in &mut geometry.primitives {
+            for position in &mut primitive.positions {
+                position[0] += 300.0;
+            }
+        }
+        scenery.extend(primitive_parts(&geometry.primitives).unwrap());
+        sort_parts(&mut scenery[2..]);
+        // Put it before the generated runs so its ID can survive a shrink.
+        write_resource(
+            root,
+            &path,
+            &prepend_circuit_scenery(&bytes, scenery.clone()),
+        );
+        scenery
+    }
+
+    fn circuit_scenery(document: &Document) -> &Object {
+        let object = document
+            .objects()
+            .find(|object| object.name == AUTHORED_SCENERY)
+            .unwrap();
+        assert_eq!(object.source, MeshKey::Crp(0));
+        object
+    }
+
+    fn add_circuit_placement(document: &mut Document) -> usize {
+        let tag = u32::from_le_bytes(*b"PROP");
+        document.load_assets(vec![crate::objects::LibraryAsset {
+            tag,
+            name: "Authored placement".to_owned(),
+            fourcc: "PROP".to_owned(),
+        }]);
+        document
+            .create_object(tag, [20.0, 0.0, 30.0], [0.0; 3])
+            .unwrap()
+            .object
+            .unwrap()
+            .id
+    }
+
+    #[test]
+    fn pending_route_and_object_edits_both_require_staging() {
+        use crate::{
+            circuit::{self, tests::oval},
+            document::circuit_update::tests::resized,
+        };
+
+        let template_root = tempfile::tempdir().unwrap();
+        let packages = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        circuit_template(template_root.path());
+        let original = oval();
+        let source = circuit::generate(
+            &original,
+            template_root.path(),
+            "coastal",
+            packages.path(),
+            &[],
+        )
+        .unwrap();
+        let replacement = resized(&original);
+        with_unchanged_sources(&[template_root.path(), &source], || {
+            let mut document = reopen_circuit(&source, &original.id);
+            let id = add_circuit_placement(&mut document);
+            document.scale_object(id, [2.0; 3]).unwrap();
+            let clone = document
+                .duplicate_object(id, [5.0, 0.0, 0.0])
+                .unwrap()
+                .object_ids[0];
+            let clone_placement = document.object(clone).unwrap().placement();
+            replace_circuit_route(&mut document, &replacement);
+            assert!(!document.has_in_place_changes());
+            assert!(document.has_pending_staged_object_edits());
+            let report = document.save_changes();
+            assert!(report.saved.is_empty());
+            assert_eq!(
+                report.failed,
+                ["Stage the regenerated circuit to save its changes"]
+            );
+
+            document.undo();
+            assert!(document.has_in_place_changes());
+            let report = document.save_changes();
+            assert!(report.saved.is_empty());
+            assert_eq!(
+                report.failed,
+                [
+                    "Cannot prepare save: Pending object scale, clone or ground snap edits require Stage track"
+                ]
+            );
+            document.redo();
+
+            let staged = document.stage_track(staging.path()).unwrap();
+            assert!(document.has_unsaved_changes());
+            assert_eq!(document.object(clone).unwrap().placement(), clone_placement);
+            let reopened = reopen_circuit(&staged, &original.id);
+            assert!(
+                reopened
+                    .objects()
+                    .any(|object| object.placement() == clone_placement)
+            );
+            assert_eq!(
+                reopened.generated_circuit().unwrap().unwrap().centerline,
+                replacement.centerline
+            );
+        });
+    }
+
+    #[test]
+    fn updated_circuit_stages_and_reopens_under_its_original_identity() {
+        use crate::{
+            circuit::{self, tests::oval},
+            circuit_gameplay::{Direction, EffectiveRacingLine, merge_start_scene},
+            circuit_registration as registration,
+            collision_edges::CollisionEdges,
+            document::circuit_update::tests::resized,
+            import::package_track_path,
+            validation::ValidationFailed,
+        };
+
+        let template_root = tempfile::tempdir().unwrap();
+        let packages = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        circuit_template(template_root.path());
+        let mut original = oval();
+        original.gameplay.direction = Some(Direction::Forward);
+        let id = original.id.as_str();
+        let native = |suffix| package_track_path(id, suffix);
+        let source = with_unchanged_sources(&[template_root.path()], || {
+            circuit::generate(
+                &original,
+                template_root.path(),
+                "coastal",
+                packages.path(),
+                &[],
+            )
+            .unwrap_or_else(|error| panic!("cannot generate fixture: {error:#}"))
+        });
+        // A legacy map in the source distinguishes regeneration from copying.
+        write_resource(&source, &native(".map"), b"[header]\ncount=0\n");
+        let scenery = seed_circuit_scenery(&source, id);
+        let roots = [template_root.path(), source.as_path()];
+        let mut document = with_unchanged_sources(&roots, || reopen_circuit(&source, id));
+        let scenery_id = circuit_scenery(&document).id;
+        let placement_id = with_unchanged_sources(&roots, || add_circuit_placement(&mut document));
+        let placement = document.object(placement_id).unwrap().clone();
+        let mut replacement = resized(&original);
+        replacement.width = Some(18.0);
+        assert!(replacement.slices().unwrap().len() > original.slices().unwrap().len());
+        with_unchanged_sources(&roots, || {
+            replace_circuit_route(&mut document, &replacement)
+        });
+        assert_eq!(circuit_scenery(&document).id, scenery_id);
+        let retained = document.object(placement_id).unwrap();
+        assert_eq!(retained.source, placement.source);
+        assert_eq!(retained.transform, placement.transform);
+        assert!(!document.geometry_objects_changed());
+        let reject_save = |document: &mut Document| {
+            assert!(document.has_unsaved_changes());
+            assert!(!document.has_in_place_changes());
+            assert!(document.can_stage_track());
+            let report = with_unchanged_sources(&roots, || document.save_changes());
+            assert!(report.saved.is_empty());
+            assert_eq!(
+                report.failed,
+                ["Stage the regenerated circuit to save its changes"]
+            );
+        };
+        reject_save(&mut document);
+        document.select(0);
+        let camera = [125.0, 7.0, 10.0];
+        with_unchanged_sources(&roots, || document.move_selected(camera).unwrap());
+        assert!(document.cameras_changed());
+        reject_save(&mut document);
+
+        let backward_line = replacement
+            .slices()
+            .unwrap()
+            .iter()
+            .map(|slice| (slice.center - slice.right).to_array())
+            .collect::<Vec<_>>();
+        with_unchanged_sources(&roots, || {
+            document
+                .set_racing_line(Direction::Backward, Some(backward_line.clone()))
+                .unwrap();
+        });
+        replacement.gameplay.backward_line = Some(backward_line);
+
+        reject_save(&mut document);
+        let authored_scene = document.scene_bytes().unwrap();
+        let authored_camera = document.camera_bytes().unwrap();
+
+        let revision = document.revision();
+        let staged = with_unchanged_sources(&roots, || {
+            document
+                .stage_track(staging.path())
+                .unwrap_or_else(|error| panic!("cannot stage regenerated fixture: {error:#}"))
+        });
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), (4, 0));
+        reject_save(&mut document);
+
+        let expected = replacement.prepare_road().unwrap();
+        assert_ne!(expected.gameplay.lines[0], expected.gameplay.lines[1]);
+        let source_geometry = fs::read(source.join(native(".crp"))).unwrap();
+        let raw_geometry = expected.geometry(&source_geometry).unwrap();
+        let (geometry, _) =
+            crate::crp_export::static_circuit(&raw_geometry, id, &[], false).unwrap();
+        let geometry = prepend_circuit_scenery(&geometry, scenery);
+        let mut regenerated = BTreeMap::from([
+            (native(".crp"), geometry),
+            (native(".map"), expected.map.to_vec()),
+            (native(".edg"), expected.gameplay.edges.clone()),
+            (native("_cameras.scn"), authored_camera),
+            (
+                circuit::marker(id),
+                serde_json::to_vec(&replacement).unwrap(),
+            ),
+        ]);
+        for (index, suffix) in ["_fstart.scn", "_bstart.scn"].into_iter().enumerate() {
+            assert_ne!(
+                expected.gameplay.scenes[index],
+                original.prepare_gameplay().unwrap().scenes[index]
+            );
+            regenerated.insert(
+                native(suffix),
+                merge_start_scene(&authored_scene, &expected.gameplay.scenes[index]).unwrap(),
+            );
+            regenerated.insert(
+                circuit::line_path(id, index == 1),
+                expected.gameplay.lines[index].clone(),
+            );
+        }
+        let mut source_hashes = tree_fingerprint(&source);
+        let mut staged_hashes = tree_fingerprint(&staged);
+        let report = Path::new("validation/report.json");
+        assert!(source_hashes.remove(report).is_some());
+        assert!(staged_hashes.remove(report).is_some());
+        assert_eq!(
+            source_hashes.keys().collect::<Vec<_>>(),
+            staged_hashes.keys().collect::<Vec<_>>()
+        );
+        for (path, bytes) in &regenerated {
+            let actual = fs::read(staged.join(path)).unwrap();
+            assert!(
+                actual == *bytes,
+                "{} differs from generator output",
+                path.display()
+            );
+            assert_ne!(
+                source_hashes[path],
+                staged_hashes[path],
+                "{}",
+                path.display()
+            );
+            source_hashes.remove(path).unwrap();
+            staged_hashes.remove(path).unwrap();
+        }
+        assert_eq!(source_hashes, staged_hashes);
+        for path in source_hashes.keys() {
+            assert_eq!(
+                fs::read(source.join(path)).unwrap(),
+                fs::read(staged.join(path)).unwrap()
+            );
+        }
+        let registrations = registration::registrations(&staged).unwrap();
+        assert_eq!(registrations.len(), 1);
+        let registered_files = registration::saved_files(&staged, &registrations).unwrap();
+        assert_eq!(registered_files.len(), 4);
+        let catalogue = fs::read(staged.join(registration::CATALOGUE)).unwrap();
+        let entries = nfs_formats::career::parse_track_table(&catalogue).unwrap();
+        assert_eq!(entries[1].file, id);
+        assert!(entries[1].circuit);
+
+        let staged_roots = [roots[0], roots[1], staged.as_path()];
+        let reopened = with_unchanged_sources(&staged_roots, || reopen_circuit(&staged, id));
+        assert_eq!(reopened.camera_positions().next(), Some(camera));
+        assert_eq!(
+            circuit_scenery(&reopened).transform,
+            circuit_scenery(&document).transform
+        );
+        assert_eq!(reopened.track_geometry, regenerated[&native(".crp")]);
+        assert_eq!(
+            reopened
+                .generated_circuit()
+                .unwrap()
+                .unwrap()
+                .slices()
+                .unwrap()
+                .len(),
+            expected.slices.len()
+        );
+        for (index, direction) in [Direction::Forward, Direction::Backward]
+            .into_iter()
+            .enumerate()
+        {
+            let EffectiveRacingLine::Generated(line) = reopened.racing_line(direction).unwrap()
+            else {
+                panic!("{direction:?} lost generated route authorship");
+            };
+            let positions = line
+                .points
+                .iter()
+                .map(|&[x, _, z]| [x, z])
+                .collect::<Vec<_>>();
+            let expected_line =
+                nfs_formats::ais::RacingLine::parse(&expected.gameplay.lines[index]).unwrap();
+            assert_eq!(positions, expected_line.points);
+        }
+        let edges = reopened.edges.as_ref().unwrap();
+        let expected_edges = CollisionEdges::parse(expected.gameplay.edges.clone()).unwrap();
+        assert_eq!(edges.serialize().unwrap(), expected.gameplay.edges);
+        assert_eq!(edges.len(), expected.slices.len() * 2);
+        for ((id, edge), (expected_id, expected_edge)) in edges.iter().zip(expected_edges.iter()) {
+            assert_eq!(id, expected_id);
+            assert_eq!(edge.tag, expected_edge.tag);
+            assert_eq!(
+                edge.p1.map(f32::to_bits),
+                expected_edge.p1.map(f32::to_bits)
+            );
+            assert_eq!(
+                edge.p2.map(f32::to_bits),
+                expected_edge.p2.map(f32::to_bits)
+            );
+        }
+        assert!(
+            reopened
+                .objects()
+                .any(|object| object.source == placement.source
+                    && object.transform == placement.transform)
+        );
+
+        with_unchanged_sources(&staged_roots, || {
+            assert_eq!(document.delete_edges(&[20]).unwrap(), [20]);
+        });
+        let error = with_unchanged_sources(&staged_roots, || document.stage_track(staging.path()))
+            .unwrap_err();
+        let failed = error
+            .downcast_ref::<ValidationFailed>()
+            .unwrap_or_else(|| panic!("{error:#}"));
+        assert!(!failed.report.publishable);
+        assert!(
+            failed
+                .report
+                .diagnostics
+                .iter()
+                .any(|entry| entry.code == "barrier_missing" && entry.sample_index == Some(10))
+        );
+        let mut outputs = fs::read_dir(staging.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path().canonicalize().unwrap())
+            .collect::<Vec<_>>();
+        outputs.sort();
+        let mut expected_outputs = [staged.clone(), failed.package.clone()];
+        expected_outputs.sort();
+        assert_eq!(outputs, expected_outputs);
+
+        for _ in 0..5 {
+            with_unchanged_sources(&staged_roots, || document.undo());
+        }
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.history_lengths(), (0, 5));
+        assert_eq!(
+            serde_json::to_vec(&*document.generated_circuit().unwrap().unwrap()).unwrap(),
+            fs::read(source.join(circuit::marker(id))).unwrap()
+        );
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            fs::read(source.join(native(".edg"))).unwrap()
+        );
+        for _ in 0..4 {
+            with_unchanged_sources(&staged_roots, || document.redo());
+        }
+        assert!(document.has_unsaved_changes());
+        let restaged =
+            with_unchanged_sources(&staged_roots, || document.stage_track(staging.path())).unwrap();
+        assert_eq!(tree_contents(&restaged), tree_contents(&staged));
+    }
+
+    #[test]
+    fn shrinking_a_generated_circuit_remaps_surviving_objects_and_retires_excess_runs() {
+        use crate::{
+            circuit::{self, tests::oval},
+            crp_export::{copy_parts, write_circuit},
+            document::circuit_update::tests::resized,
+        };
+        use nfs_formats::crp::Crp;
+
+        let template = tempfile::tempdir().unwrap();
+        let packages = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        circuit_template(template.path());
+        let smaller = oval();
+        let larger = resized(&smaller);
+        let id = larger.id.as_str();
+        let source = with_unchanged_sources(&[template.path()], || {
+            circuit::generate(&larger, template.path(), "coastal", packages.path(), &[]).unwrap()
+        });
+        let scenery = seed_circuit_scenery(&source, id);
+        let roots = [template.path(), source.as_path()];
+        let mut document = with_unchanged_sources(&roots, || reopen_circuit(&source, id));
+        let scenery_id = circuit_scenery(&document).id;
+        let placement_id = with_unchanged_sources(&roots, || add_circuit_placement(&mut document));
+        let placement = document.object(placement_id).unwrap().clone();
+        let assert_preserved = |document: &Document| {
+            assert_eq!(circuit_scenery(document).id, scenery_id);
+            let current = document.object(placement_id).unwrap();
+            assert_eq!(current.source, placement.source);
+            assert_eq!(current.transform, placement.transform);
+        };
+        let generated_objects = |document: &Document| {
+            document
+                .objects()
+                .filter(|object| object.name.starts_with("Circuit surface "))
+                .map(|object| (object.id, (object.name.clone(), object.source)))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let before = generated_objects(&document);
+        let excess = *before.last_key_value().unwrap().0;
+        document.selected_object_id = Some(excess);
+        with_unchanged_sources(&roots, || replace_circuit_route(&mut document, &smaller));
+        assert_preserved(&document);
+        let after = generated_objects(&document);
+        assert!(after.len() < before.len());
+        assert!(
+            after
+                .iter()
+                .any(|(id, (_, source))| before[id].1 != *source)
+        );
+        assert_eq!(document.selected_object_id, None);
+        for (&id, (name, _)) in &before {
+            if let Some((new_name, _)) = after.get(&id) {
+                assert_eq!(new_name, name);
+            } else {
+                assert!(document.object(id).is_none());
+                assert_eq!(document.objects[id].source, MeshKey::Retired);
+            }
+        }
+        let staged =
+            with_unchanged_sources(&roots, || document.stage_track(staging.path())).unwrap();
+        let staged_roots = [roots[0], roots[1], staged.as_path()];
+        let reopened = with_unchanged_sources(&staged_roots, || reopen_circuit(&staged, id));
+        assert_eq!(
+            circuit_scenery(&reopened).transform,
+            circuit_scenery(&document).transform
+        );
+        assert!(
+            reopened
+                .objects()
+                .any(|object| object.source == placement.source
+                    && object.transform == placement.transform)
+        );
+        let bytes = &reopened.track_geometry;
+        let crp = Crp::parse(bytes).unwrap();
+        let articles = crp.articles(bytes).unwrap();
+        // Compare the authored article independently of its offsets in the staged CRP.
+        let staged_scenery = copy_parts(&crp, bytes, &articles[0].parts).unwrap();
+        assert_eq!(
+            write_circuit(vec![staged_scenery], vec![]).unwrap(),
+            write_circuit(vec![scenery], vec![]).unwrap()
+        );
+        let mut reopened_objects = generated_objects(&reopened)
+            .into_values()
+            .collect::<Vec<_>>();
+        for (name, source) in after.values() {
+            let MeshKey::Crp(article) = source else {
+                panic!("{name} has no CRP article");
+            };
+            assert_eq!(
+                crp.article_geometry(bytes, &articles[*article])
+                    .unwrap()
+                    .name,
+                *name
+            );
+            let index = reopened_objects
+                .iter()
+                .position(|pair| pair == &(name.clone(), *source))
+                .unwrap();
+            reopened_objects.swap_remove(index);
+        }
+        assert!(reopened_objects.is_empty());
+        with_unchanged_sources(&staged_roots, || document.undo());
+        assert_preserved(&document);
+        assert_eq!(generated_objects(&document), before);
+        assert_eq!(document.selected_object_id, Some(excess));
+        assert_eq!(document.history_lengths(), (1, 1));
+        with_unchanged_sources(&staged_roots, || document.redo());
+        assert_preserved(&document);
+        assert_eq!(generated_objects(&document), after);
+        assert_eq!(document.selected_object_id, None);
+        assert!(document.has_unsaved_changes());
+    }
+
+    #[test]
+    fn collision_topology_stage_and_reopen_preserve_exact_bytes_and_history() {
+        use crate::{
+            collision_edges::{EdgeAddition, EdgeReplacement},
+            import::Installation,
+        };
+
+        let source = tempfile::tempdir().unwrap();
+        let staged = tempfile::tempdir().unwrap();
+        let restaged = tempfile::tempdir().unwrap();
+        let reopened_stage = tempfile::tempdir().unwrap();
+        let mut document = collision_topology_staging_fixture(source.path(), &[10, 40]);
+        // The initial fingerprint is the source state before every operation
+        // below; each operation checks it again immediately after it returns.
+        let source_hashes = tree_fingerprint(source.path());
+        let source_bytes = document.edges.as_ref().unwrap().serialize().unwrap();
+        let source_header = u32::from_le_bytes(source_bytes[..4].try_into().unwrap());
+        let source_records: Vec<_> = document
+            .edges
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|(_, edge)| edge)
+            .collect();
+        let source_count = source_records.len();
+        assert!(source_count > 80);
+        assert!(!document.has_unsaved_changes());
+
+        document.selected_edge = Some(81);
+        let additions = [
+            EdgeAddition {
+                endpoints: [[10.0, 0.0, 0.0], [10.0, 0.0, 5.0]],
+                material: 0x20,
+            },
+            EdgeAddition {
+                endpoints: [[-10.0, 0.0, 0.0], [-10.0, 0.0, 5.0]],
+                material: 0x30,
+            },
+        ];
+        assert_eq!(
+            document.add_edges(&additions).unwrap(),
+            [source_count, source_count + 1]
+        );
+        assert!(document.has_unsaved_changes());
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        // Two nonadjacent source records are removed in one edit. Both source
+        // sections are intentional gaps, so the edit itself and the package
+        // barrier remain valid.
+        assert_eq!(document.delete_edges(&[20, 80]).unwrap(), [20, 80]);
+        assert_eq!(document.selected_edge, Some(79));
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        let edited = document.edges.as_ref().unwrap().serialize().unwrap();
+        let mut expected = source_header.to_le_bytes().to_vec();
+        for id in 0..source_count {
+            if id == 20 || id == 80 {
+                continue;
+            }
+            expected.extend_from_slice(edg_record(&source_bytes, id));
+        }
+        for addition in &additions {
+            expected.extend(u32::from(addition.material).to_le_bytes());
+            expected.extend(crate::crp_export::floats(
+                addition.endpoints.into_iter().flatten(),
+            ));
+        }
+        assert_eq!(edited, expected);
+
+        let first = document.stage_track(staged.path()).unwrap();
+        assert_eq!(
+            fs::read(first.join("GameData/Track/coastal.edg")).unwrap(),
+            edited
+        );
+        assert!(document.has_unsaved_changes());
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        // The transient edge selection is not part of the staged EDG or any
+        // other resource.
+        document.selected_edge = None;
+        let second = document.stage_track(restaged.path()).unwrap();
+        assert_eq!(
+            fs::read(second.join("GameData/Track/coastal.edg")).unwrap(),
+            edited
+        );
+        assert_eq!(tree_contents(&first), tree_contents(&second));
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        let track = Installation::discover(&first)
+            .unwrap()
+            .load("coastal")
+            .unwrap();
+        let reopened_edges = track.edges.clone().unwrap();
+        assert_eq!(reopened_edges.serialize().unwrap(), edited);
+        assert_eq!(reopened_edges.len(), source_count);
+        let reopened_header = u32::from_le_bytes(
+            fs::read(first.join("GameData/Track/coastal.edg")).unwrap()[..4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(reopened_header, source_header);
+        for (new_id, (id, record)) in reopened_edges.iter().enumerate() {
+            assert_eq!(id, new_id);
+            if new_id < source_count - 2 {
+                let old_id = match new_id {
+                    0..=19 => new_id,
+                    20..=78 => new_id + 1,
+                    _ => new_id + 2,
+                };
+                assert_eq!(record.tag, source_records[old_id].tag);
+                assert_eq!(
+                    record.p1.map(f32::to_bits),
+                    source_records[old_id].p1.map(f32::to_bits)
+                );
+                assert_eq!(
+                    record.p2.map(f32::to_bits),
+                    source_records[old_id].p2.map(f32::to_bits)
+                );
+                assert_eq!(
+                    edg_record(&edited, new_id),
+                    edg_record(&source_bytes, old_id),
+                    "survivor {old_id} must keep its exact source bytes"
+                );
+            }
+        }
+        assert_eq!(reopened_edges.len(), source_count);
+        for (index, addition) in additions.iter().enumerate() {
+            let record = reopened_edges.get(source_count - 2 + index).unwrap();
+            assert_eq!(record.tag, u32::from(addition.material));
+            assert_eq!(record.p1, addition.endpoints[0]);
+            assert_eq!(record.p2, addition.endpoints[1]);
+        }
+        let materials: Vec<u8> = reopened_edges
+            .iter()
+            .map(|(_, edge)| edge.tag as u8)
+            .collect();
+        assert!(materials.contains(&0x20) && materials.contains(&0x30));
+        assert!(materials.iter().all(|material| {
+            collision_edges::MATERIALS
+                .iter()
+                .any(|&(value, _)| value == *material)
+        }));
+
+        let mut reopened =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        reopened.load_objects(track.objects, track.object_scene, track.track_geometry);
+        reopened.load_textures(track.texture_catalog);
+        reopened.edges = track.edges;
+        assert_eq!(reopened.selected_edge, None);
+        assert!(!reopened.has_unsaved_changes());
+        assert_eq!(
+            reopened.edges.as_ref().unwrap().serialize().unwrap(),
+            edited
+        );
+        let from_reopened = reopened.stage_track(reopened_stage.path()).unwrap();
+        assert_eq!(
+            fs::read(from_reopened.join("GameData/Track/coastal.edg")).unwrap(),
+            edited
+        );
+
+        // Undo both topology edits: the staged EDG returns to the exact source
+        // bytes and the document is clean. Redo restores the same edited bytes
+        // and staging still passes the barrier checks.
+        document.undo();
+        document.undo();
+        assert_eq!(document.selected_edge, Some(81));
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            source_bytes
+        );
+        assert!(!document.has_unsaved_changes());
+        let reverted = document.stage_track(staged.path()).unwrap();
+        assert_eq!(
+            fs::read(reverted.join("GameData/Track/coastal.edg")).unwrap(),
+            source_bytes
+        );
+        let reverted_track = Installation::discover(&reverted)
+            .unwrap()
+            .load("coastal")
+            .unwrap();
+        assert_eq!(
+            reverted_track.edges.unwrap().serialize().unwrap(),
+            source_bytes
+        );
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        document.redo();
+        document.redo();
+        assert_eq!(document.selected_edge, Some(79));
+        assert!(document.has_unsaved_changes());
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            edited
+        );
+        let redone = document.stage_track(staged.path()).unwrap();
+        assert_eq!(
+            fs::read(redone.join("GameData/Track/coastal.edg")).unwrap(),
+            edited
+        );
+        let redone_track = Installation::discover(&redone)
+            .unwrap()
+            .load("coastal")
+            .unwrap();
+        assert_eq!(
+            redone_track.edges.as_ref().unwrap().serialize().unwrap(),
+            edited
+        );
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        // A replacement remains valid after reopening and survives another
+        // staging cycle with the same survivor bytes.
+        let mut reopened = Document::new(
+            redone_track.root,
+            redone_track.files,
+            redone_track.camera_bytes,
+            &redone_track.scene,
+        )
+        .unwrap();
+        reopened.load_objects(
+            redone_track.objects,
+            redone_track.object_scene,
+            redone_track.track_geometry,
+        );
+        reopened.load_textures(redone_track.texture_catalog);
+        reopened.edges = redone_track.edges;
+        assert_eq!(
+            reopened
+                .replace_edges(&[EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x40),
+                }])
+                .unwrap(),
+            [0]
+        );
+        let replaced = reopened.edges.as_ref().unwrap().serialize().unwrap();
+        let replacement_stage = reopened.stage_track(staged.path()).unwrap();
+        assert_eq!(
+            fs::read(replacement_stage.join("GameData/Track/coastal.edg")).unwrap(),
+            replaced
+        );
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+    }
+
+    #[test]
+    fn collision_topology_barrier_diagnostics_keep_manual_edits_unpublished() {
+        use crate::{import::Installation, validation::Severity};
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut document = collision_topology_staging_fixture(source.path(), &[]);
+        // Recorded before the edit and verified after every operation below.
+        let source_hashes = tree_fingerprint(source.path());
+        let source_bytes = document.edges.as_ref().unwrap().serialize().unwrap();
+        let source_count = document.edges.as_ref().unwrap().len();
+        let removed = document.edges.as_ref().unwrap().get(20).unwrap();
+        assert!(!document.has_unsaved_changes());
+
+        assert_eq!(document.delete_edges(&[20]).unwrap(), [20]);
+        let edited = document.edges.as_ref().unwrap().serialize().unwrap();
+        assert_ne!(edited, source_bytes);
+        assert!(document.has_unsaved_changes());
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+
+        let error = document.stage_track(staging.path()).unwrap_err();
+        let failed = error
+            .downcast_ref::<crate::validation::ValidationFailed>()
+            .unwrap_or_else(|| panic!("unexpected error: {error:#}"));
+        assert!(!failed.report.publishable);
+        let errors: Vec<_> = failed
+            .report
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == Severity::Error)
+            .collect();
+        assert!(!errors.is_empty(), "{:#?}", failed.report.diagnostics);
+        assert!(
+            errors
+                .iter()
+                .all(|diagnostic| diagnostic.code.starts_with("barrier_")),
+            "geometry must remain valid: {:#?}",
+            failed.report.diagnostics
+        );
+        assert!(
+            errors.iter().any(|diagnostic| {
+                diagnostic.code == "barrier_missing"
+                    && diagnostic.sample_index == Some(10)
+                    && diagnostic.object.as_deref() == Some("right")
+            }),
+            "{:#?}",
+            failed.report.diagnostics
+        );
+        // The kept package carries the manually authored sequence. Staging
+        // must not regenerate the deleted barrier away.
+        assert_eq!(
+            fs::read(failed.package.join("GameData/Track/coastal.edg")).unwrap(),
+            edited
+        );
+        assert_eq!(document.edges.as_ref().unwrap().len(), source_count - 1);
+        assert!(
+            document
+                .edges
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|(_, edge)| edge != removed),
+            "the manual deletion is still authoritative"
+        );
+        assert!(document.has_unsaved_changes());
+        assert!(document.has_edge_changes());
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+        // Nothing was published beside the retained diagnostic package.
+        assert!(
+            fs::read_dir(staging.path())
+                .unwrap()
+                .flatten()
+                .all(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    !name.starts_with("track-") && !name.ends_with(".zip")
+                })
+        );
+
+        // Undo restores the package barrier; the same staging path publishes
+        // and the reopened file is byte-identical to the source.
+        document.undo();
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            source_bytes
+        );
+        assert!(!document.has_unsaved_changes());
+        let published = document.stage_track(staging.path()).unwrap();
+        assert_eq!(
+            fs::read(published.join("GameData/Track/coastal.edg")).unwrap(),
+            source_bytes
+        );
+        let reopened = Installation::discover(&published)
+            .unwrap()
+            .load("coastal")
+            .unwrap();
+        assert_eq!(reopened.edges.unwrap().serialize().unwrap(), source_bytes);
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+    }
+
+    #[test]
+    fn failed_working_preparation_preserves_document_state() {
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        document.select(0);
+        let initial = state_snapshot(&document);
+        let revision = document.revision();
+        let undo = document.undo.len();
+        let redo = document.redo.len();
+
+        let mut working = document.working_state();
+        working.move_camera(0, [5.0, 5.0, 5.0]).unwrap();
+        working.edit_object(2, ObjectEdit::Delete).unwrap();
+        let error = working
+            .edit_object(2, ObjectEdit::Move([0.0; 3]))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Object does not exist");
+        assert!(
+            working
+                .move_camera(1, [0.0; 3])
+                .unwrap_err()
+                .is::<EditConflict>()
+        );
+        drop(working);
+
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.undo.len(), undo);
+        assert_eq!(document.redo.len(), redo);
+        assert_eq!(state_snapshot(&document), initial);
+        assert_eq!(document.selected, Some(0));
+        assert!(!document.has_unsaved_changes());
+    }
+
+    #[test]
+    fn working_state_validates_sequential_targets_and_groups() {
+        let source = tempfile::tempdir().unwrap();
+        let mut document = batch_fixture(source.path());
+        let initial = state_snapshot(&document);
+
+        let mut working = document.working_state();
+        assert!(
+            working
+                .edit_object(0, ObjectEdit::Move([30.0, 0.0, 30.0]))
+                .unwrap()
+                .changed
+        );
+        let rotated = working
+            .edit_object(1, ObjectEdit::Rotate([0.0, 90.0, 0.0]))
+            .unwrap();
+        let rotated = rotated.object.unwrap();
+        assert_eq!(rotated.transform.position, [30.0, 0.0, 30.0]);
+        assert_eq!(rotated.transform.rotation_degrees, [0.0, 90.0, 0.0]);
+        assert_eq!(
+            working
+                .replace_edges(&[collision_edges::EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x20),
+                }])
+                .unwrap(),
+            [0]
+        );
+        assert_eq!(
+            working
+                .replace_edges(&[collision_edges::EdgeReplacement {
+                    id: 0,
+                    endpoints: None,
+                    material: Some(0x30),
+                }])
+                .unwrap(),
+            [0]
+        );
+        assert!(
+            working
+                .assign_surfaces(
+                    &[SurfaceAssignment {
+                        first_section: 0,
+                        end_section: 2,
+                        surface_type: 5,
+                    }],
+                    &[],
+                )
+                .unwrap()
+                .0
+        );
+        let (changed, surfaces) = working
+            .assign_surfaces(
+                &[SurfaceAssignment {
+                    first_section: 1,
+                    end_section: 3,
+                    surface_type: 3,
+                }],
+                &[],
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(surfaces[1].surface_type, 3);
+        assert!(working.edit_object(2, ObjectEdit::Delete).unwrap().changed);
+        assert!(
+            working
+                .edit_object(2, ObjectEdit::Rotate([0.0; 3]))
+                .is_err()
+        );
+        working.finish().commit(&mut document);
+
+        assert_eq!(document.revision(), 1);
+        assert_eq!(document.undo.len(), 1);
+        document.undo();
+        assert_eq!(state_snapshot(&document), initial);
     }
 
     #[test]

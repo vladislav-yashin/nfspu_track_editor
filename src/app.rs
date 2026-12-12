@@ -1,11 +1,12 @@
 use crate::{
+    asset_preview::PreviewSnapshot,
     circuit::{self, Circuit},
     collision_edges::{CollisionEdges, EffectiveEdge, MATERIALS, material_name},
     document::{Document, HistoryAction, ObjectEdit, Position},
     import::{Installation, LoadPolicy, SurfaceMaterial, SurfaceTexture, drawable_articles},
     mcp::{
-        BoundViewport, Endpoint, OpenTrackCommand, OpenTrackTarget, SharedDocument, UiCommand,
-        UiCommandKind, UiFailure, ViewportRequest,
+        AssetPreviewCommand, BoundAssetPreview, BoundViewport, Endpoint, OpenTrackCommand,
+        OpenTrackTarget, SharedDocument, UiCommand, UiCommandKind, UiFailure, ViewportRequest,
     },
     object_import::{self, Asset},
     objects::{MeshKey, Transform},
@@ -203,8 +204,42 @@ struct Draft {
 }
 
 struct EdgeDraft {
+    revision: u64,
+    id: usize,
+    /// Monotonic token for one concrete draft. Included in the widget scope so
+    /// a draft rebuilt for the same revision and edge still gets fresh
+    /// `TextEdit` state instead of inheriting another draft's undo history.
+    generation: u64,
     fields: [[String; 3]; 2],
     material: Option<u8>,
+}
+
+impl EdgeDraft {
+    fn new(revision: u64, id: usize, endpoints: [Position; 2], generation: u64) -> Self {
+        Self {
+            revision,
+            id,
+            generation,
+            fields: endpoints.map(|point| point.map(|axis| axis.to_string())),
+            material: None,
+        }
+    }
+
+    /// Widget scope for the endpoint fields. `TextEdit` keeps its own text
+    /// undo history under the widget ID, so a draft rebuilt for a different
+    /// revision, edge or draft generation must not inherit the previous
+    /// edge's undo state. Typing in the same draft keeps this scope stable.
+    fn scope(&self) -> (u64, u64, usize) {
+        (self.generation, self.revision, self.id)
+    }
+}
+
+/// Widget identities actually rendered by the edge inspector. The editor
+/// ignores them; tests use them to focus the real fields instead of guessing
+/// the scoped IDs.
+struct EdgeInspectorLayout {
+    endpoints: [[egui::Id; 3]; 2],
+    apply: egui::Rect,
 }
 
 struct ObjectDraft {
@@ -251,8 +286,23 @@ impl RenderTrack {
         gl: &glow::Context,
         imports: &[Arc<Asset>],
         candidate: Option<&Asset>,
+        road: Option<&crate::document::circuit_update::CircuitRoad>,
     ) -> Result<Preview> {
         let mut materials = self.materials.clone();
+        if let Some(road) = road {
+            let images = self
+                .textures
+                .iter()
+                .enumerate()
+                .map(|(index, image)| (image.name.as_str(), index))
+                .collect();
+            materials.extend(
+                road.materials
+                    .iter()
+                    .skip(materials.len())
+                    .map(|(material, blend)| SurfaceMaterial::resolve(material, *blend, &images)),
+            );
+        }
         let mut textures = Vec::new();
         let mut names: HashMap<_, _> = self
             .textures
@@ -314,6 +364,10 @@ impl RenderTrack {
             Preview::from_articles(
                 gl,
                 drawable_articles(&self.geometry)
+                    .filter(|(key, _)| {
+                        !matches!((key, road), (MeshKey::Crp(id), Some(road)) if road.original_generated.contains(id))
+                    })
+                    .chain(road.into_iter().flat_map(|road| drawable_articles(&road.display)))
                     .map(|(key, article)| {
                         let tint =
                             matches!(key, MeshKey::Scn(tag) if self.imported_tags.contains(&tag));
@@ -412,12 +466,13 @@ struct Editor {
     preview: Option<Arc<Preview>>,
     render_track: Option<RenderTrack>,
     rendered_import_generation: u64,
+    rendered_circuit_generation: u64,
     glb_import: GlbImportDialog,
     view: View,
     draft: Option<Draft>,
     scene_tab: SceneTab,
-    selected_edge: Option<usize>,
     edge_draft: Option<EdgeDraft>,
+    next_draft_generation: u64,
     edge_diagnostics_only: bool,
     edge_filter: String,
     object_draft: Option<ObjectDraft>,
@@ -433,6 +488,7 @@ struct Editor {
     texture_previews: TexturePreviews,
     mcp: Option<Endpoint>,
     pending_viewport: Option<BoundViewport>,
+    pending_asset_preview: Option<BoundAssetPreview>,
     mcp_port: String,
     settings: Settings,
     status: String,
@@ -546,7 +602,7 @@ impl Editor {
     ) -> Result<serde_json::Value> {
         let gl = gl.context("OpenGL is required for the track viewport")?;
         ensure_open_not_cancelled(cancelled)?;
-        let preview = Arc::new(prepared.render_track.preview(gl, &[], None)?);
+        let preview = Arc::new(prepared.render_track.preview(gl, &[], None, None)?);
         self.commit_prepared_preview(prepared, preview, Some(gl), target, cancelled, locked)
     }
 
@@ -598,6 +654,7 @@ impl Editor {
         let previous = self.preview.replace(preview);
         self.render_track = Some(render_track);
         self.rendered_import_generation = 0;
+        self.rendered_circuit_generation = 0;
         if let Some(gl) = gl {
             self.glb_import.clear_draft(gl);
         }
@@ -613,7 +670,6 @@ impl Editor {
 
     fn reset_after_track_open(&mut self) {
         self.draft = None;
-        self.selected_edge = None;
         self.edge_draft = None;
         self.edge_diagnostics_only = false;
         self.edge_filter.clear();
@@ -761,12 +817,13 @@ impl Editor {
             preview: None,
             render_track: None,
             rendered_import_generation: 0,
+            rendered_circuit_generation: 0,
             glb_import: GlbImportDialog::default(),
             view: View::near([0.0; 3]),
             draft: None,
             scene_tab: SceneTab::Objects,
-            selected_edge: None,
             edge_draft: None,
+            next_draft_generation: 0,
             edge_diagnostics_only: false,
             edge_filter: String::new(),
             object_draft: None,
@@ -782,6 +839,7 @@ impl Editor {
             texture_previews: TexturePreviews::default(),
             mcp: None,
             pending_viewport: None,
+            pending_asset_preview: None,
             mcp_port,
             settings,
             status: String::new(),
@@ -883,6 +941,7 @@ impl Editor {
 
     fn open_track(&mut self, id: &str, gl: Option<&glow::Context>, confirmed: bool) {
         self.fail_pending_viewport("The track is changing");
+        self.fail_pending_asset_preview("The track is changing");
         if self.installation.is_none() {
             return;
         }
@@ -972,6 +1031,61 @@ impl Editor {
     fn fail_pending_viewport(&mut self, message: &str) {
         if let Some(bound) = self.pending_viewport.take() {
             bound.deliver_failure(CaptureFailure::Unavailable(message.to_owned()));
+        }
+    }
+
+    fn queue_asset_preview(&mut self, request: AssetPreviewCommand) {
+        if self.pending_asset_preview.is_some() {
+            request.fail_busy("Another asset preview is already pending");
+            return;
+        }
+        if self.preview.is_none() {
+            request.fail_unavailable("The viewport renderer is unavailable");
+            return;
+        }
+        if let Some(bound) = request.bind(&self.document) {
+            self.pending_asset_preview = Some(bound);
+        }
+    }
+
+    fn fail_pending_asset_preview(&mut self, message: &str) {
+        if let Some(bound) = self.pending_asset_preview.take() {
+            bound.deliver_failure(viewport::IsolatedPreviewFailure::Unavailable(
+                message.to_owned(),
+            ));
+        }
+    }
+
+    fn render_asset_preview(&mut self, gl: Option<&glow::Context>) {
+        let Some(bound) = self.pending_asset_preview.take() else {
+            return;
+        };
+        if bound.is_closed() {
+            return;
+        }
+        let Some(gl) = gl else {
+            bound.deliver_failure(viewport::IsolatedPreviewFailure::Unavailable(
+                "The viewport renderer is unavailable".to_owned(),
+            ));
+            return;
+        };
+        let Some(preview) = self.preview.clone() else {
+            bound.deliver_failure(viewport::IsolatedPreviewFailure::Unavailable(
+                "The viewport renderer is unavailable".to_owned(),
+            ));
+            return;
+        };
+        let PreviewSnapshot::LibraryModel { mesh, .. } = &bound.snapshot().target else {
+            bound.deliver_failure(viewport::IsolatedPreviewFailure::Unavailable(
+                "The resolved target is not a model".to_owned(),
+            ));
+            return;
+        };
+        let mesh = *mesh;
+        let size = bound.max_dimension();
+        match preview.render_isolated(gl, mesh, size) {
+            Ok(frame) => bound.deliver_frame(frame),
+            Err(failure) => bound.deliver_failure(failure),
         }
     }
 
@@ -1631,14 +1745,23 @@ impl Editor {
         }
     }
 
-    fn select_edge(&mut self, id: usize) {
-        if self.selected_edge != Some(id) {
-            self.selected_edge = Some(id);
+    fn select_edge(&mut self, document: &mut Document, id: usize) {
+        if document.selected_edge != Some(id) {
+            document.selected_edge = Some(id);
             self.edge_draft = None;
         }
     }
 
-    fn edge_list(&mut self, ui: &mut egui::Ui, document: &Document, palette: Palette) {
+    /// Reserve a token that is unique for every edge draft this editor creates.
+    /// The counter survives draft discard and track switches so widget scopes
+    /// never repeat across documents that share a revision and edge ID.
+    fn reserve_draft_generation(&mut self) -> u64 {
+        let generation = self.next_draft_generation;
+        self.next_draft_generation = generation.wrapping_add(1);
+        generation
+    }
+
+    fn edge_list(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
         let Some(edges) = &document.edges else {
             ui.label("Collision edges unavailable. This track has no EDG file.");
             return;
@@ -1678,13 +1801,14 @@ impl Editor {
         if std::mem::take(&mut self.reveal_selection)
             && let Some(index) = rows
                 .iter()
-                .position(|(id, _, _, _)| Some(*id) == self.selected_edge)
+                .position(|(id, _, _, _)| Some(*id) == document.selected_edge)
         {
             scroll = reveal_scene_row(scroll, ui, index);
         }
         if rows.is_empty() {
             ui.label("No matching collision edges.");
         }
+        let mut selected = None;
         scroll.show_rows(ui, SCENE_ROW_HEIGHT, rows.len(), |ui, range| {
             for (id, edge, effective, diagnostic) in &rows[range] {
                 let response = scene_row(
@@ -1692,11 +1816,11 @@ impl Editor {
                     *id,
                     &format!("Edge #{id}"),
                     diagnostic.unwrap_or_else(|| material_name(edge.tag as u8)),
-                    self.selected_edge == Some(*id),
+                    document.selected_edge == Some(*id),
                     palette,
                 );
                 if response.clicked() {
-                    self.select_edge(*id);
+                    selected = Some(*id);
                 }
                 if response.double_clicked()
                     && let Some(position) = edge_focus(effective)
@@ -1705,6 +1829,9 @@ impl Editor {
                 }
             }
         });
+        if let Some(id) = selected {
+            self.select_edge(document, id);
+        }
     }
 
     fn inspector(&mut self, ui: &mut egui::Ui, compact: bool, palette: Palette) {
@@ -1727,7 +1854,9 @@ impl Editor {
                 .show(ui, |ui| match self.scene_tab {
                     SceneTab::Objects => self.object_inspector(ui, document, palette),
                     SceneTab::Cameras => self.camera_inspector(ui, document, palette),
-                    SceneTab::Edges => self.edge_inspector(ui, document, palette),
+                    SceneTab::Edges => {
+                        self.edge_inspector(ui, document, palette);
+                    }
                 });
         }
     }
@@ -2052,17 +2181,24 @@ impl Editor {
         }
     }
 
-    fn edge_inspector(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
+    fn edge_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        document: &mut Document,
+        palette: Palette,
+    ) -> Option<EdgeInspectorLayout> {
         let Some(edges) = &document.edges else {
+            self.edge_draft = None;
             ui.label("Collision edges unavailable.");
-            return;
+            return None;
         };
-        let Some((id, edge)) = self
+        let Some((id, edge)) = document
             .selected_edge
             .and_then(|id| edges.get(id).map(|edge| (id, edge)))
         else {
+            self.edge_draft = None;
             ui.label("Select an edge in the list or viewport.");
-            return;
+            return None;
         };
         ui.label(RichText::new(format!("Edge #{id}")).strong());
         let effective = EffectiveEdge::new(edge);
@@ -2082,14 +2218,26 @@ impl Editor {
         }
         let endpoints = [edge.p1, edge.p2];
         let current_fields = endpoints.map(|point| point.map(|axis| axis.to_string()));
-        let draft = self.edge_draft.get_or_insert_with(|| EdgeDraft {
-            fields: current_fields.clone(),
-            material: None,
+        let revision = document.revision();
+        let rebuild = self
+            .edge_draft
+            .as_ref()
+            .is_none_or(|draft| draft.revision != revision || draft.id != id);
+        if rebuild {
+            let generation = self.reserve_draft_generation();
+            self.edge_draft = Some(EdgeDraft::new(revision, id, endpoints, generation));
+        }
+        let draft = self.edge_draft.as_mut().expect("edge draft");
+        let mut layout = EdgeInspectorLayout {
+            endpoints: [[egui::Id::NULL; 3]; 2],
+            apply: egui::Rect::NOTHING,
+        };
+        ui.push_id(draft.scope(), |ui| {
+            ui.label(RichText::new("Endpoint 1 (XYZ)").color(palette.accent));
+            layout.endpoints[0] = coordinate_fields(ui, "edge-first", &mut draft.fields[0]);
+            ui.label(RichText::new("Endpoint 2 (XYZ)").color(palette.warning));
+            layout.endpoints[1] = coordinate_fields(ui, "edge-second", &mut draft.fields[1]);
         });
-        ui.label(RichText::new("Endpoint 1 (XYZ)").color(palette.accent));
-        coordinate_fields(ui, "edge-first", &mut draft.fields[0]);
-        ui.label(RichText::new("Endpoint 2 (XYZ)").color(palette.warning));
-        coordinate_fields(ui, "edge-second", &mut draft.fields[1]);
 
         let word = edge.tag as u8;
         ui.label("Wall material");
@@ -2105,7 +2253,9 @@ impl Editor {
                     ui.selectable_value(&mut draft.material, Some(word), name);
                 }
             });
-        if ui.button("Apply edge").clicked() {
+        let apply = ui.button("Apply edge");
+        layout.apply = apply.rect;
+        if apply.clicked() {
             // Preserve the exact source bits of every untouched field, even a legacy NaN.
             let mut edited = endpoints;
             let result = (|| {
@@ -2138,6 +2288,7 @@ impl Editor {
                 .to_owned()
             }));
         }
+        Some(layout)
     }
 
     fn viewport_toolbar(&mut self, ui: &mut egui::Ui, compact: bool) {
@@ -2154,7 +2305,7 @@ impl Editor {
                 SceneTab::Edges => document
                     .edges
                     .as_ref()
-                    .and_then(|edges| edges.get(self.selected_edge?))
+                    .and_then(|edges| edges.get(document.selected_edge?))
                     .and_then(|edge| edge_focus(&EffectiveEdge::new(edge))),
             });
         ui.horizontal(|ui| {
@@ -2276,21 +2427,28 @@ impl Editor {
         }
     }
 
-    fn refresh_import_meshes(&mut self, gl: Option<&glow::Context>) {
+    fn refresh_track_meshes(&mut self, gl: Option<&glow::Context>) {
         let Some(gl) = gl else { return };
         self.glb_import.destroy_retired_preview(gl);
         let shared = self.document.clone();
         let guard = shared.lock().expect("editor state");
-        if let (Some(document), Some(track)) = (guard.as_ref(), self.render_track.as_ref())
-            && document.import_generation() != self.rendered_import_generation
-        {
-            match track.preview(gl, document.imports(), None) {
+        if let (Some(document), Some(track)) = (guard.as_ref(), self.render_track.as_ref()) {
+            let (circuit_generation, road) = document.circuit_render_state();
+            let route_changed = circuit_generation != self.rendered_circuit_generation;
+            if !route_changed && document.import_generation() == self.rendered_import_generation {
+                return;
+            }
+            match track.preview(gl, document.imports(), None, road) {
                 Ok(preview) => {
                     if let Some(previous) = self.preview.replace(Arc::new(preview)) {
                         previous.destroy(gl);
                     }
                     self.rendered_import_generation = document.import_generation();
+                    self.rendered_circuit_generation = circuit_generation;
                     self.texture_previews.images.clear();
+                    if route_changed {
+                        self.clear_history_drafts();
+                    }
                 }
                 Err(error) => self.report(Err(error)),
             }
@@ -2542,6 +2700,10 @@ impl Editor {
             self.fail_pending_viewport("No track is open");
             return;
         };
+        if gl.is_some() && self.rendered_circuit_generation != document.circuit_render_state().0 {
+            ui.ctx().request_repaint();
+            return;
+        }
         if let Some(gl) = gl
             && let Err(error) = preview.sync_textures(gl, document.replacements())
         {
@@ -2660,11 +2822,11 @@ impl Editor {
                     rect,
                     matrix,
                     edges,
-                    self.selected_edge,
+                    document.selected_edge,
                     pointer,
                     palette,
                 ) {
-                    self.select_edge(id);
+                    self.select_edge(document, id);
                     self.reveal_selection = true;
                     self.edge_diagnostics_only = false;
                     self.edge_filter.clear();
@@ -3005,6 +3167,7 @@ fn object_source(source: MeshKey) -> &'static str {
     match source {
         MeshKey::Scn(_) => "SCN",
         MeshKey::Crp(_) => "CRP",
+        MeshKey::Retired => "",
     }
 }
 
@@ -3043,19 +3206,24 @@ fn reveal_scene_row(scroll: egui::ScrollArea, ui: &egui::Ui, index: usize) -> eg
     )
 }
 
-fn coordinate_fields(ui: &mut egui::Ui, id: &str, fields: &mut [String; 3]) {
+fn coordinate_fields(ui: &mut egui::Ui, id: &str, fields: &mut [String; 3]) -> [egui::Id; 3] {
+    let field_id = ui.make_persistent_id(id);
+    let mut ids = [egui::Id::NULL; 3];
     egui::Grid::new(id).show(ui, |ui| {
-        for (axis, field) in ["X", "Y", "Z"].into_iter().zip(fields) {
+        for (index, (axis, field)) in ["X", "Y", "Z"].into_iter().zip(fields).enumerate() {
             ui.monospace(axis);
-            ui.add_sized(
-                [158.0, 25.0],
-                egui::TextEdit::singleline(field)
-                    .id_salt((id, axis))
-                    .font(egui::TextStyle::Monospace),
-            );
+            ids[index] = ui
+                .add_sized(
+                    [158.0, 25.0],
+                    egui::TextEdit::singleline(field)
+                        .id(field_id.with(axis))
+                        .font(egui::TextStyle::Monospace),
+                )
+                .id;
             ui.end_row();
         }
     });
+    ids
 }
 
 fn scene_instances(document: &Document, active_drag: Option<&ObjectDrag>) -> Vec<DrawInstance> {
@@ -3573,10 +3741,20 @@ impl eframe::App for Editor {
             self.queue_viewport(request);
             ctx.request_repaint();
         }
+        if let Some(request) = self
+            .mcp
+            .as_ref()
+            .and_then(Endpoint::take_asset_preview_request)
+            && !request.is_cancelled()
+        {
+            self.queue_asset_preview(request);
+            ctx.request_repaint();
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.refresh_import_meshes(frame.gl().map(Arc::as_ref));
+        self.refresh_track_meshes(frame.gl().map(Arc::as_ref));
+        self.render_asset_preview(frame.gl().map(Arc::as_ref));
         let palette = Palette::of(ui.ctx().theme());
         let compact = ui.available_width() < COMPACT_WIDTH;
         if !compact {
@@ -3629,6 +3807,7 @@ impl eframe::App for Editor {
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
         self.pending_viewport = None;
+        self.fail_pending_asset_preview("The editor is closing");
         if let (Some(preview), Some(gl)) = (&self.preview, gl) {
             preview.destroy(gl);
         }
@@ -3661,12 +3840,13 @@ mod tests {
             preview: None,
             render_track: None,
             rendered_import_generation: 0,
+            rendered_circuit_generation: 0,
             glb_import: GlbImportDialog::default(),
             view: View::near([0.0; 3]),
             draft: None,
             scene_tab: SceneTab::Objects,
-            selected_edge: None,
             edge_draft: None,
+            next_draft_generation: 0,
             edge_diagnostics_only: false,
             edge_filter: String::new(),
             object_draft: None,
@@ -3682,6 +3862,7 @@ mod tests {
             texture_previews: TexturePreviews::default(),
             mcp: None,
             pending_viewport: None,
+            pending_asset_preview: None,
             mcp_port: String::new(),
             settings: Settings::default(),
             status: String::new(),
@@ -3800,6 +3981,9 @@ mod tests {
             fields: ["1".into(), "2".into(), "3".into()],
         });
         editor.edge_draft = Some(EdgeDraft {
+            revision: 0,
+            id: 0,
+            generation: 0,
             fields: [
                 ["1".into(), "2".into(), "3".into()],
                 ["4".into(), "5".into(), "6".into()],
@@ -3945,6 +4129,349 @@ mod tests {
         assert!(!editor.apply_history(HistoryAction::Redo));
         assert!(editor.draft.is_some());
         assert_eq!(history_context(&editor), (Some(0), false, false));
+    }
+
+    #[test]
+    fn topology_remap_drives_the_ui_edge_selection_and_refreshes_inspector_drafts() {
+        let mut document = crate::textures::test_support::document(Path::new(""));
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for (tag, x) in [(0x10u32, 0.0f32), (0x20, 1.0), (0x30, 2.0)] {
+            edg.extend(tag.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        let mut editor = test_editor(document);
+        let mut document = editor
+            .document
+            .lock()
+            .expect("editor state")
+            .take()
+            .unwrap();
+
+        editor.select_edge(&mut document, 1);
+        assert_eq!(document.selected_edge, Some(1));
+        let ctx = egui::Context::default();
+        let palette = Palette::of(ctx.theme());
+        let inspect = |editor: &mut Editor, document: &mut Document| {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                editor.edge_inspector(ui, document, palette);
+            });
+        };
+        inspect(&mut editor, &mut document);
+        let draft = editor.edge_draft.as_mut().unwrap();
+        assert_eq!(draft.id, 1);
+        draft.fields[0][0] = "999".into();
+
+        // Deleting A remaps the selected B to ID 0. The list, viewport and
+        // inspector all read that authoritative document selection, and the
+        // stale draft is rebuilt for the remapped record.
+        document.delete_edges(&[0]).unwrap();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().get(0).unwrap().p1[0], 1.0);
+        inspect(&mut editor, &mut document);
+        let draft = editor.edge_draft.as_ref().unwrap();
+        assert_eq!(draft.id, 0);
+        assert_eq!(draft.fields[0][0], "1");
+
+        // Deleting the selected edge clears the same UI-facing selection and
+        // discards its draft.
+        document.delete_edges(&[0]).unwrap();
+        assert_eq!(document.selected_edge, None);
+        inspect(&mut editor, &mut document);
+        assert!(editor.edge_draft.is_none());
+        *editor.document.lock().expect("editor state") = Some(document);
+    }
+
+    #[test]
+    fn edge_text_undo_cannot_restore_stale_coordinates_after_a_remap() {
+        let mut document = crate::textures::test_support::document(Path::new(""));
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for (tag, x) in [(0x10u32, 0.0f32), (0x20, 5.0), (0x30, 9.0)] {
+            edg.extend(tag.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        let mut editor = test_editor(document);
+        let mut document = editor
+            .document
+            .lock()
+            .expect("editor state")
+            .take()
+            .unwrap();
+        editor.select_edge(&mut document, 1);
+
+        let ctx = egui::Context::default();
+        let palette = Palette::of(ctx.theme());
+        let inspect = |editor: &mut Editor, document: &mut Document, input: egui::RawInput| {
+            let mut layout = None;
+            let _ = ctx.run_ui(input, |ui| {
+                layout = editor.edge_inspector(ui, document, palette);
+            });
+            layout.expect("the edge inspector rendered the selected edge")
+        };
+
+        let first = inspect(&mut editor, &mut document, Default::default());
+        assert_eq!(editor.edge_draft.as_ref().unwrap().fields[0][0], "5");
+
+        // Address the TextEdit that was actually rendered. Reconstructing a
+        // scoped ID would focus a widget the production code never created.
+        ctx.memory_mut(|memory| memory.request_focus(first.endpoints[0][0]));
+        let typed = inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                events: vec![egui::Event::Text("0".into())],
+                ..Default::default()
+            },
+        );
+        // "50" stays inside the 100-unit extent of the remapped edge, so Apply
+        // would accept it if the stale draft text reached the button.
+        assert_eq!(editor.edge_draft.as_ref().unwrap().fields[0][0], "50");
+        // Stay stable long enough for TextEdit to record the typed text as an
+        // undo point, and verify ordinary typing keeps one draft identity.
+        let stable = inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                time: Some(2.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(stable.endpoints[0][0], typed.endpoints[0][0]);
+
+        // Compacting A away remaps the selected B to ID 0 and rebuilds the
+        // draft from the survivor's coordinates.
+        document.delete_edges(&[0]).unwrap();
+        assert_eq!(document.selected_edge, Some(0));
+        assert_eq!(document.edges.as_ref().unwrap().get(0).unwrap().p1[0], 5.0);
+        let remapped = inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                time: Some(2.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(editor.edge_draft.as_ref().unwrap().fields[0][0], "5");
+
+        // Ctrl+Z after focusing the refreshed edge must not pull the previous
+        // draft's "50" out of the TextEdit undo history.
+        ctx.memory_mut(|memory| memory.request_focus(remapped.endpoints[0][0]));
+        let after_undo = inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                time: Some(2.0),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Z,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+        );
+        let field_after_undo = editor.edge_draft.as_ref().unwrap().fields[0][0].clone();
+
+        // Press the actual Apply edge button. A stale restored "50" would
+        // remap the survivor's X to 50; the refreshed "5" is a no-op.
+        let revision = document.revision();
+        let press = |time: f64, pressed: bool| egui::RawInput {
+            time: Some(time),
+            events: vec![
+                egui::Event::PointerMoved(after_undo.apply.center()),
+                egui::Event::PointerButton {
+                    pos: after_undo.apply.center(),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        };
+        let _ = inspect(&mut editor, &mut document, press(2.1, true));
+        let _ = inspect(&mut editor, &mut document, press(2.2, false));
+
+        assert_eq!(
+            document.edges.as_ref().unwrap().get(0).unwrap().p1[0],
+            5.0,
+            "Apply submitted {field_after_undo:?} to the remapped edge"
+        );
+        assert_eq!(
+            document.revision(),
+            revision,
+            "Apply must not commit stale draft text"
+        );
+        assert!(editor.edge_draft.is_none(), "the Apply button did not run");
+        assert_eq!(
+            field_after_undo, "5",
+            "Ctrl+Z restored stale text into the remapped draft"
+        );
+        *editor.document.lock().expect("editor state") = Some(document);
+    }
+
+    #[test]
+    fn edge_draft_generations_isolate_widget_undo_state_across_visits_and_tracks() {
+        let mut document = crate::textures::test_support::document(Path::new(""));
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for (tag, x) in [(0x10u32, 0.0f32), (0x20, 5.0), (0x30, 9.0)] {
+            edg.extend(tag.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        let mut editor = test_editor(document);
+        let mut document = editor
+            .document
+            .lock()
+            .expect("editor state")
+            .take()
+            .unwrap();
+        editor.select_edge(&mut document, 1);
+
+        let ctx = egui::Context::default();
+        let palette = Palette::of(ctx.theme());
+        let inspect = |editor: &mut Editor, document: &mut Document, input: egui::RawInput| {
+            let mut layout = None;
+            let _ = ctx.run_ui(input, |ui| {
+                layout = editor.edge_inspector(ui, document, palette);
+            });
+            layout.expect("the edge inspector rendered the selected edge")
+        };
+        let undo = |time: f64| egui::RawInput {
+            time: Some(time),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }],
+            ..Default::default()
+        };
+
+        let first = inspect(&mut editor, &mut document, Default::default());
+        assert_eq!(editor.edge_draft.as_ref().unwrap().fields[0][0], "5");
+        ctx.memory_mut(|memory| memory.request_focus(first.endpoints[0][0]));
+        inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                events: vec![egui::Event::Text("0".into())],
+                ..Default::default()
+            },
+        );
+        assert_eq!(editor.edge_draft.as_ref().unwrap().fields[0][0], "50");
+        let stable = inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                time: Some(2.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            stable.endpoints[0][0], first.endpoints[0][0],
+            "typing within one draft must keep the same widget identity"
+        );
+
+        // Leave edge 1 and return within the same document revision. The old
+        // scope (revision, edge ID) is identical, so the rebuilt draft must
+        // still receive a fresh generation and fresh TextEdit state.
+        editor.select_edge(&mut document, 0);
+        inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                time: Some(2.0),
+                ..Default::default()
+            },
+        );
+        editor.select_edge(&mut document, 1);
+        let revisited = inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                time: Some(2.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(editor.edge_draft.as_ref().unwrap().fields[0][0], "5");
+        assert_ne!(
+            revisited.endpoints[0][0], first.endpoints[0][0],
+            "a rebuilt draft must not reuse the previous draft's widget ID"
+        );
+        ctx.memory_mut(|memory| memory.request_focus(revisited.endpoints[0][0]));
+        inspect(&mut editor, &mut document, undo(2.0));
+        assert_eq!(editor.edge_draft.as_ref().unwrap().fields[0][0], "5");
+
+        // Opening another track clears the draft while the document revision
+        // and selected edge can both still be the same values.
+        let generation = editor.edge_draft.as_ref().unwrap().generation;
+        editor.reset_after_track_open();
+        let reopened = inspect(
+            &mut editor,
+            &mut document,
+            egui::RawInput {
+                time: Some(3.0),
+                ..Default::default()
+            },
+        );
+        assert!(
+            editor.edge_draft.as_ref().unwrap().generation > generation,
+            "a track switch must allocate a new draft generation"
+        );
+        assert_ne!(
+            reopened.endpoints[0][0], revisited.endpoints[0][0],
+            "track switches must not inherit widget undo state"
+        );
+        ctx.memory_mut(|memory| memory.request_focus(reopened.endpoints[0][0]));
+        inspect(&mut editor, &mut document, undo(3.0));
+        assert_eq!(editor.edge_draft.as_ref().unwrap().fields[0][0], "5");
+        *editor.document.lock().expect("editor state") = Some(document);
+    }
+
+    #[test]
+    fn rendering_the_edge_list_reads_cached_edg_state_without_reserializing() {
+        use crate::collision_edges::{
+            effective_computation_count, reset_effective_computation_count,
+        };
+
+        let mut document = crate::textures::test_support::document(Path::new(""));
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for (tag, x) in [(0x10u32, 0.0f32), (0x20, 5.0)] {
+            edg.extend(tag.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, 0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        let mut editor = test_editor(document);
+        let mut document = editor
+            .document
+            .lock()
+            .expect("editor state")
+            .take()
+            .unwrap();
+        assert!(
+            document
+                .edit_edge(0, [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]], None)
+                .unwrap()
+        );
+
+        reset_effective_computation_count();
+        let ctx = egui::Context::default();
+        let palette = Palette::of(ctx.theme());
+        for _ in 0..5 {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                editor.edge_list(ui, &mut document, palette);
+            });
+        }
+        assert_eq!(
+            effective_computation_count(),
+            0,
+            "edge-list rendering must only read the cached bytes and dirty state"
+        );
+        assert!(document.has_edge_changes());
+        *editor.document.lock().expect("editor state") = Some(document);
     }
 
     #[test]
@@ -4580,7 +5107,13 @@ mod tests {
         editor.preview = Some(previous_preview.clone());
         editor.view = View::near([9.0, 8.0, 7.0]);
         fill_history_drafts(&mut editor);
-        editor.selected_edge = Some(1);
+        editor
+            .document
+            .lock()
+            .expect("editor state")
+            .as_mut()
+            .unwrap()
+            .selected_edge = Some(1);
         editor.edge_diagnostics_only = true;
         editor.edge_filter = "edge".to_owned();
         editor.texture_previews.select(Some(0));
@@ -4662,7 +5195,16 @@ mod tests {
 
         // Every editor-only draft and panel selection was reset.
         assert_history_drafts_cleared(&editor);
-        assert_eq!(editor.selected_edge, None);
+        assert_eq!(
+            editor
+                .document
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .selected_edge,
+            None
+        );
         assert!(!editor.edge_diagnostics_only);
         assert!(editor.edge_filter.is_empty());
         assert_eq!(editor.texture_previews.object, None);
