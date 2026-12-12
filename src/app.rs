@@ -2,8 +2,11 @@ use crate::{
     circuit::{self, Circuit},
     collision_edges::{CollisionEdges, EffectiveEdge, MATERIALS, material_name},
     document::{Document, HistoryAction, ObjectEdit, Position},
-    import::{Installation, SurfaceMaterial, SurfaceTexture, drawable_articles},
-    mcp::{Endpoint, SharedDocument},
+    import::{Installation, LoadPolicy, SurfaceMaterial, SurfaceTexture, drawable_articles},
+    mcp::{
+        Endpoint, OpenTrackCommand, OpenTrackTarget, SharedDocument, UiCommand, UiCommandKind,
+        UiFailure,
+    },
     object_import::{self, Asset},
     objects::{MeshKey, Transform},
     settings::Settings,
@@ -19,6 +22,7 @@ use eframe::{
 };
 use glam::{Mat3, Mat4, Vec3};
 use nfs_assets::{texture::TextureImage, track::TrackGeometry};
+use serde_json::json;
 use std::{
     collections::{BTreeSet, HashMap},
     f32::consts::{PI, TAU},
@@ -327,6 +331,13 @@ impl RenderTrack {
     }
 }
 
+struct PreparedTrack {
+    document: Document,
+    render_track: RenderTrack,
+    view: View,
+    status: String,
+}
+
 impl CreateObjectDraft {
     fn new(transform: Transform) -> Self {
         Self {
@@ -456,6 +467,256 @@ impl Editor {
             document.select(0);
         }
         Ok(serde_json::to_value(Document::context(active.as_ref()))?)
+    }
+
+    fn catalogue(&self) -> Result<serde_json::Value> {
+        let Some(installation) = &self.installation else {
+            return Err(UiFailure::new(
+                "no_installation",
+                "Select a game installation in the editor before listing tracks.",
+            )
+            .into());
+        };
+        let active = self.document.lock().expect("editor state");
+        let context = Document::context(active.as_ref());
+        Ok(json!({
+            "catalogue_token": installation.catalogue().token,
+            "tracks": installation.catalogue().entries,
+            "active_track_id": context.track_id,
+            "document_id": context.document_id,
+            "revision": context.revision,
+        }))
+    }
+
+    fn prepare_track(&self, id: &str, policy: LoadPolicy) -> Result<PreparedTrack> {
+        let installation = self
+            .installation
+            .as_ref()
+            .context("Open the game folder first")?;
+        let track = installation.load_with(id, policy)?;
+        let recovered = track.recovered;
+        let mut document =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene)?;
+        document.load_objects(track.objects, track.object_scene, track.track_geometry);
+        document.edges = track.edges;
+        document.load_assets(track.assets);
+        document.load_textures(track.texture_catalog);
+        let render_track = RenderTrack {
+            geometry: track.geometry,
+            materials: track.materials,
+            textures: track.textures,
+            imported_tags: track.imported_tags,
+        };
+        let view = document
+            .cameras
+            .first()
+            .map(|camera| camera.position)
+            .or_else(|| {
+                render_track
+                    .geometry
+                    .world
+                    .iter()
+                    .flat_map(|article| article.meshes())
+                    .find_map(|mesh| mesh.mesh.vertices.first().map(|vertex| vertex.position))
+            })
+            .unwrap_or_default();
+        let count = document.cameras.len();
+        let objects = document.objects().count();
+        let recovery = if recovered {
+            " · restored an interrupted save"
+        } else {
+            ""
+        };
+        Ok(PreparedTrack {
+            document,
+            render_track,
+            view: View::near(view),
+            status: format!("{count} cameras · {objects} objects{recovery}"),
+        })
+    }
+
+    fn commit_prepared_track(
+        &mut self,
+        prepared: PreparedTrack,
+        gl: Option<&glow::Context>,
+        target: Option<&OpenTrackTarget>,
+        cancelled: Option<&dyn Fn() -> bool>,
+        locked: Option<&mut Option<Document>>,
+    ) -> Result<serde_json::Value> {
+        let gl = gl.context("OpenGL is required for the track viewport")?;
+        if let Some(cancelled) = cancelled {
+            anyhow::ensure!(
+                !cancelled(),
+                UiFailure::new("cancelled", "The request was cancelled")
+            );
+        }
+        let PreparedTrack {
+            mut document,
+            render_track,
+            view,
+            status: _,
+        } = prepared;
+        let preview = Arc::new(render_track.preview(gl, &[], None)?);
+        let shared;
+        let mut guard;
+        let active = if let Some(locked) = locked {
+            locked
+        } else {
+            shared = self.document.clone();
+            guard = shared.lock().expect("editor state");
+            &mut *guard
+        };
+        let checks = (|| {
+            if let Some(cancelled) = cancelled {
+                anyhow::ensure!(
+                    !cancelled(),
+                    UiFailure::new("cancelled", "The request was cancelled")
+                );
+            }
+            if let Some(target) = target {
+                check_mcp_open(active, target)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = checks {
+            preview.destroy(gl);
+            return Err(error);
+        }
+        let previous = self.preview.replace(preview);
+        self.render_track = Some(render_track);
+        self.rendered_import_generation = 0;
+        self.glb_import.clear_draft(gl);
+        self.view = view;
+        document.set_objects_mode(self.scene_tab == SceneTab::Objects);
+        *active = Some(document);
+        self.draft = None;
+        self.selected_edge = None;
+        self.edge_draft = None;
+        self.edge_diagnostics_only = false;
+        self.edge_filter.clear();
+        self.texture_previews.select(None);
+        self.object_draft = None;
+        self.create_object_draft = None;
+        self.object_drag = None;
+        self.delete_request = None;
+        self.enhanced_export = None;
+        self.object_filter.clear();
+        self.reveal_selection = false;
+        if let Some(previous) = previous {
+            previous.destroy(gl);
+        }
+        Ok(json!(Document::context(active.as_ref())))
+    }
+
+    fn has_pending_editor_input(&self) -> bool {
+        self.pending_track_open.is_some()
+            || self.glb_import.is_open()
+            || self.draft.is_some()
+            || self.edge_draft.is_some()
+            || self.object_draft.is_some()
+            || self.create_object_draft.is_some()
+            || self.object_drag.is_some()
+            || self.delete_request.is_some()
+            || self.enhanced_export.is_some()
+            || self.texture_import.is_some()
+            || self.texture_previews.open.is_some()
+            || self.missing_enhanced
+    }
+
+    fn open_track_for_mcp(
+        &mut self,
+        command: &OpenTrackCommand,
+        gl: Option<&glow::Context>,
+        request: &UiCommand,
+    ) -> Result<serde_json::Value> {
+        anyhow::ensure!(
+            !request.is_cancelled(),
+            UiFailure::new("cancelled", "The request was cancelled")
+        );
+        if self
+            .mcp
+            .as_ref()
+            .is_some_and(Endpoint::has_unfinished_history)
+        {
+            return Err(UiFailure::new(
+                "editor_busy",
+                "Another editor change is queued. Read the editor context before retrying.",
+            )
+            .into());
+        }
+        if self.has_pending_editor_input() {
+            return Err(UiFailure::new(
+                "editor_busy",
+                "Finish or cancel the pending editor edit or dialog before opening a track.",
+            )
+            .into());
+        }
+        let (track_id, catalogue_token) = {
+            let installation = self.installation.as_ref().ok_or_else(|| {
+                UiFailure::new(
+                    "no_installation",
+                    "Select a game installation in the editor before opening a track.",
+                )
+            })?;
+            let catalogue = installation.catalogue();
+            if command.catalogue_token != catalogue.token.as_str() {
+                return Err(UiFailure::new(
+                    "stale_catalogue",
+                    "The track catalogue changed. Call list_tracks again.",
+                )
+                .detail("catalogue_token", catalogue.token.to_string())
+                .into());
+            }
+            let track = installation.track(&command.track_id).ok_or_else(|| {
+                UiFailure::new(
+                    "unknown_track",
+                    format!(
+                        "Track {:?} is not in the selected catalogue",
+                        command.track_id
+                    ),
+                )
+                .detail("catalogue_token", catalogue.token.to_string())
+            })?;
+            (track.id.clone(), catalogue.token.to_string())
+        };
+        {
+            let active = self.document.lock().expect("editor state");
+            check_mcp_open(&active, &command.target)?;
+        }
+        let prepared = self
+            .prepare_track(&track_id, LoadPolicy::new(false))
+            .map_err(|error| selection_load_error(error, &catalogue_token))?;
+        anyhow::ensure!(
+            !request.is_cancelled(),
+            UiFailure::new("cancelled", "The request was cancelled")
+        );
+        let mut result = self.commit_prepared_track(
+            prepared,
+            gl,
+            Some(&command.target),
+            Some(&|| request.is_cancelled()),
+            None,
+        )?;
+        if let Some(result) = result.as_object_mut() {
+            result.insert("catalogue_token".to_owned(), json!(catalogue_token));
+        }
+        Ok(result)
+    }
+
+    fn handle_ui_request(
+        &mut self,
+        request: &UiCommand,
+        gl: Option<&glow::Context>,
+    ) -> Result<serde_json::Value> {
+        anyhow::ensure!(
+            !request.is_cancelled(),
+            UiFailure::new("cancelled", "The request was cancelled")
+        );
+        match &request.kind {
+            UiCommandKind::ListTracks => self.catalogue(),
+            UiCommandKind::OpenCircuit { package } => self.open_circuit(package, gl),
+            UiCommandKind::OpenTrack(command) => self.open_track_for_mcp(command, gl, request),
+        }
     }
 
     fn new(creation: &eframe::CreationContext<'_>) -> Self {
@@ -592,9 +853,9 @@ impl Editor {
     }
 
     fn open_track(&mut self, id: &str, gl: Option<&glow::Context>, confirmed: bool) {
-        let Some(installation) = &self.installation else {
+        if self.installation.is_none() {
             return;
-        };
+        }
         let shared = self.document.clone();
         let mut active = shared.lock().expect("editor state");
         if !confirmed && active.as_ref().is_some_and(Document::has_unsaved_changes) {
@@ -603,64 +864,10 @@ impl Editor {
         }
         let outcome = (|| {
             let gl = gl.context("OpenGL is required for the track viewport")?;
-            let track = installation.load(id)?;
-            let recovered = track.recovered;
-            let mut document =
-                Document::new(track.root, track.files, track.camera_bytes, &track.scene)?;
-            document.load_objects(track.objects, track.object_scene, track.track_geometry);
-            document.edges = track.edges;
-            document.load_assets(track.assets);
-            document.load_textures(track.texture_catalog);
-            let render_track = RenderTrack {
-                geometry: track.geometry,
-                materials: track.materials,
-                textures: track.textures,
-                imported_tags: track.imported_tags,
-            };
-            let preview = Arc::new(render_track.preview(gl, &[], None)?);
-            let position = document
-                .cameras
-                .first()
-                .map(|camera| camera.position)
-                .or_else(|| {
-                    render_track
-                        .geometry
-                        .world
-                        .iter()
-                        .flat_map(|article| article.meshes())
-                        .find_map(|mesh| mesh.mesh.vertices.first().map(|vertex| vertex.position))
-                })
-                .unwrap_or_default();
-            self.view = View::near(position);
-            let count = document.cameras.len();
-            let objects = document.objects().count();
-            if let Some(previous) = self.preview.replace(preview) {
-                previous.destroy(gl);
-            }
-            self.render_track = Some(render_track);
-            self.rendered_import_generation = 0;
-            self.glb_import.clear_draft(gl);
-            document.set_objects_mode(self.scene_tab == SceneTab::Objects);
-            *active = Some(document);
-            self.draft = None;
-            self.selected_edge = None;
-            self.edge_draft = None;
-            self.edge_diagnostics_only = false;
-            self.edge_filter.clear();
-            self.texture_previews.select(None);
-            self.object_draft = None;
-            self.create_object_draft = None;
-            self.object_drag = None;
-            self.delete_request = None;
-            self.enhanced_export = None;
-            self.object_filter.clear();
-            self.reveal_selection = false;
-            let recovery = if recovered {
-                " · restored an interrupted save"
-            } else {
-                ""
-            };
-            Ok(format!("{count} cameras · {objects} objects{recovery}"))
+            let prepared = self.prepare_track(id, LoadPolicy::new(true))?;
+            let status = prepared.status.clone();
+            self.commit_prepared_track(prepared, Some(gl), None, None, Some(&mut active))?;
+            Ok(status)
         })();
         self.report(outcome);
     }
@@ -3138,13 +3345,64 @@ fn paint_viewport_help(
     );
 }
 
+fn open_conflict(active: &Option<Document>) -> anyhow::Error {
+    let context = Document::context(active.as_ref());
+    UiFailure::new(
+        "conflict",
+        "The active document changed. Read list_tracks and the editor context again.",
+    )
+    .detail("active_document_id", json!(context.document_id))
+    .detail("active_revision", json!(context.revision))
+    .into()
+}
+
+fn check_mcp_open(active: &Option<Document>, target: &OpenTrackTarget) -> Result<()> {
+    if active.as_ref().is_some_and(Document::has_unsaved_changes) {
+        let context = Document::context(active.as_ref());
+        return Err(UiFailure::new(
+            "dirty_document",
+            "Resolve unsaved changes before opening another track.",
+        )
+        .detail("active_document_id", json!(context.document_id))
+        .detail("active_revision", json!(context.revision))
+        .into());
+    }
+    match target {
+        OpenTrackTarget::Empty => {
+            if active.is_some() {
+                return Err(open_conflict(active));
+            }
+        }
+        OpenTrackTarget::Current {
+            document_id,
+            expected_revision,
+        } => {
+            let Some(document) = active.as_ref() else {
+                return Err(open_conflict(active));
+            };
+            document
+                .check_revision(document_id, *expected_revision)
+                .map_err(|_| open_conflict(active))?;
+        }
+    }
+    Ok(())
+}
+
+fn selection_load_error(error: anyhow::Error, catalogue_token: &str) -> anyhow::Error {
+    let Some(pending) = error.downcast_ref::<crate::file_transaction::RecoveryPending>() else {
+        return error;
+    };
+    UiFailure::new("recovery_pending", format!("{error:#}"))
+        .detail("journal", json!(pending.journal))
+        .detail("catalogue_token", catalogue_token.to_owned())
+        .into()
+}
+
 impl eframe::App for Editor {
     fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
-        if let Some(request) = self.mcp.as_ref().and_then(Endpoint::take_open_request)
-            && !request.result.is_closed()
-        {
-            let result = self.open_circuit(&request.package, frame.gl().map(Arc::as_ref));
-            let _ = request.result.send(result);
+        if let Some(request) = self.mcp.as_ref().and_then(Endpoint::take_ui_request) {
+            let result = self.handle_ui_request(&request, frame.gl().map(Arc::as_ref));
+            request.respond(result);
         }
         if let Some(request) = self.mcp.as_ref().and_then(Endpoint::take_history_request) {
             let result = request.execute(&self.document);
@@ -3263,6 +3521,109 @@ mod tests {
             error: false,
             missing_enhanced: false,
         }
+    }
+
+    fn stock_track(root: &Path, id: &str) {
+        let dir = root.join("GameData/Track");
+        std::fs::create_dir_all(&dir).unwrap();
+        for suffix in [".CRP", ".fsh", ".ENV", ".map", "_Cameras.SCN"] {
+            std::fs::write(dir.join(format!("{id}{suffix}")), []).unwrap();
+        }
+    }
+
+    fn package_track(root: &Path, id: &str, name: &str) {
+        let dir = root.join("CustomTracks").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let resource = |suffix| format!("{id}{suffix}");
+        let manifest = json!({
+            "schema": 1,
+            "id": id,
+            "name": name,
+            "resources": {
+                "geometry": resource(".crp"),
+                "textures": resource(".fsh"),
+                "edges": resource(".edg"),
+                "environment": resource(".env"),
+                "map": resource(".map"),
+                "start_forward": resource("_fstart.scn"),
+                "start_backward": resource("_bstart.scn"),
+                "racing_line_forward": resource("0.lsp"),
+                "racing_line_backward": resource("1.lsp"),
+            },
+        });
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        for suffix in [
+            ".crp",
+            ".fsh",
+            ".edg",
+            ".env",
+            ".map",
+            "_fstart.scn",
+            "_bstart.scn",
+            "0.lsp",
+            "1.lsp",
+        ] {
+            std::fs::write(dir.join(resource(suffix)), []).unwrap();
+        }
+    }
+
+    fn catalogue_fixture(root: &Path) -> Installation {
+        stock_track(root, "Coastal");
+        package_track(root, "harbor", "Harbor Loop");
+        Installation::discover(root).unwrap()
+    }
+
+    fn catalogue_token(editor: &Editor) -> String {
+        editor
+            .installation
+            .as_ref()
+            .unwrap()
+            .catalogue()
+            .token
+            .to_string()
+    }
+
+    fn current_target(editor: &Editor) -> OpenTrackTarget {
+        let active = editor.document.lock().expect("editor state");
+        let document = active.as_ref().unwrap();
+        OpenTrackTarget::Current {
+            document_id: Document::context(Some(document)).document_id.unwrap(),
+            expected_revision: document.revision(),
+        }
+    }
+
+    fn open_track_command(editor: &Editor, track_id: &str, catalog: String) -> OpenTrackCommand {
+        OpenTrackCommand {
+            track_id: track_id.to_owned(),
+            catalogue_token: catalog,
+            target: current_target(editor),
+        }
+    }
+
+    fn run_ui(
+        editor: &mut Editor,
+        kind: UiCommandKind,
+        cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<serde_json::Value> {
+        let endpoint = Endpoint::start(editor.document.clone(), Default::default(), None).unwrap();
+        let (command, mut receive) = crate::mcp::ui_command_for_test(kind, cancelled);
+        endpoint.queue_ui_for_test(command);
+        editor.mcp = Some(endpoint);
+        let context = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::logic(editor, &context, &mut frame);
+        receive.try_recv().unwrap()
+    }
+
+    fn ui_failure_code(error: anyhow::Error) -> &'static str {
+        error
+            .downcast_ref::<UiFailure>()
+            .unwrap_or_else(|| panic!("expected a UI failure, got {error:#}"))
+            .code
     }
 
     fn fill_history_drafts(editor: &mut Editor) {
@@ -3457,6 +3818,297 @@ mod tests {
         assert_eq!(editor.delete_request, Some(0));
         assert_eq!(history_context(&editor), (Some(1), true, false));
         assert!(!editor.mcp.as_ref().unwrap().has_pending_history());
+    }
+
+    #[test]
+    fn list_tracks_bridge_returns_both_discovery_schemas_and_preserves_context() {
+        let source = tempfile::tempdir().unwrap();
+        let installation = catalogue_fixture(source.path());
+        let token = installation.catalogue().token.to_string();
+        let document = crate::textures::test_support::document(source.path());
+        let document_id = Document::context(Some(&document)).document_id;
+        let mut editor = test_editor(document);
+        editor.installation = Some(installation);
+
+        let list = run_ui(&mut editor, UiCommandKind::ListTracks, Arc::new(|| false)).unwrap();
+        assert_eq!(list["catalogue_token"], token);
+        assert_eq!(list["active_track_id"], "coastal");
+        assert_eq!(list["document_id"], json!(document_id));
+        assert_eq!(list["revision"], 0);
+        let tracks = list["tracks"].as_array().unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0]["id"], "coastal");
+        assert_eq!(tracks[0]["name"], "Coastal");
+        assert_eq!(tracks[0]["origin"], "stock");
+        assert_eq!(tracks[1]["id"], "harbor");
+        assert_eq!(tracks[1]["name"], "Harbor Loop");
+        assert_eq!(tracks[1]["origin"], "track_loader");
+        assert_eq!(history_context(&editor), (Some(0), false, false));
+    }
+
+    #[test]
+    fn list_tracks_without_an_installation_does_not_search_or_change_state() {
+        let document = crate::textures::test_support::document(Path::new(""));
+        let document_id = Document::context(Some(&document)).document_id;
+        let mut editor = test_editor(document);
+
+        let error = run_ui(&mut editor, UiCommandKind::ListTracks, Arc::new(|| false)).unwrap_err();
+        assert_eq!(ui_failure_code(error), "no_installation");
+        let active = editor.document.lock().unwrap();
+        assert_eq!(Document::context(active.as_ref()).document_id, document_id);
+        assert_eq!(active.as_ref().unwrap().revision(), 0);
+    }
+
+    #[test]
+    fn open_track_rejects_a_stale_catalogue_token_and_preserves_the_document() {
+        let source = tempfile::tempdir().unwrap();
+        let installation = catalogue_fixture(source.path());
+        let document = crate::textures::test_support::document(source.path());
+        let document_id = Document::context(Some(&document)).document_id;
+        let mut editor = test_editor(document);
+        editor.installation = Some(installation);
+
+        let command = open_track_command(&editor, "harbor", "stale-token".to_owned());
+        let error = run_ui(
+            &mut editor,
+            UiCommandKind::OpenTrack(command),
+            Arc::new(|| false),
+        )
+        .unwrap_err();
+        assert_eq!(ui_failure_code(error), "stale_catalogue");
+        let active = editor.document.lock().unwrap();
+        assert_eq!(Document::context(active.as_ref()).document_id, document_id);
+        assert_eq!(active.as_ref().unwrap().revision(), 0);
+        assert_eq!(active.as_ref().unwrap().track_id(), "coastal");
+    }
+
+    #[test]
+    fn open_track_rejects_a_stale_document_target_and_preserves_history() {
+        let source = tempfile::tempdir().unwrap();
+        let installation = catalogue_fixture(source.path());
+        let document = crate::textures::test_support::document(source.path());
+        let document_id = Document::context(Some(&document)).document_id;
+        let mut editor = test_editor(document);
+        editor.installation = Some(installation);
+        let catalog = catalogue_token(&editor);
+
+        let command = OpenTrackCommand {
+            track_id: "harbor".to_owned(),
+            catalogue_token: catalog,
+            target: OpenTrackTarget::Current {
+                document_id: document_id.clone().unwrap(),
+                expected_revision: 99,
+            },
+        };
+        let error = run_ui(
+            &mut editor,
+            UiCommandKind::OpenTrack(command),
+            Arc::new(|| false),
+        )
+        .unwrap_err();
+        assert_eq!(ui_failure_code(error), "conflict");
+        let active = editor.document.lock().unwrap();
+        assert_eq!(Document::context(active.as_ref()).document_id, document_id);
+        assert_eq!(active.as_ref().unwrap().revision(), 0);
+        assert!(!active.as_ref().unwrap().can_undo());
+    }
+
+    #[test]
+    fn open_track_refuses_dirty_documents_without_touching_history() {
+        let source = tempfile::tempdir().unwrap();
+        let installation = catalogue_fixture(source.path());
+        let mut document = crate::textures::test_support::document(source.path());
+        let original = document.object(0).unwrap().transform;
+        document
+            .edit_object(0, ObjectEdit::Move([4.0, 5.0, 6.0]))
+            .unwrap();
+        let document_id = Document::context(Some(&document)).document_id;
+        let mut editor = test_editor(document);
+        editor.installation = Some(installation);
+        let command = open_track_command(&editor, "harbor", catalogue_token(&editor));
+
+        let error = run_ui(
+            &mut editor,
+            UiCommandKind::OpenTrack(command),
+            Arc::new(|| false),
+        )
+        .unwrap_err();
+        assert_eq!(ui_failure_code(error), "dirty_document");
+        let active = editor.document.lock().unwrap();
+        let document = active.as_ref().unwrap();
+        assert_eq!(Document::context(Some(document)).document_id, document_id);
+        assert_eq!(document.revision(), 1);
+        assert!(document.has_unsaved_changes());
+        assert!(document.can_undo());
+        assert!(!document.can_redo());
+        let mut expected = original;
+        expected.position = [4.0, 5.0, 6.0];
+        assert_eq!(document.object(0).unwrap().transform, expected);
+    }
+
+    #[test]
+    fn open_track_reports_pending_recovery_without_running_the_writer() {
+        let source = tempfile::tempdir().unwrap();
+        stock_track(source.path(), "Coastal");
+        let track_dir = source.path().join("GameData/Track");
+        let staging = track_dir.join(".track-editor-save-test");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::write(staging.join("backup-0"), b"previous complete").unwrap();
+        let journal = staging.join("journal.json");
+        std::fs::write(
+            &journal,
+            serde_json::to_vec(&json!({
+                "version": 1,
+                "entries": [{
+                    "target": "GameData/Track/Coastal.CRP",
+                    "backup": "backup-0"
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let installation = Installation::discover(source.path()).unwrap();
+        let catalog = installation.catalogue().token.to_string();
+        let mut editor = test_editor(crate::textures::test_support::document(source.path()));
+        *editor.document.lock().unwrap() = None;
+        editor.installation = Some(installation);
+        let command = OpenTrackCommand {
+            track_id: "coastal".to_owned(),
+            catalogue_token: catalog,
+            target: OpenTrackTarget::Empty,
+        };
+
+        let error = run_ui(
+            &mut editor,
+            UiCommandKind::OpenTrack(command),
+            Arc::new(|| false),
+        )
+        .unwrap_err();
+        assert_eq!(ui_failure_code(error), "recovery_pending");
+        assert!(journal.is_file());
+        assert!(staging.join("backup-0").is_file());
+        assert!(editor.document.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn open_track_reports_a_busy_editor_for_a_pending_history_change() {
+        use crate::mcp::history_command_for_test;
+
+        let source = tempfile::tempdir().unwrap();
+        let installation = catalogue_fixture(source.path());
+        let document = crate::textures::test_support::document(source.path());
+        let (document_id, revision) = {
+            let context = Document::context(Some(&document));
+            (context.document_id.unwrap(), document.revision())
+        };
+        let mut editor = test_editor(document);
+        editor.installation = Some(installation);
+        let endpoint = Endpoint::start(editor.document.clone(), Default::default(), None).unwrap();
+        let (history, _receive) = history_command_for_test(
+            HistoryAction::Undo,
+            document_id,
+            revision,
+            Arc::new(|| false),
+        );
+        endpoint.queue_history_for_test(history);
+        editor.mcp = Some(endpoint);
+        let (request, _receive) = crate::mcp::ui_command_for_test(
+            UiCommandKind::OpenTrack(open_track_command(
+                &editor,
+                "harbor",
+                catalogue_token(&editor),
+            )),
+            Arc::new(|| false),
+        );
+
+        let error = editor
+            .handle_ui_request(&request, None)
+            .expect_err("a queued history change must make the editor busy");
+        assert_eq!(ui_failure_code(error), "editor_busy");
+        assert!(editor.mcp.as_ref().unwrap().has_unfinished_history());
+        assert_eq!(history_context(&editor), (Some(0), false, false));
+    }
+
+    #[test]
+    fn open_track_reports_a_busy_editor_for_a_pending_dialog() {
+        let source = tempfile::tempdir().unwrap();
+        let installation = catalogue_fixture(source.path());
+        let document = crate::textures::test_support::document(source.path());
+        let mut editor = test_editor(document);
+        editor.installation = Some(installation);
+        editor.glb_import.request_open();
+        let (request, _receive) = crate::mcp::ui_command_for_test(
+            UiCommandKind::OpenTrack(open_track_command(
+                &editor,
+                "harbor",
+                catalogue_token(&editor),
+            )),
+            Arc::new(|| false),
+        );
+
+        let error = editor
+            .handle_ui_request(&request, None)
+            .expect_err("an open import dialog must make the editor busy");
+        assert_eq!(ui_failure_code(error), "editor_busy");
+        assert_eq!(history_context(&editor), (Some(0), false, false));
+    }
+
+    #[test]
+    fn cancelled_open_requests_do_not_load_or_replace_the_document() {
+        let source = tempfile::tempdir().unwrap();
+        let installation = catalogue_fixture(source.path());
+        let document = crate::textures::test_support::document(source.path());
+        let document_id = Document::context(Some(&document)).document_id;
+        let mut editor = test_editor(document);
+        editor.installation = Some(installation);
+        let command = open_track_command(&editor, "harbor", catalogue_token(&editor));
+
+        let error = run_ui(
+            &mut editor,
+            UiCommandKind::OpenTrack(command),
+            Arc::new(|| true),
+        )
+        .unwrap_err();
+        assert_eq!(ui_failure_code(error), "cancelled");
+        let active = editor.document.lock().unwrap();
+        assert_eq!(Document::context(active.as_ref()).document_id, document_id);
+        assert_eq!(active.as_ref().unwrap().track_id(), "coastal");
+        assert_eq!(active.as_ref().unwrap().revision(), 0);
+    }
+
+    #[test]
+    fn failed_gl_preparation_leaves_the_document_and_editor_drafts_intact() {
+        let old = crate::textures::test_support::document(Path::new("old"));
+        let old_id = Document::context(Some(&old)).document_id;
+        let replacement = crate::textures::test_support::document(Path::new("new"));
+        let mut editor = test_editor(old);
+        fill_history_drafts(&mut editor);
+        let prepared = PreparedTrack {
+            document: replacement,
+            render_track: RenderTrack {
+                geometry: TrackGeometry::default(),
+                materials: Vec::new(),
+                textures: Vec::new(),
+                imported_tags: BTreeSet::new(),
+            },
+            view: View::near([9.0, 8.0, 7.0]),
+            status: "replacement".to_owned(),
+        };
+
+        let error = editor
+            .commit_prepared_track(prepared, None, None, None, None)
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("OpenGL"), "{error:#}");
+        let active = editor.document.lock().unwrap();
+        assert_eq!(Document::context(active.as_ref()).document_id, old_id);
+        assert_eq!(active.as_ref().unwrap().revision(), 0);
+        assert!(editor.preview.is_none());
+        assert!(editor.render_track.is_none());
+        assert!(editor.draft.is_some());
+        assert!(editor.edge_draft.is_some());
+        assert!(editor.object_draft.is_some());
+        assert!(editor.object_drag.is_some());
+        assert_eq!(editor.delete_request, Some(0));
     }
 
     #[test]

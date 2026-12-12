@@ -26,6 +26,10 @@ impl GlbImportDialog {
         self.requested = true;
     }
 
+    pub(super) fn is_open(&self) -> bool {
+        self.requested || self.draft.is_some()
+    }
+
     pub(super) fn clear_draft(&mut self, gl: &glow::Context) {
         if let Some(preview) = self.draft.take().and_then(|draft| draft.preview) {
             preview.destroy(gl);

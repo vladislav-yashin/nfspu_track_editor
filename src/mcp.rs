@@ -40,14 +40,79 @@ use std::{
 use tokio::runtime::{Builder, Runtime};
 
 pub type SharedDocument = Arc<Mutex<Option<Document>>>;
-type PendingOpen = Arc<Mutex<Option<OpenCircuit>>>;
+type PendingUi = Arc<Mutex<Option<UiCommand>>>;
 type PendingHistory = Arc<Mutex<Option<HistoryCommand>>>;
 pub(crate) type HistoryCancellation = Arc<dyn Fn() -> bool + Send + Sync>;
 
-pub struct OpenCircuit {
-    pub package: PathBuf,
-    pub result: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
+#[derive(Clone, Debug)]
+pub(crate) struct OpenTrackCommand {
+    pub track_id: String,
+    pub catalogue_token: String,
+    pub target: OpenTrackTarget,
 }
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum OpenTrackTarget {
+    Empty,
+    Current {
+        document_id: String,
+        expected_revision: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum UiCommandKind {
+    ListTracks,
+    OpenCircuit { package: PathBuf },
+    OpenTrack(OpenTrackCommand),
+}
+
+pub(crate) struct UiCommand {
+    pub(crate) kind: UiCommandKind,
+    result: tokio::sync::oneshot::Sender<Result<serde_json::Value>>,
+    cancelled: HistoryCancellation,
+    identity: Arc<()>,
+}
+
+impl UiCommand {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        (self.cancelled)() || self.result.is_closed()
+    }
+
+    pub(crate) fn respond(self, result: Result<serde_json::Value>) {
+        let _ = self.result.send(result);
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct UiFailure {
+    pub(crate) code: &'static str,
+    message: String,
+    details: serde_json::Map<String, serde_json::Value>,
+}
+
+impl UiFailure {
+    pub(crate) fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            details: serde_json::Map::new(),
+        }
+    }
+
+    pub(crate) fn detail(mut self, key: &str, value: impl Into<serde_json::Value>) -> Self {
+        self.details.insert(key.to_owned(), value.into());
+        self
+    }
+}
+
+impl std::fmt::Display for UiFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for UiFailure {}
 
 #[derive(Debug)]
 pub(crate) struct HistoryCancelled;
@@ -110,6 +175,26 @@ pub(crate) fn history_command_for_test(
     )
 }
 
+#[cfg(test)]
+pub(crate) fn ui_command_for_test(
+    kind: UiCommandKind,
+    cancelled: HistoryCancellation,
+) -> (
+    UiCommand,
+    tokio::sync::oneshot::Receiver<Result<serde_json::Value>>,
+) {
+    let (result, receive) = tokio::sync::oneshot::channel();
+    (
+        UiCommand {
+            kind,
+            result,
+            cancelled,
+            identity: Arc::new(()),
+        },
+        receive,
+    )
+}
+
 async fn dispatch_history(
     pending: PendingHistory,
     ui: egui::Context,
@@ -159,10 +244,83 @@ async fn dispatch_history(
     }
 }
 
+async fn dispatch_ui(
+    pending: PendingUi,
+    ui: egui::Context,
+    command: UiCommand,
+    receive: tokio::sync::oneshot::Receiver<Result<serde_json::Value>>,
+    cancelled: impl std::future::Future<Output = ()>,
+    fallback_code: &'static str,
+) -> CallToolResult {
+    let identity = command.identity.clone();
+    {
+        let mut queued = pending.lock().expect("editor state");
+        if queued.as_ref().is_some_and(UiCommand::is_cancelled) {
+            *queued = None;
+        }
+        if queued.is_some() {
+            return CallToolResult::structured_error(json!({
+                "code": "editor_busy",
+                "message": "Another editor request is queued. Read the editor context before retrying.",
+            }));
+        }
+        *queued = Some(command);
+    }
+    ui.request_repaint();
+    let received = tokio::select! {
+        received = receive => Some(received),
+        _ = cancelled => None,
+    };
+    match received {
+        Some(Ok(Ok(result))) => CallToolResult::structured(result),
+        Some(Ok(Err(error))) => ui_error(error, fallback_code),
+        Some(Err(error)) => CallToolResult::structured_error(json!({
+            "code": "editor_unavailable",
+            "message": format!("Editor stopped handling the request: {error}"),
+        })),
+        None => {
+            let mut queued = pending.lock().expect("editor state");
+            if queued
+                .as_ref()
+                .is_some_and(|queued| Arc::ptr_eq(&queued.identity, &identity))
+            {
+                *queued = None;
+            }
+            CallToolResult::structured_error(json!({
+                "code": "cancelled",
+                "message": "The editor request was cancelled before the editor applied it. Read the editor context before retrying.",
+            }))
+        }
+    }
+}
+
+fn ui_error(error: anyhow::Error, fallback_code: &'static str) -> CallToolResult {
+    let (code, message, mut payload) = if let Some(failure) = error.downcast_ref::<UiFailure>() {
+        (
+            failure.code,
+            failure.message.clone(),
+            failure.details.clone(),
+        )
+    } else if let Some(pending) = error.downcast_ref::<crate::file_transaction::RecoveryPending>() {
+        (
+            "recovery_pending",
+            format!("{error:#}"),
+            serde_json::Map::from_iter([("journal".to_owned(), json!(pending.journal))]),
+        )
+    } else if error.is::<EditConflict>() {
+        ("conflict", format!("{error:#}"), serde_json::Map::new())
+    } else {
+        (fallback_code, format!("{error:#}"), serde_json::Map::new())
+    };
+    payload.insert("code".to_owned(), json!(code));
+    payload.insert("message".to_owned(), json!(message));
+    CallToolResult::structured_error(serde_json::Value::Object(payload))
+}
+
 #[derive(Clone)]
 struct EditorTools {
     document: SharedDocument,
-    pending_open: PendingOpen,
+    pending_ui: PendingUi,
     pending_history: PendingHistory,
     ui: egui::Context,
     tool_router: ToolRouter<Self>,
@@ -183,6 +341,22 @@ struct GenerateCircuitRequest {
 #[schemars(crate = "rmcp::schemars")]
 struct OpenCircuitRequest {
     package: PathBuf,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct OpenTrackRequest {
+    /// Track ID from list_tracks.
+    #[serde(alias = "id")]
+    track_id: String,
+    /// Catalogue token from the same list_tracks response.
+    catalogue_token: String,
+    /// Active document UUID from get_editor_context. Omit both this and
+    /// expected_revision only when no document is open.
+    #[serde(default, alias = "expected_document_id")]
+    document_id: Option<String>,
+    #[serde(default)]
+    expected_revision: Option<u64>,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -653,32 +827,108 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "List the selected installation's editable tracks with IDs, display names, origins, the active track ID, and a catalogue token. Does not open a track or change the editor."
+    )]
+    async fn list_tracks(&self, context: RequestContext<rmcp::RoleServer>) -> CallToolResult {
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let token = context.ct.clone();
+        dispatch_ui(
+            self.pending_ui.clone(),
+            self.ui.clone(),
+            UiCommand {
+                kind: UiCommandKind::ListTracks,
+                result: send,
+                cancelled: Arc::new(move || token.is_cancelled()),
+                identity: Arc::new(()),
+            },
+            receive,
+            context.ct.cancelled(),
+            "cannot_list_tracks",
+        )
+        .await
+    }
+
+    #[tool(
+        description = "Open a track from list_tracks as a fresh editor document. Requires the current catalogue token and either the active document ID and revision or no active document. The editor must be clean and idle."
+    )]
+    async fn open_track(
+        &self,
+        context: RequestContext<rmcp::RoleServer>,
+        Parameters(request): Parameters<OpenTrackRequest>,
+    ) -> CallToolResult {
+        let target = match (request.document_id, request.expected_revision) {
+            (None, None) => OpenTrackTarget::Empty,
+            (Some(document_id), Some(expected_revision)) => OpenTrackTarget::Current {
+                document_id,
+                expected_revision,
+            },
+            _ => {
+                return CallToolResult::structured_error(json!({
+                    "code": "invalid_target",
+                    "message": "Supply both document_id and expected_revision, or omit both when no document is open.",
+                }));
+            }
+        };
+        if self
+            .pending_history
+            .lock()
+            .expect("editor state")
+            .as_ref()
+            .is_some_and(|queued| !queued.is_cancelled())
+        {
+            return CallToolResult::structured_error(json!({
+                "code": "editor_busy",
+                "message": "Another editor change is queued. Read the editor context before retrying.",
+            }));
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        let token = context.ct.clone();
+        dispatch_ui(
+            self.pending_ui.clone(),
+            self.ui.clone(),
+            UiCommand {
+                kind: UiCommandKind::OpenTrack(OpenTrackCommand {
+                    track_id: request.track_id,
+                    catalogue_token: request.catalogue_token,
+                    target,
+                }),
+                result: send,
+                cancelled: Arc::new(move || token.is_cancelled()),
+                identity: Arc::new(()),
+            },
+            receive,
+            context.ct.cancelled(),
+            "cannot_open_track",
+        )
+        .await
+    }
+
+    #[tool(
         description = "Open a staged circuit as the active editor document. Resolve any unsaved changes first."
     )]
     async fn open_circuit(
         &self,
+        context: RequestContext<rmcp::RoleServer>,
         Parameters(request): Parameters<OpenCircuitRequest>,
     ) -> CallToolResult {
         let (send, receive) = tokio::sync::oneshot::channel();
-        {
-            let mut pending = self.pending_open.lock().expect("editor state");
-            if pending.is_some() {
-                return texture_error(anyhow::anyhow!("Another circuit is opening"), "editor_busy");
-            }
-            *pending = Some(OpenCircuit {
-                package: request.package,
+        let token = context.ct.clone();
+        dispatch_ui(
+            self.pending_ui.clone(),
+            self.ui.clone(),
+            UiCommand {
+                kind: UiCommandKind::OpenCircuit {
+                    package: request.package,
+                },
                 result: send,
-            });
-        }
-        self.ui.request_repaint();
-        match receive
-            .await
-            .context("Editor stopped opening the circuit")
-            .and_then(|result| result)
-        {
-            Ok(result) => CallToolResult::structured(result),
-            Err(error) => texture_error(error, "cannot_open_circuit"),
-        }
+                cancelled: Arc::new(move || token.is_cancelled()),
+                identity: Arc::new(()),
+            },
+            receive,
+            context.ct.cancelled(),
+            "cannot_open_circuit",
+        )
+        .await
     }
 
     #[tool(
@@ -1302,7 +1552,7 @@ pub struct Endpoint {
     pub url: String,
     pub port: u16,
     runtime: Option<Runtime>,
-    pending_open: PendingOpen,
+    pending_ui: PendingUi,
     pending_history: PendingHistory,
 }
 
@@ -1325,15 +1575,15 @@ impl Endpoint {
             .with_allowed_hosts([host.as_str()])
             .enforce_origin_validation()
             .with_json_response(true);
-        let pending_open: PendingOpen = Default::default();
+        let pending_ui: PendingUi = Default::default();
         let pending_history: PendingHistory = Default::default();
-        let requests = pending_open.clone();
+        let requests = pending_ui.clone();
         let history = pending_history.clone();
         let service = StreamableHttpService::new(
             move || {
                 Ok(EditorTools {
                     document: document.clone(),
-                    pending_open: requests.clone(),
+                    pending_ui: requests.clone(),
                     pending_history: history.clone(),
                     ui: ui.clone(),
                     tool_router: EditorTools::tool_router(),
@@ -1358,13 +1608,13 @@ impl Endpoint {
             url: format!("http://{host}/mcp"),
             port: address.port(),
             runtime: Some(runtime),
-            pending_open,
+            pending_ui,
             pending_history,
         })
     }
 
-    pub fn take_open_request(&self) -> Option<OpenCircuit> {
-        self.pending_open.lock().expect("editor state").take()
+    pub(crate) fn take_ui_request(&self) -> Option<UiCommand> {
+        self.pending_ui.lock().expect("editor state").take()
     }
 
     pub(crate) fn take_history_request(&self) -> Option<HistoryCommand> {
@@ -1372,13 +1622,26 @@ impl Endpoint {
     }
 
     #[cfg(test)]
-    pub(crate) fn queue_history_for_test(&self, command: HistoryCommand) {
-        *self.pending_history.lock().expect("editor state") = Some(command);
+    pub(crate) fn has_pending_history(&self) -> bool {
+        self.pending_history.lock().expect("editor state").is_some()
+    }
+
+    pub(crate) fn has_unfinished_history(&self) -> bool {
+        self.pending_history
+            .lock()
+            .expect("editor state")
+            .as_ref()
+            .is_some_and(|queued| !queued.is_cancelled())
     }
 
     #[cfg(test)]
-    pub(crate) fn has_pending_history(&self) -> bool {
-        self.pending_history.lock().expect("editor state").is_some()
+    pub(crate) fn queue_ui_for_test(&self, command: UiCommand) {
+        *self.pending_ui.lock().expect("editor state") = Some(command);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn queue_history_for_test(&self, command: HistoryCommand) {
+        *self.pending_history.lock().expect("editor state") = Some(command);
     }
 }
 
@@ -2020,7 +2283,7 @@ mod tests {
     fn context_without_a_document_reports_missing_fields() {
         let tools = EditorTools {
             document: Default::default(),
-            pending_open: Default::default(),
+            pending_ui: Default::default(),
             pending_history: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
@@ -2613,6 +2876,80 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_ui_request_frees_the_queue_without_dropping_the_handler() {
+        let pending: PendingUi = Default::default();
+        let (command, receive) = ui_command_for_test(UiCommandKind::ListTracks, Arc::new(|| false));
+        let (cancel_send, cancel_receive) = tokio::sync::oneshot::channel::<()>();
+        let dispatched = {
+            let pending = pending.clone();
+            std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                runtime.block_on(dispatch_ui(
+                    pending,
+                    Default::default(),
+                    command,
+                    receive,
+                    async {
+                        let _ = cancel_receive.await;
+                    },
+                    "cannot_list_tracks",
+                ))
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let queued = pending.lock().expect("editor state");
+            if queued.is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Timed out waiting for a queued UI request"
+            );
+            drop(queued);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        cancel_send.send(()).unwrap();
+        let result = dispatched.join().unwrap();
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["code"],
+            "cancelled",
+            "{result:#?}"
+        );
+        assert!(pending.lock().expect("editor state").is_none());
+    }
+
+    #[test]
+    fn ui_dispatch_rejects_a_second_command_while_one_is_queued() {
+        let pending: PendingUi = Default::default();
+        let (queued, _queued_receive) =
+            ui_command_for_test(UiCommandKind::ListTracks, Arc::new(|| false));
+        *pending.lock().expect("editor state") = Some(queued);
+        let (command, receive) = ui_command_for_test(UiCommandKind::ListTracks, Arc::new(|| false));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(dispatch_ui(
+            pending.clone(),
+            Default::default(),
+            command,
+            receive,
+            async {},
+            "cannot_list_tracks",
+        ));
+        assert_eq!(
+            result.structured_content.as_ref().unwrap()["code"],
+            "editor_busy",
+            "{result:#?}"
+        );
+        assert!(pending.lock().expect("editor state").is_some());
+    }
+
+    #[test]
     fn cancellation_notification_discards_a_queued_history_request() {
         let mut document = crate::textures::test_support::document(std::path::Path::new(""));
         document
@@ -2988,6 +3325,8 @@ mod tests {
             "inspect_object_import_path",
             "import_object_path",
             "create_circuit",
+            "list_tracks",
+            "open_track",
             "open_circuit",
             "stage_track",
         ] {
