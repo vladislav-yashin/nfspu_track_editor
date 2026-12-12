@@ -4,8 +4,9 @@ use crate::{
     document::Position,
 };
 use anyhow::Result;
-use glam::{Vec2, Vec3};
-use nfs_formats::crp::{Base, BundleKind, Crp, tags};
+use glam::{Mat4, Vec2, Vec3};
+use nfs_assets::track::{ArticleMeshes, TrackGeometry};
+use nfs_formats::crp::{Base, BundleKind, Crp, Material, tags};
 use nfs_physics::{
     collision::{PatchSource, Triangle, TriangleGrid},
     track_tree::{TrackTree, TreeItem},
@@ -308,15 +309,47 @@ pub(crate) struct GroundHit {
     pub primitive_id: Option<usize>,
 }
 
+#[cfg(test)]
 pub(crate) fn ground_hit(grid: &TriangleGrid, pivot: Vec3) -> Option<GroundHit> {
+    ground_hit_from(grid.patches_at(pivot), pivot.y)
+}
+
+/// Same contact selection over explicit triangle candidates.
+///
+/// The active snap path collects only the triangles in the pivot's local
+/// collision cell, so it never builds a scene-wide dense grid. The plan,
+/// height and tie-break rules mirror [`TriangleGrid::patches_at`].
+pub(crate) fn ground_hit_candidates(triangles: &[Triangle], pivot: Vec3) -> Option<GroundHit> {
+    ground_hit_from(
+        triangles.iter().filter_map(|triangle| {
+            if triangle.surface & 0xf == 0 || !triangle.contains_xz(pivot) {
+                return None;
+            }
+            let normal = (triangle.b - triangle.a).cross(triangle.c - triangle.a);
+            if normal.y.abs() < 1e-9 {
+                return None;
+            }
+            let height = triangle.a.y
+                - (normal.x * (pivot.x - triangle.a.x) + normal.z * (pivot.z - triangle.a.z))
+                    / normal.y;
+            Some((triangle, height))
+        }),
+        pivot.y,
+    )
+}
+
+fn ground_hit_from<'a>(
+    candidates: impl Iterator<Item = (&'a Triangle, f32)>,
+    pivot_y: f32,
+) -> Option<GroundHit> {
     fn source(triangle: &Triangle) -> (usize, usize) {
         triangle.source.map_or((usize::MAX, usize::MAX), |source| {
             (source.article, source.primitive)
         })
     }
     let mut best: Option<(&Triangle, f32)> = None;
-    for (triangle, height) in grid.patches_at(pivot) {
-        if !height.is_finite() || height > pivot.y {
+    for (triangle, height) in candidates {
+        if !height.is_finite() || height > pivot_y {
             continue;
         }
         let replace =
@@ -343,6 +376,90 @@ pub(crate) fn ground_hit(grid: &TriangleGrid, pivot: Vec3) -> Option<GroundHit> 
             primitive_id,
         }
     })
+}
+
+/// Collision triangles from the track and its scene placements whose XZ
+/// bounding box intersects the query cell around `pivot`.
+///
+/// Every triangle that can contain the pivot in plan is registered in the
+/// pivot's 20 m collision cell, so a one-cell window includes the same ground
+/// candidates as a full triangle grid for a query at that point. Filtering
+/// while extracting avoids sizing a cell grid from a distant placement's
+/// coordinates.
+pub(crate) fn collision_triangles_near(
+    geometry: &TrackGeometry,
+    materials: &[Material],
+    pivot: Vec3,
+) -> Vec<Triangle> {
+    const QUERY_CELL: f32 = 20.0;
+    let mut triangles = Vec::new();
+    if !pivot.is_finite() {
+        return triangles;
+    }
+    let min_x = pivot.x - QUERY_CELL;
+    let max_x = pivot.x + QUERY_CELL;
+    let min_z = pivot.z - QUERY_CELL;
+    let max_z = pivot.z + QUERY_CELL;
+    if !min_x.is_finite() || !max_x.is_finite() || !min_z.is_finite() || !max_z.is_finite() {
+        return triangles;
+    }
+    let mut push = |article: &ArticleMeshes, matrix: Mat4| {
+        for mesh in article.meshes() {
+            let flags = materials
+                .get(usize::from(mesh.material))
+                .map_or(0, |material| material.flags);
+            let surface = (flags & 0xFFFF) | ((mesh.material as u32) << 16);
+            let source = Some(PatchSource {
+                article: article.index,
+                primitive: mesh.prim_index,
+                kind: mesh.patch_kind,
+            });
+            let (indices, _) = mesh.mesh.indices.as_chunks::<3>();
+            for indices in indices {
+                let point = |index: u32| {
+                    matrix.transform_point3(Vec3::from(mesh.mesh.vertices[index as usize].position))
+                };
+                let (a, b, c) = (point(indices[0]), point(indices[1]), point(indices[2]));
+                if [a, b, c].iter().any(|point| !point.is_finite()) {
+                    continue;
+                }
+                let min = a.min(b).min(c);
+                let max = a.max(b).max(c);
+                if min.x > max_x || max.x < min_x || min.z > max_z || max.z < min_z {
+                    continue;
+                }
+                let color = |index: u32| {
+                    mesh.mesh.vertices[index as usize]
+                        .color
+                        .map(|x| ((x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8) & 0xF8)
+                };
+                triangles.push(Triangle {
+                    a,
+                    b,
+                    c,
+                    surface,
+                    colors: [color(indices[0]), color(indices[1]), color(indices[2])],
+                    source,
+                });
+            }
+        }
+    };
+    for article in geometry.world.iter().filter(|article| article.collides) {
+        push(article, article.transform);
+    }
+    for instance in &geometry.instances {
+        if let Some(article) = geometry
+            .library
+            .iter()
+            .find(|article| article.tag == instance.tag)
+        {
+            push(
+                article,
+                instance.transform * Mat4::from_scale(instance.scale),
+            );
+        }
+    }
+    triangles
 }
 
 fn xz(point: Vec3) -> Vec2 {

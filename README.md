@@ -228,7 +228,7 @@ The response returns the resulting revision and created object with its new ID. 
 
 `scale_object`, `duplicate_object`, and `snap_object_to_ground` use the same target contract as the other placement tools. Each effective call changes every live member of a split model together, repaints the viewport, increments the revision once, and records one entry in the shared Undo history. Selection is left unchanged; read `list_objects` or `get_selected_object` for the resulting placements.
 
-`scale_object` sets an absolute local multiplier, not a relative change. `[1, 1, 1]` restores the imported size. Nonpositive or nonfinite values return `invalid_scale`. A record that stores only one uniform scale rejects an anisotropic request, and a created GEOM record below scene version 5 also rejects anisotropy.
+`scale_object` sets an absolute local multiplier, not a relative change. `[1, 1, 1]` restores the imported size. Nonpositive or nonfinite values return `invalid_scale`. A record that stores only one uniform scale rejects an anisotropic request, and a created GEOM record below scene version 5 also rejects anisotropy. Each live member changes only its own scale: its pivot, rotation and imported orientation stay where they were. The call is a no-op only when every live member already stores the requested scale.
 
 ```json
 {
@@ -253,15 +253,15 @@ The response returns the resulting revision and created object with its new ID. 
     },
     {
       "object_id": 8,
-      "position": [10.0, 2.0, -15.0],
-      "rotation_degrees": [0.0, 90.0, 0.0],
+      "position": [14.0, 2.0, -15.0],
+      "rotation_degrees": [0.0, 0.0, 0.0],
       "scale": [2.0, 1.0, 0.5]
     }
   ]
 }
 ```
 
-The editor stores scale as GEOM per-cent values. It multiplies the requested multiplier by 100 in `f32` and reads the stored value back as percent divided by 100, so the stored percentage can round by one ULP and the returned multiplier can differ from the request in the last place. Exact requested-multiplier preservation is deferred. No edit is created when the stored scale already equals the request.
+The editor stores scale as GEOM per-cent values. It multiplies the requested multiplier by 100 in `f32` and reads the stored value back as percent divided by 100, so the stored percentage can round by one ULP and the returned multiplier can differ from the request in the last place. Exact requested-multiplier preservation is deferred. Because the stored value is what a later call compares, resubmitting a previously displayed multiplier is not guaranteed to be a no-op; read the stored scale from `list_objects` and correct only the last place when needed. No edit is created when every live member already stores the requested scale.
 
 `duplicate_object` copies the addressed placement and every live member of its split model under fresh IDs. Clones share the source assets and keep their orientation and scale; the optional world-space `offset` defaults to zero. Undo hides the clones but retains their IDs as tombstones, and Redo restores the same IDs and transforms. A new edit while the clone is undone discards that pending Redo and allocates IDs past the tombstones, so an ID can never address the wrong record.
 
@@ -278,34 +278,40 @@ The editor stores scale as GEOM per-cent values. It multiplies the requested mul
 {
   "revision": 6,
   "changed": true,
-  "object_ids": [9],
-  "model_group": null,
+  "object_ids": [9, 10],
+  "model_group": 9,
   "placements": [
     {
       "object_id": 9,
       "position": [22.0, 2.0, -18.0],
       "rotation_degrees": [0.0, 90.0, 0.0],
       "scale": [2.0, 1.0, 0.5]
+    },
+    {
+      "object_id": 10,
+      "position": [26.0, 2.0, -18.0],
+      "rotation_degrees": [0.0, 0.0, 0.0],
+      "scale": [2.0, 1.0, 0.5]
     }
   ]
 }
 ```
 
-The response contains the new `revision`, `changed: true`, the cloned `object_ids`, their `model_group`, and one placement per clone with `position`, `rotation_degrees`, and `scale`.
+The response contains the new `revision`, `changed: true`, the cloned `object_ids` for every live group member, their shared `model_group`, and one placement per clone with `position`, `rotation_degrees`, and `scale`.
 
-`snap_object_to_ground` samples the active track collision grid and moves the whole group by one rigid vertical offset until its lowest drawable vertex reaches the highest patch at or below the target pivot. Only Y changes. The highest patch wins, and equal heights resolve by patch source ID. The result reports `contact_height`, `surface_type`, `article_id`, `primitive_id`, the affected `object_ids`, and every resulting placement. An object already resting at that height returns `changed: false` with the same revision and no history entry.
+`snap_object_to_ground` samples the active track collision geometry and moves the whole group by one rigid vertical offset until its lowest drawable vertex reaches the highest patch at or below the target pivot. Only Y changes. The highest patch wins, and equal heights resolve by patch source ID. The moving group's own scene triangles are excluded so the next revision cannot snap onto a deck it raised itself; the track's world collision and every other placement remain in the query. The result reports `contact_height`, `surface_type`, `article_id`, `primitive_id`, the affected `object_ids`, and every resulting placement. An object already resting at that height returns `changed: false` with the same revision and no history entry.
 
 ```json
 {
   "document_id": "<document-id>",
-  "expected_revision": 7,
+  "expected_revision": 6,
   "object_id": 7
 }
 ```
 
 ```json
 {
-  "revision": 8,
+  "revision": 7,
   "changed": true,
   "object_ids": [7, 8],
   "placements": [
@@ -313,13 +319,13 @@ The response contains the new `revision`, `changed: true`, the cloned `object_id
       "object_id": 7,
       "position": [10.0, 2.5, -15.0],
       "rotation_degrees": [0.0, 90.0, 0.0],
-      "scale": [1.0, 1.0, 1.0]
+      "scale": [2.0, 1.0, 0.5]
     },
     {
       "object_id": 8,
-      "position": [10.0, 2.5, -15.0],
-      "rotation_degrees": [0.0, 90.0, 0.0],
-      "scale": [1.0, 1.0, 1.0]
+      "position": [14.0, 2.5, -15.0],
+      "rotation_degrees": [0.0, 0.0, 0.0],
+      "scale": [2.0, 1.0, 0.5]
     }
   ],
   "contact_height": 2.5,
@@ -329,7 +335,7 @@ The response contains the new `revision`, `changed: true`, the cloned `object_id
 }
 ```
 
-Ground snapping supports only absolute Y coordinates of at most 256 metres, inclusive, for every live member pivot, the contact, every drawable lower bound, and every proposed placement. Within that range the editor accepts the edit only when one finite `f32` offset preserves every member's realized displacement and pairwise Y separation, keeps each member's pivot-relative offset, leaves the lowest drawable vertex from the contact through contact plus 0.0001 metres, and makes an immediate repeated snap select the same contact. A configuration outside that contract returns `unsupported_numerical_configuration` before any mutation instead of pinning one member or approximating the contact.
+Ground snapping supports absolute Y coordinates of 256 metres or less (|Y| ≤ 256 m), inclusive, for every live member pivot, the contact, every drawable lower bound, and every proposed placement. The target pivot must also have finite X and Z coordinates within ±100,000 m so the local collision query stays bounded. Within that range the editor accepts the edit only when one finite `f32` offset preserves every member's realized displacement and pairwise Y separation, keeps each member's pivot-relative offset, leaves the lowest drawable vertex from the contact through contact plus 0.0001 metres, and makes an immediate repeated snap select the same contact. A configuration outside that contract returns `unsupported_numerical_configuration` before any mutation instead of pinning one member or approximating the contact.
 
 | `code` | Meaning |
 | --- | --- |
@@ -340,7 +346,7 @@ Ground snapping supports only absolute Y coordinates of at most 256 metres, incl
 | `invalid_object_edit` | A duplicate offset is not finite. |
 | `no_surface` | No collision patch lies at or below the target pivot. |
 | `no_bounds` | The affected group has no drawable bounds. |
-| `unsupported_numerical_configuration` | The request exceeds the ±256 m Y range or fails the stable rigid `f32` contact checks. |
+| `unsupported_numerical_configuration` | The request exceeds the 256 m absolute Y range or the ±100,000 m horizontal query range, or fails the stable rigid `f32` contact checks. |
 | `cannot_snap` | The active collision grid could not be prepared; no edit was made. |
 
 Every error leaves the revision, selection, placements, dirty state, and both history stacks unchanged.

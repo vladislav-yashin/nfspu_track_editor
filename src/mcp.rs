@@ -7,8 +7,8 @@ use crate::{
     collision_edges::{self, EdgeEditError, EdgeReplacement, EffectiveEdge},
     collision_probe::CarBox,
     document::{
-        Document, EditConflict, HistoryAction, HistoryResult, MissingObject, MoveRequest,
-        ObjectEdit, Position, SnapError,
+        Document, EditConflict, HistoryAction, HistoryResult, InvalidObjectEdit, MissingObject,
+        MoveRequest, ObjectEdit, Position, SnapError,
     },
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     objects::ScaleError,
@@ -1453,6 +1453,8 @@ fn object_transform_error(error: anyhow::Error, fallback: &'static str) -> CallT
         "conflict"
     } else if error.is::<MissingObject>() {
         "invalid_object"
+    } else if error.is::<InvalidObjectEdit>() {
+        "invalid_object_edit"
     } else if let Some(scale) = error.downcast_ref::<ScaleError>() {
         if *scale == ScaleError::Unsupported {
             "unsupported_target"
@@ -2382,12 +2384,6 @@ impl EditorTools {
         &self,
         Parameters(request): Parameters<DuplicateObjectRequest>,
     ) -> CallToolResult {
-        if !request.offset.iter().all(|axis| axis.is_finite()) {
-            return CallToolResult::structured_error(json!({
-                "code": "invalid_object_edit",
-                "message": "Object coordinates must be finite numbers",
-            }));
-        }
         let mut document = self.document.lock().expect("editor state");
         let result = (|| {
             let document = document.as_mut().ok_or(EditConflict)?;
@@ -5341,7 +5337,12 @@ mod tests {
         assert_eq!(scaled["placements"].as_array().unwrap().len(), 2);
         for placement in scaled["placements"].as_array().unwrap() {
             assert_eq!(placement["scale"], json!([2.0, 1.0, 0.5]));
-            assert_eq!(placement["position"], json!([0.0, 10.0, 0.0]));
+            let expected_x = if placement["object_id"].as_u64() == Some(0) {
+                0.0
+            } else {
+                4.0
+            };
+            assert_eq!(placement["position"], json!([expected_x, 10.0, 0.0]));
         }
 
         let stale_revision = tool(4, "scale_object", scale.clone());
@@ -5368,8 +5369,14 @@ mod tests {
         assert_eq!(duplicated["changed"], true);
         assert_eq!(duplicated["object_ids"], json!([2, 3]));
         assert_eq!(duplicated["model_group"], 2);
-        for placement in duplicated["placements"].as_array().unwrap() {
-            assert_eq!(placement["position"], json!([12.0, 10.0, -3.0]));
+        for (index, placement) in duplicated["placements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+        {
+            let target_x = [0.0, 4.0][index];
+            assert_eq!(placement["position"], json!([target_x + 12.0, 10.0, -3.0]));
             assert_eq!(placement["scale"], json!([2.0, 1.0, 0.5]));
         }
         let clone_placements = duplicated["placements"].clone();
@@ -5417,8 +5424,9 @@ mod tests {
         assert_eq!(snapped["object_ids"], json!([0, 1]));
         assert_eq!(snapped["contact_height"], 2.5);
         assert_eq!(snapped["article_id"], 0);
-        for placement in snapped["placements"].as_array().unwrap() {
-            assert_eq!(placement["position"], json!([0.0, 22.5, 0.0]));
+        for (index, placement) in snapped["placements"].as_array().unwrap().iter().enumerate() {
+            let expected_x = [0.0, 4.0][index];
+            assert_eq!(placement["position"], json!([expected_x, 22.5, 0.0]));
             assert_eq!(placement["scale"], json!([2.0, 1.0, 0.5]));
         }
         let snapped_placements = snapped["placements"].clone();
@@ -5432,16 +5440,26 @@ mod tests {
         assert_eq!(undo_snap["revision"], 6);
         let unsnapped = structured(15, "list_objects", json!({}));
         for object in unsnapped["objects"].as_array().unwrap() {
-            if object["id"] == 0 || object["id"] == 1 {
-                assert_eq!(object["position"], json!([0.0, 10.0, 0.0]));
+            if object["id"].as_u64() == Some(0) || object["id"].as_u64() == Some(1) {
+                let expected_x = if object["id"].as_u64() == Some(0) {
+                    0.0
+                } else {
+                    4.0
+                };
+                assert_eq!(object["position"], json!([expected_x, 10.0, 0.0]));
             }
         }
         let redo_snap = structured(16, "redo", duplicate_target(6));
         assert_eq!(redo_snap["revision"], 7);
         let resnapped = structured(17, "list_objects", json!({}));
         for object in resnapped["objects"].as_array().unwrap() {
-            if object["id"] == 0 || object["id"] == 1 {
-                assert_eq!(object["position"], json!([0.0, 22.5, 0.0]));
+            if object["id"].as_u64() == Some(0) || object["id"].as_u64() == Some(1) {
+                let expected_x = if object["id"].as_u64() == Some(0) {
+                    0.0
+                } else {
+                    4.0
+                };
+                assert_eq!(object["position"], json!([expected_x, 22.5, 0.0]));
             }
         }
 
@@ -5500,6 +5518,177 @@ mod tests {
         assert_eq!(selected["selected_object"]["id"], 1);
 
         pump.join().unwrap();
+    }
+
+    #[test]
+    fn snap_rejects_a_far_xz_target_without_touching_the_document() {
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::transform_fixture(source.path());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let target = |revision| {
+            json!({
+                "document_id": document_id,
+                "expected_revision": revision,
+                "object_id": 0,
+            })
+        };
+        let mut movement = target(0);
+        movement["position"] = json!([1.0e9, 10.0, 0.0]);
+        let moved = tool(3, "move_object", movement);
+        assert_eq!(moved["structuredContent"]["revision"], 1, "{moved:#}");
+
+        let before = tool(4, "list_objects", json!({}));
+        let before_context = tool(5, "get_editor_context", json!({}));
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_depths(),
+                document.selected_object_id,
+                document.has_unsaved_changes(),
+                document
+                    .objects()
+                    .map(|object| (object.id, object.placement()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before_snapshot = snapshot();
+
+        let response = tool(6, "snap_object_to_ground", target(1));
+        assert_eq!(
+            response["structuredContent"]["code"], "unsupported_numerical_configuration",
+            "{response:#}"
+        );
+        assert_eq!(tool(7, "list_objects", json!({})), before);
+        let after_context = tool(8, "get_editor_context", json!({}));
+        assert_eq!(after_context["revision"], before_context["revision"]);
+        assert_eq!(after_context["can_undo"], before_context["can_undo"]);
+        assert_eq!(after_context["can_redo"], before_context["can_redo"]);
+        assert_eq!(snapshot(), before_snapshot);
+    }
+
+    #[test]
+    fn duplicate_resolves_revision_before_rejecting_a_nonfinite_offset() {
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::transform_fixture(source.path());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let before = tool(2, "list_objects", json!({}));
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_depths(),
+                document.selected_object_id,
+                document.has_unsaved_changes(),
+                document
+                    .objects()
+                    .map(|object| (object.id, object.placement()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before_snapshot = snapshot();
+
+        let stale = json!({
+            "document_id": document_id,
+            "expected_revision": 99,
+            "object_id": 0,
+            "offset": [3.5e38, 0.0, 0.0],
+        });
+        let response = tool(3, "duplicate_object", stale);
+        assert_eq!(
+            response["structuredContent"]["code"], "conflict",
+            "{response:#}"
+        );
+
+        let current = json!({
+            "document_id": document_id,
+            "expected_revision": 0,
+            "object_id": 0,
+            "offset": [3.5e38, 0.0, 0.0],
+        });
+        let response = tool(4, "duplicate_object", current);
+        assert_eq!(
+            response["structuredContent"]["code"], "invalid_object_edit",
+            "{response:#}"
+        );
+        assert_eq!(tool(5, "list_objects", json!({})), before);
+        assert_eq!(snapshot(), before_snapshot);
+    }
+
+    #[test]
+    fn failed_group_scale_over_http_rolls_back_every_observable_state() {
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::mixed_scale_fixture(source.path());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let before = tool(2, "list_objects", json!({}));
+        let before_context = tool(3, "get_editor_context", json!({}));
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_depths(),
+                document.selected_object_id,
+                document.has_unsaved_changes(),
+                document
+                    .objects()
+                    .map(|object| (object.id, object.placement()))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let before_snapshot = snapshot();
+        let request = json!({
+            "document_id": document_id,
+            "expected_revision": before["structuredContent"]["revision"].clone(),
+            "object_id": 0,
+            "scale": [2.0, 1.0, 0.5],
+        });
+        let response = tool(4, "scale_object", request);
+        assert_eq!(
+            response["structuredContent"]["code"], "invalid_scale",
+            "{response:#}"
+        );
+        assert_eq!(tool(5, "list_objects", json!({})), before);
+        let after_context = tool(6, "get_editor_context", json!({}));
+        assert_eq!(after_context["revision"], before_context["revision"]);
+        assert_eq!(after_context["can_undo"], before_context["can_undo"]);
+        assert_eq!(after_context["can_redo"], before_context["can_redo"]);
+        assert_eq!(snapshot(), before_snapshot);
     }
 
     #[test]

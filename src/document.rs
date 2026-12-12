@@ -23,6 +23,7 @@ use crate::{
     track_loader::InstalledPackage,
 };
 use glam::Vec3;
+#[cfg(test)]
 use nfs_physics::collision::TriangleGrid;
 
 #[path = "document_gameplay.rs"]
@@ -170,10 +171,33 @@ pub(crate) const SNAP_EPSILON: f32 = 1e-4;
 /// approximating the placement.
 pub(crate) const SNAP_COORDINATE_LIMIT: f32 = 256.0;
 
+/// Largest absolute X or Z coordinate ground snapping accepts for the target
+/// pivot.
+///
+/// The snap query is restricted to the collision triangles that cover the
+/// pivot's plan, so its work is bounded by the local geometry rather than the
+/// full scene extent. This limit keeps the query coordinates themselves inside
+/// the editor's supported collision-probe range; a placement beyond it is
+/// rejected as an unsupported numerical configuration instead of running a
+/// query from an unbounded position.
+pub(crate) const SNAP_HORIZONTAL_LIMIT: f32 = 100_000.0;
+
 /// Rejects a non-finite Y or one outside the supported snapping range.
 fn ensure_snap_range(y: f32) -> Result<()> {
     ensure!(
         y.is_finite() && y.abs() <= SNAP_COORDINATE_LIMIT,
+        SnapError::UnsupportedNumericalConfiguration
+    );
+    Ok(())
+}
+
+/// Rejects a target placement whose XZ coordinates cannot bound a local query.
+fn ensure_snap_horizontal(position: Position) -> Result<()> {
+    ensure!(
+        position[0].is_finite()
+            && position[2].is_finite()
+            && position[0].abs() <= SNAP_HORIZONTAL_LIMIT
+            && position[2].abs() <= SNAP_HORIZONTAL_LIMIT,
         SnapError::UnsupportedNumericalConfiguration
     );
     Ok(())
@@ -352,6 +376,18 @@ pub struct EditConflict;
 /// The requested live placement ID does not exist or was already deleted.
 #[derive(Debug)]
 pub struct MissingObject;
+
+/// An object edit argument is not representable, without a document conflict.
+#[derive(Debug)]
+pub struct InvalidObjectEdit;
+
+impl std::fmt::Display for InvalidObjectEdit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Object coordinates must be finite numbers")
+    }
+}
+
+impl std::error::Error for InvalidObjectEdit {}
 
 impl std::fmt::Display for MissingObject {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -785,29 +821,48 @@ impl Document {
         self.commit_placement(id, after)
     }
 
-    /// Applies one absolute local scale to every live member of the target's
-    /// split model as a single undoable edit.
+    /// Applies one absolute local multiplier to every live member of the
+    /// target's split model as a single undoable edit.
+    ///
+    /// Each member keeps its own pivot, rotation and orientation basis and
+    /// changes only its stored scale. The call is a no-op only when every live
+    /// member already stores the requested scale; an addressed member that
+    /// already matches does not hide a differently scaled peer.
     pub fn scale_object(&mut self, id: usize, scale: Position) -> Result<TransformEditResult> {
-        let (group, before) = {
+        let group = {
             let object = self.object(id).ok_or(MissingObject)?;
             ensure!(
                 matches!(object.source, MeshKey::Scn(_)),
                 ScaleError::Unsupported
             );
-            (object.model_group, object.placement())
+            object.model_group
         };
+        let after_scale = ObjectScale::from_multiplier(scale.into())?;
         let member_ids = self.live_group_members(id, group);
-        let after = ObjectTransform {
-            transform: before.transform,
-            scale: ObjectScale::from_multiplier(scale.into())?,
-        };
-        let (changed, revision) = {
-            let result = self.commit_placement(id, Some(after))?;
-            (result.changed, result.revision)
-        };
+        let version = self.forward_scene_version();
+        let mut members = Vec::with_capacity(member_ids.len());
+        let mut changed = false;
+        for &member_id in &member_ids {
+            let placement = self.objects[member_id].placement();
+            if placement.scale != after_scale {
+                self.objects[member_id].check_scale(after_scale, version)?;
+                changed = true;
+            }
+            members.push(GroupMemberEdit {
+                id: member_id,
+                before: placement,
+                after: ObjectTransform {
+                    transform: placement.transform,
+                    scale: after_scale,
+                },
+            });
+        }
+        if changed {
+            self.commit(Edit::GroupTransform { members });
+        }
         let placements = self.placement_results(&member_ids);
         Ok(TransformEditResult {
-            revision,
+            revision: self.revision,
             changed,
             object_ids: member_ids,
             placements,
@@ -920,7 +975,7 @@ impl Document {
     pub fn duplicate_object(&mut self, id: usize, offset: Position) -> Result<CloneResult> {
         ensure!(
             offset.iter().all(|axis| axis.is_finite()),
-            "Object coordinates must be finite numbers"
+            InvalidObjectEdit
         );
         ensure!(
             self.files.object_scene.is_some() && self.object_scene.is_some(),
@@ -996,7 +1051,17 @@ impl Document {
     /// members or move again on an immediate resnap fail with
     /// [`SnapError::UnsupportedNumericalConfiguration`] instead of pinning the
     /// target member independently.
+    #[cfg(test)]
     pub fn snap_object_to_ground(&mut self, id: usize, grid: &TriangleGrid) -> Result<SnapResult> {
+        self.snap_object_with(id, |pivot| collision_probe::ground_hit(grid, pivot))
+    }
+
+    /// Shared snapping path over one effective ground query.
+    fn snap_object_with(
+        &mut self,
+        id: usize,
+        hit: impl Fn(Vec3) -> Option<collision_probe::GroundHit>,
+    ) -> Result<SnapResult> {
         let object = self.object(id).ok_or(MissingObject)?;
         ensure!(
             matches!(object.source, MeshKey::Scn(_)),
@@ -1020,11 +1085,12 @@ impl Document {
         // so an out-of-range placement reports an unsupported configuration
         // instead of a missing surface. `group_lowest_y` checks each member
         // bound before reducing to the group minimum.
+        ensure_snap_horizontal(pivot.to_array())?;
         for &member_id in &member_ids {
             ensure_snap_range(self.objects[member_id].placement().transform.position[1])?;
         }
         let bottom = self.group_lowest_y(&member_ids)?;
-        let contact = collision_probe::ground_hit(grid, pivot).ok_or(SnapError::NoSurface)?;
+        let contact = hit(pivot).ok_or(SnapError::NoSurface)?;
         let epsilon = f64::from(SNAP_EPSILON);
         ensure_snap_range(contact.height)?;
         // The resting decision follows the actual drawable bottom and is
@@ -1105,7 +1171,7 @@ impl Document {
                 (proposed_relative - original_relative).abs() <= epsilon,
                 SnapError::UnsupportedNumericalConfiguration
             );
-            let repeated = collision_probe::ground_hit(grid, Vec3::new(pivot.x, target_y, pivot.z));
+            let repeated = hit(Vec3::new(pivot.x, target_y, pivot.z));
             ensure!(
                 repeated == Some(contact),
                 SnapError::UnsupportedNumericalConfiguration
@@ -1146,21 +1212,44 @@ impl Document {
         })
     }
 
-    /// Snaps one placement onto the active track's collision grid.
+    /// Snaps one placement onto the active track's collision geometry.
     ///
-    /// The grid is rebuilt from the same collision model as
-    /// [`Self::probe_collision`] and includes pending gameplay and object
-    /// edits, so contact heights follow the document revision being edited.
+    /// The query is rebuilt from the same collision model as
+    /// [`Self::probe_collision`] and includes pending gameplay edits and other
+    /// scene placements, so contact heights follow the document revision being
+    /// edited. The addressed group's own scene triangles are excluded: moving
+    /// the group changes them, and the next revision must not snap onto a
+    /// surface the edit itself just raised. Only triangles covering the target
+    /// pivot's plan are collected, so a distant placement cannot expand the
+    /// query to a dense scene-wide grid.
     pub fn snap_object_to_active_ground(&mut self, id: usize) -> Result<SnapResult> {
-        {
+        let (pivot, member_ids) = {
             let object = self.object(id).ok_or(MissingObject)?;
             ensure!(
                 matches!(object.source, MeshKey::Scn(_)),
                 SnapError::Unsupported
             );
-        }
-        let (_, grid) = self.active_collision()?;
-        self.snap_object_to_ground(id, &grid)
+            let pivot = Vec3::from(object.transform.position);
+            let group = object.model_group;
+            let member_ids: Vec<usize> = match group {
+                Some(group) => self
+                    .objects
+                    .iter()
+                    .filter(|member| member.model_group == Some(group) && !member.deleted)
+                    .map(|member| member.id)
+                    .collect(),
+                None => vec![id],
+            };
+            ensure_snap_horizontal(pivot.to_array())?;
+            for &member_id in &member_ids {
+                ensure_snap_range(self.objects[member_id].placement().transform.position[1])?;
+            }
+            (pivot, member_ids)
+        };
+        let candidates = self.snap_candidates(pivot, &member_ids)?;
+        self.snap_object_with(id, |pivot| {
+            collision_probe::ground_hit_candidates(&candidates, pivot)
+        })
     }
 
     /// Lowest drawable world-space vertex of every live placement, optionally
@@ -2384,7 +2473,22 @@ fn objects_changed<'a>(
     saved: &Option<Saved<Vec<Option<ObjectTransform>>>>,
 ) -> bool {
     match saved {
-        Some(saved) => objects.map(object_state).ne(saved.state.iter().copied()),
+        Some(saved) => {
+            let current: Vec<_> = objects.map(object_state).collect();
+            let mut current_len = current.len();
+            while current_len > 0 && current[current_len - 1].is_none() {
+                current_len -= 1;
+            }
+            // Deleting or undoing a clone leaves tombstones past the last live
+            // placement. The serialized scene has no record for them, so trim
+            // trailing `None` entries on both sides before comparing. Interior
+            // tombstones still count: they remove a record from the output.
+            let mut saved_len = saved.state.len();
+            while saved_len > 0 && saved.state[saved_len - 1].is_none() {
+                saved_len -= 1;
+            }
+            current_len != saved_len || current[..current_len] != saved.state[..saved_len]
+        }
         None => objects.any(Object::changed),
     }
 }
@@ -2535,6 +2639,46 @@ pub(crate) mod tests {
     /// lies below the ground, so the active collision grid resolves contact to
     /// the ground article and keeps a repeated snap on that same patch.
     fn transform_geometry() -> Vec<u8> {
+        let ground = [
+            [-10.0, 2.5, -10.0],
+            [10.0, 2.5, -10.0],
+            [10.0, 2.5, 10.0],
+            [-10.0, 2.5, 10.0],
+        ];
+        let prop = [[0.0, -20.0, 0.0], [1.0, -20.0, 0.0], [0.0, -20.0, 1.0]];
+        scene_geometry(&ground, &[(&prop, &[0, 1, 2])])
+    }
+
+    /// Ground at 1 m and a drivable library asset with a bottom at -10 m and a
+    /// deck at -2 m. With a 2 m pivot the group bottom starts at -8 m and its
+    /// deck at 0 m, so an active snap must follow external ground instead of
+    /// climbing onto the deck it has just raised.
+    fn self_surface_geometry() -> Vec<u8> {
+        let ground = [
+            [-10.0, 1.0, -10.0],
+            [10.0, 1.0, -10.0],
+            [10.0, 1.0, 10.0],
+            [-10.0, 1.0, 10.0],
+        ];
+        let bottom = [
+            [-10.0, -10.0, -10.0],
+            [10.0, -10.0, -10.0],
+            [10.0, -10.0, 10.0],
+            [-10.0, -10.0, 10.0],
+        ];
+        let deck = [
+            [-10.0, -2.0, -10.0],
+            [10.0, -2.0, -10.0],
+            [10.0, -2.0, 10.0],
+            [-10.0, -2.0, 10.0],
+        ];
+        scene_geometry(
+            &ground,
+            &[(&bottom, &[0, 1, 2, 0, 2, 3]), (&deck, &[0, 1, 2, 0, 2, 3])],
+        )
+    }
+
+    fn scene_geometry(ground: &[[f32; 3]], asset_primitives: &[(&[[f32; 3]], &[u8])]) -> Vec<u8> {
         use crate::crp_export::{NewPart, primitive_parts, write_circuit};
         use nfs_formats::crp::{Primitive, prim_type, tags};
 
@@ -2544,46 +2688,39 @@ pub(crate) mod tests {
             base[68..72].copy_from_slice(&tag.to_le_bytes());
             base
         };
-        let primitive = |vertices: &[[f32; 3]], indices: &[u8]| {
-            primitive_parts(&[Primitive {
-                lod: 0,
-                prim_type: prim_type::LIST,
-                flags: 0,
-                material: 0,
-                key_hi: 0,
-                sphere: [0.0; 4],
-                positions: vertices.to_vec(),
-                normals: Vec::new(),
-                uvs: Vec::new(),
-                colors: Vec::new(),
-                vertex_indices: indices.to_vec(),
-                uv_indices: indices.to_vec(),
-                vt_first: 0,
-            }])
-            .unwrap()
+        let primitive = |vertices: &[[f32; 3]], indices: &[u8]| Primitive {
+            lod: 0,
+            prim_type: prim_type::LIST,
+            flags: 0,
+            material: 0,
+            key_hi: 0,
+            sphere: [0.0; 4],
+            positions: vertices.to_vec(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            colors: Vec::new(),
+            vertex_indices: indices.to_vec(),
+            uv_indices: indices.to_vec(),
+            vt_first: 0,
         };
-        let ground = [
-            [-10.0, 2.5, -10.0],
-            [10.0, 2.5, -10.0],
-            [10.0, 2.5, 10.0],
-            [-10.0, 2.5, 10.0],
+        let mut asset = vec![
+            NewPart::level(tags::BASE, base(0x8040, SNAP_TAG)),
+            NewPart::level(tags::NAME, b"Snap asset\0".to_vec()),
         ];
-        let prop = [[0.0, -20.0, 0.0], [1.0, -20.0, 0.0], [0.0, -20.0, 1.0]];
+        let asset_primitives = asset_primitives
+            .iter()
+            .map(|(vertices, indices)| primitive(vertices, indices))
+            .collect::<Vec<_>>();
+        asset.extend(primitive_parts(&asset_primitives).unwrap());
         let articles = vec![
             vec![
                 NewPart::level(tags::BASE, base(0, 0)),
                 NewPart::level(tags::NAME, b"Ground\0".to_vec()),
             ]
             .into_iter()
-            .chain(primitive(&ground, &[0, 1, 2, 0, 2, 3]))
+            .chain(primitive_parts(&[primitive(ground, &[0, 1, 2, 0, 2, 3])]).unwrap())
             .collect::<Vec<_>>(),
-            vec![
-                NewPart::level(tags::BASE, base(0x8040, SNAP_TAG)),
-                NewPart::level(tags::NAME, b"Snap asset\0".to_vec()),
-            ]
-            .into_iter()
-            .chain(primitive(&prop, &[0, 1, 2]))
-            .collect::<Vec<_>>(),
+            asset,
         ];
         let mut material = vec![0; 76];
         material[..4].copy_from_slice(&3u32.to_le_bytes());
@@ -2611,9 +2748,57 @@ pub(crate) mod tests {
         document.objects[1].model_group = Some(0);
         document.set_objects_mode(true);
         document.selected_object_id = Some(1);
+        write_track_resources(&document, &geometry, &scene);
+        document
+    }
 
+    /// A grouped target whose own asset carries a drivable bottom and a higher
+    /// deck, one external non-group placement of the same asset at
+    /// `external_y`, and a world ground below both.
+    fn active_snap_fixture(root: &Path, external_y: f32) -> Document {
+        let scene = snap_scene(&[
+            ("1 0 0 0 1 0 0 0 1", [0.0, 2.0, 0.0], "Target"),
+            ("1 0 0 0 1 0 0 0 1", [4.0, 2.0, 0.0], "Peer"),
+            ("1 0 0 0 1 0 0 0 1", [0.0, external_y, 0.0], "External"),
+        ]);
+        let geometry = self_surface_geometry();
+        let mut document = document(root);
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        document.load_objects(objects, Some(scene.as_bytes().to_vec()), geometry.clone());
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+        document.set_objects_mode(true);
+        document.selected_object_id = Some(1);
+        write_track_resources(&document, &geometry, &scene);
+        document
+    }
+
+    /// A grouped scene whose first member can store an anisotropic scale and
+    /// whose second legacy record cannot, with one undoable move in the redo
+    /// stack.
+    pub(crate) fn mixed_scale_fixture(root: &Path) -> Document {
+        const FIRST: &str = "GEOM_ELEMENT 5\r\n1 2 3\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100 100 100\r\nFirst\r\n";
+        const SECOND: &str = "GEOM_ELEMENT 4\r\n4 5 6\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100\r\nSecond\r\n";
+        let scene = format!("{FIRST}{SECOND}");
+        let mut document = document(root);
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        document.load_objects(objects, Some(scene.as_bytes().to_vec()), Vec::new());
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+        document.set_objects_mode(true);
+        document.selected_object_id = Some(1);
+        document
+            .edit_object(0, ObjectEdit::Move([0.0, 2.0, 0.0]))
+            .unwrap();
+        document.undo();
+        document
+    }
+
+    fn write_track_resources(document: &Document, geometry: &[u8], scene: &str) {
         let track = |suffix: &str| PathBuf::from("GameData/Track").join(format!("Coastal{suffix}"));
-        write_resource(&document.installation, &track(".crp"), &geometry);
+        write_resource(&document.installation, &track(".crp"), geometry);
         let textures = crate::textures::test_support::archive();
         write_resource(&document.installation, &track(".FSH"), &textures);
         write_resource(&document.installation, &track(".env"), &textures);
@@ -2628,7 +2813,6 @@ pub(crate) mod tests {
             &track("_Cameras.scn"),
             SOURCE.as_bytes(),
         );
-        document
     }
 
     fn snap_document(root: &Path, scene: &str, vertices: &[[f32; 3]], indices: &[u8]) -> Document {
@@ -4267,6 +4451,205 @@ pub(crate) mod tests {
         let unchanged = document.snap_object_to_ground(0, &grid).unwrap();
         assert!(!unchanged.changed);
         assert_eq!(unchanged.revision, 3);
+    }
+
+    #[test]
+    fn active_repeated_snap_stays_on_external_ground_instead_of_its_own_deck() {
+        let source = tempfile::tempdir().unwrap();
+        let mut document = active_snap_fixture(source.path(), 4.0);
+        let external_before = document.object(2).unwrap().placement();
+        let before = snap_state(&document);
+
+        // The external placement's deck is at 2 m, the world ground at 1 m and
+        // the target's own deck at 0 m. The external surface wins the first
+        // snap; the target's own deck is excluded because the next revision
+        // moves it.
+        let first = document.snap_object_to_active_ground(0).unwrap();
+        assert!(first.changed);
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.object_ids, [0, 1]);
+        assert_eq!(first.contact_height, 2.0);
+        assert_eq!((first.article_id, first.primitive_id), (Some(1), Some(1)));
+        for (id, x) in [(0, 0.0), (1, 4.0)] {
+            let placement = document.object(id).unwrap().transform.position;
+            assert_eq!([placement[0], placement[2]], [x, 0.0]);
+            assert!((placement[1] - 12.0).abs() < 1e-4, "{placement:?}");
+        }
+        assert_eq!(document.object(2).unwrap().placement(), external_before);
+
+        // Without excluding the group's own deck, this request would select
+        // the deck at 10 m and move the group again.
+        let after_first = snap_state(&document);
+        let second = document.snap_object_to_active_ground(0).unwrap();
+        assert!(!second.changed, "{second:?}");
+        assert_eq!(second.revision, 1);
+        assert_eq!(snap_state(&document), after_first);
+
+        document.undo();
+        assert_eq!(document.object(0).unwrap().placement(), before.members[0].3);
+        assert_eq!(document.object(1).unwrap().placement(), before.members[1].3);
+    }
+
+    #[test]
+    fn active_repeated_snap_does_not_climb_the_groups_own_raised_deck() {
+        let source = tempfile::tempdir().unwrap();
+        // The external deck is below the 1 m world ground, so the first snap
+        // contacts the world and leaves the group's own deck at 9 m. A second
+        // request must stay on the world ground instead of selecting that own
+        // deck at the new height.
+        let mut document = active_snap_fixture(source.path(), 2.0);
+        let before = snap_state(&document);
+        let first = document.snap_object_to_active_ground(0).unwrap();
+        assert!(first.changed, "{first:?}");
+        assert_eq!(first.revision, 1);
+        assert_eq!(first.contact_height, 1.0);
+        assert_eq!(first.article_id, Some(0));
+        for (id, x) in [(0, 0.0), (1, 4.0)] {
+            let placement = document.object(id).unwrap().transform.position;
+            assert_eq!([placement[0], placement[2]], [x, 0.0]);
+            assert!((placement[1] - 11.0).abs() < 1e-4, "{placement:?}");
+        }
+
+        let after_first = snap_state(&document);
+        let second = document.snap_object_to_active_ground(0).unwrap();
+        assert!(!second.changed, "{second:?}");
+        assert_eq!(second.revision, 1);
+        assert_eq!(snap_state(&document), after_first);
+
+        document.undo();
+        assert_eq!(document.object(0).unwrap().placement(), before.members[0].3);
+        assert_eq!(document.object(1).unwrap().placement(), before.members[1].3);
+    }
+
+    #[test]
+    fn scale_preserves_each_members_own_pivot_and_rotation() {
+        const TARGET: &str = "GEOM_ELEMENT 5\r\n1 2 3\r\n0 1 0 -1 0 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 61.5 61.5 61.5\r\nFirst\r\n";
+        const PEER: &str = "GEOM_ELEMENT 5\r\n4 5 6\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100 50 25\r\nSecond\r\n";
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let original = format!("{SOURCE}\r\n\r\n{TARGET}{PEER}").into_bytes();
+        let mut objects = Vec::new();
+        crate::objects::read_scn(&original, &mut objects).unwrap();
+        document.load_objects(objects, Some(original), Vec::new());
+        document
+            .edit_object(0, ObjectEdit::Rotate([0.0, 90.0, 0.0]))
+            .unwrap();
+        document
+            .edit_object(1, ObjectEdit::Rotate([0.0, -45.0, 0.0]))
+            .unwrap();
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+        let target = document.objects[0].placement();
+        let peer = document.objects[1].placement();
+        assert_eq!(peer.transform.position[0], 4.0);
+        assert_ne!(
+            peer.transform.rotation_degrees,
+            target.transform.rotation_degrees
+        );
+
+        let result = document.scale_object(0, [2.0, 1.0, 0.5]).unwrap();
+        assert!(result.changed);
+        assert_eq!(result.object_ids, [0, 1]);
+        assert_eq!(document.objects[0].placement().transform, target.transform);
+        assert_eq!(document.objects[1].placement().transform, peer.transform);
+        assert_eq!(
+            document.objects[0].placement().scale.multiplier(),
+            glam::Vec3::new(2.0, 1.0, 0.5)
+        );
+        assert_eq!(
+            document.objects[1].placement().scale.multiplier(),
+            glam::Vec3::new(2.0, 1.0, 0.5)
+        );
+    }
+
+    #[test]
+    fn scale_noop_requires_every_group_member_at_the_requested_scale() {
+        const TARGET: &str = "GEOM_ELEMENT 5\r\n1 2 3\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100 100 100\r\nFirst\r\n";
+        const PEER: &str = "GEOM_ELEMENT 5\r\n4 5 6\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100 100 100\r\nSecond\r\n";
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let original = format!("{SOURCE}\r\n\r\n{TARGET}{PEER}").into_bytes();
+        let mut objects = Vec::new();
+        crate::objects::read_scn(&original, &mut objects).unwrap();
+        document.load_objects(objects, Some(original), Vec::new());
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+        let target = document.objects[0].placement();
+        document.objects[0].set_placement(ObjectTransform {
+            scale: ObjectScale::from_multiplier(glam::Vec3::splat(2.0)).unwrap(),
+            ..target
+        });
+        assert_eq!(
+            document.objects[1].placement().scale.multiplier(),
+            glam::Vec3::ONE
+        );
+
+        // The addressed member already stores the requested scale, but its
+        // peer does not, so the call must edit the group.
+        let result = document.scale_object(0, [2.0, 2.0, 2.0]).unwrap();
+        assert!(result.changed);
+        assert_eq!(
+            document.objects[1].placement().scale.multiplier(),
+            glam::Vec3::splat(2.0)
+        );
+        let revision = document.revision();
+
+        let unchanged = document.scale_object(0, [2.0, 2.0, 2.0]).unwrap();
+        assert!(!unchanged.changed);
+        assert_eq!(unchanged.revision, revision);
+    }
+
+    #[test]
+    fn undoing_a_clone_after_an_in_place_save_stays_clean() {
+        const FIRST: &str = "GEOM_ELEMENT 5\r\n1 2 3\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100 100 100\r\nFirst\r\n";
+        const SECOND: &str = "GEOM_ELEMENT 5\r\n4 5 6\r\n1 0 0 0 1 0 0 0 1\r\n0 1213419078 0 0 -1 1 1 100 100 100\r\nSecond\r\n";
+        let source = tempfile::tempdir().unwrap();
+        let mut document = document(source.path());
+        let original = format!("{SOURCE}\r\n\r\n{FIRST}{SECOND}").into_bytes();
+        let scene = write_resource(
+            &document.installation,
+            document.files.object_scene.as_deref().unwrap(),
+            &original,
+        );
+        let mut objects = Vec::new();
+        crate::objects::read_scn(&original, &mut objects).unwrap();
+        document.load_objects(objects, Some(original), Vec::new());
+        document.objects[0].model_group = Some(0);
+        document.objects[1].model_group = Some(0);
+
+        document
+            .edit_object(0, ObjectEdit::Move([7.0, 8.0, 9.0]))
+            .unwrap();
+        assert_eq!(document.save_changes().saved, [scene.as_path()]);
+        assert!(!document.has_unsaved_changes());
+
+        let clone = document.duplicate_object(0, [5.0, 0.0, -2.0]).unwrap();
+        document.undo();
+        for &id in &clone.object_ids {
+            assert!(document.objects[id].deleted);
+        }
+        // The live scene is byte-identical to the saved one; trailing clone
+        // tombstones must not report a dirty document.
+        assert!(!document.has_unsaved_changes());
+        let report = document.save_changes();
+        assert!(report.saved.is_empty());
+        assert!(report.failed.is_empty());
+
+        document.assets.push(LibraryAsset {
+            tag: SNAP_TAG,
+            name: "Snap asset".into(),
+            fourcc: "SNAP".into(),
+        });
+        let fresh = document
+            .create_object(SNAP_TAG, [0.0, 2.0, 0.0], [0.0; 3])
+            .unwrap();
+        let fresh_id = fresh.object.unwrap().id;
+        assert_eq!(fresh_id, 4);
+        assert!(fresh_id > *clone.object_ids.iter().max().unwrap());
+        assert!(document.has_unsaved_changes());
+        for &id in &clone.object_ids {
+            assert!(document.objects[id].deleted);
+        }
     }
 
     #[test]
