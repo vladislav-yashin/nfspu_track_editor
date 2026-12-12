@@ -843,7 +843,7 @@ pub(crate) fn surface_materials(
 }
 
 impl NewPart {
-    fn copy(crp: &Crp, source: &[u8], entry: &CrpEntry) -> Result<Self> {
+    pub(crate) fn copy(crp: &Crp, source: &[u8], entry: &CrpEntry) -> Result<Self> {
         let offset = table_offset(entry);
         Ok(Self {
             tag: source[offset..offset + 4].try_into()?,
@@ -1256,6 +1256,120 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
                             && p.positions.len() == expected.vertices.len()
                     }),
             "Imported CRP geometry or materials did not round-trip"
+        );
+    }
+    Ok(output)
+}
+
+/// Builds one private library article from edited mesh geometry.
+///
+/// The article reuses the source material slots, so appending it needs no
+/// material or texture rows. Its Base record mirrors an imported visual:
+/// library flag, imported-base flags, the allocated tag, drawable bounds and
+/// one LOD. The caller owns tag uniqueness and the article-count budget.
+pub(crate) fn private_article_parts(
+    tag: u32,
+    name: &str,
+    geometry: &ArticleGeometry,
+) -> Result<Vec<NewPart>> {
+    ensure!(
+        !geometry.primitives.is_empty(),
+        "A private mesh article needs at least one primitive"
+    );
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for position in geometry
+        .primitives
+        .iter()
+        .flat_map(|primitive| &primitive.positions)
+    {
+        let point = Vec3::from_array(*position);
+        ensure!(point.is_finite(), "Private mesh has a non-finite position");
+        min = min.min(point);
+        max = max.max(point);
+    }
+    let centre = (min + max) * 0.5;
+    let mut base = vec![0; 112];
+    write_u32(&mut base, 0, IMPORTED_BASE_FLAGS);
+    write_u32(&mut base, 12, 1);
+    write_u32(&mut base, 16, 1);
+    write_floats(&mut base, 20, min.to_array())?;
+    write_floats(&mut base, 32, max.to_array())?;
+    write_floats(&mut base, 44, centre.to_array())?;
+    write_floats(&mut base, 56, [1.0, max.distance(centre), 1.0])?;
+    write_u32(&mut base, 68, tag);
+    write_u32(&mut base, 100, 1);
+    base[106..108].copy_from_slice(&0x0fffu16.to_le_bytes());
+    base[110..112].copy_from_slice(&u16::MAX.to_le_bytes());
+
+    let name = name.trim_end_matches('\0');
+    let mut name = name.as_bytes().to_vec();
+    name.push(0);
+    let mut parts = vec![
+        NewPart::level(tags::BASE, base),
+        NewPart::level(tags::NAME, name),
+        NewPart::part(tags::TR, 0, 1, floats(Mat4::IDENTITY.to_cols_array())),
+    ];
+    parts.extend(primitive_parts(&geometry.primitives)?);
+    sort_parts(&mut parts[2..]);
+    Ok(parts)
+}
+
+pub(crate) fn append_articles(original: &[u8], articles: Vec<Vec<NewPart>>) -> Result<Vec<u8>> {
+    if articles.is_empty() {
+        return Ok(original.to_vec());
+    }
+    let source = maybe_decompress(original)?;
+    let crp = Crp::parse(&source)?;
+    let existing = crp.articles(&source)?;
+    ensure!(
+        existing.len() + articles.len() <= usize::from(u16::MAX),
+        "Track CRP exceeds 65,535 articles"
+    );
+    let level_growth = articles.len() * 16;
+    let part_growth = articles.iter().map(Vec::len).sum::<usize>() * 16;
+    let (mut output, _, table_end) =
+        grow_tables(&source, &crp, &existing, level_growth, 0, part_growth)?;
+    let count = crp
+        .header_a
+        .checked_add(
+            u32::try_from(articles.len())?
+                .checked_mul(32)
+                .context("Too many CRP articles")?,
+        )
+        .context("Too many CRP articles")?;
+    write_u32(&mut output, 4, count);
+    let mut run = table_end + level_growth;
+    for (index, parts) in articles.into_iter().enumerate() {
+        let offset = 16 + crp.level.len() * 16 + index * 16;
+        output[offset..offset + 4].copy_from_slice(b"itrA");
+        write_u32(&mut output, offset + 4, 26);
+        write_u32(&mut output, offset + 8, u32::try_from(parts.len())?);
+        write_u32(
+            &mut output,
+            offset + 12,
+            u32::try_from((run - offset) / 16)?,
+        );
+        for part in parts {
+            part.write(&mut output, run)?;
+            run += 16;
+        }
+    }
+    let staged = Crp::parse(&output).context("Cannot reparse appended CRP articles")?;
+    let staged_articles = staged.articles(&output)?;
+    ensure!(
+        staged_articles.len() == existing.len() + level_growth / 16,
+        "Appended CRP articles did not round-trip"
+    );
+    for article in &staged_articles[existing.len()..] {
+        let geometry = staged.article_geometry(&output, article)?;
+        ensure!(
+            geometry
+                .base
+                .as_ref()
+                .is_some_and(|base| base.is_library() && base.tag_u32() != 0)
+                && !geometry.primitives.is_empty(),
+            "An appended CRP article lost its library identity"
         );
     }
     Ok(output)

@@ -397,7 +397,8 @@ impl Document {
             return self.geometry_bytes();
         };
         let edited = crp_export::write(&changed, &self.objects)?;
-        crp_export::append_assets(&edited, &self.imports)
+        let imported = crp_export::append_assets(&edited, &self.imports)?;
+        self.append_mesh_assets(&imported)
     }
 
     fn route_geometry(&self, route: &Circuit, baseline: &Circuit) -> Result<Vec<u8>> {

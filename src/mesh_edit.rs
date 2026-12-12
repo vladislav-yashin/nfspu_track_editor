@@ -26,6 +26,7 @@
 //! not given a fabricated normal.
 
 use crate::{
+    crp_export::{self, NewPart},
     objects::{MeshKey, Object},
     track_geometry::article_vertex_parts,
 };
@@ -60,10 +61,25 @@ pub const MAX_MESH_OPERATIONS: usize = 4_096;
 /// the imported-object profile.
 pub const MAX_MESH_COORDINATE: f32 = 100_000.0;
 const CORNERS_PER_POLYGON: usize = 3;
-/// Relative height floor for an edited triangle: twice its area must exceed
-/// this fraction of its longest squared edge length. The test is
-/// scale-independent, so tiny and large assets share one degeneracy rule.
+/// Degeneracy floor for an edited triangle.
+///
+/// `area_squared` below is the squared corner cross product,
+/// `|(b - a) × (c - a)|²`, which is `(2 × triangle area)²`; `longest_squared`
+/// is `L²` for the longest edge `L`. The accepted condition is
+/// `area_squared > (L² × 1e-6)²`, i.e. `|cross| > 1e-6 × L²`. Since the cross
+/// product on the longest edge equals `L × h`, the enforced minimum relative
+/// height is `h / L > 1e-6` (`area / L² > 0.5e-6`). Reading `area_squared` as
+/// a literal squared area would label the floor `2e-6`, but this field holds
+/// `(2 × area)²`, so the factor of two is already inside the comparison. The
+/// test is scale-independent, so tiny and large assets share one rule.
 const MIN_TRIANGLE_HEIGHT_RATIO: f32 = 1e-6;
+/// Most positions one packed primitive can address through its `u8` indices.
+const MAX_PRIMITIVE_VERTICES: usize = u8::MAX as usize;
+/// Most distinct UVs one packed primitive can address through its `u8` indices.
+const MAX_PRIMITIVE_UVS: usize = u8::MAX as usize;
+/// Most corners one packed primitive may carry. It bounds the per-primitive
+/// colour stream below the format's `u16` byte count.
+const MAX_PRIMITIVE_CORNERS: usize = 4_096;
 
 /// Structured decoder, address or page failure.
 ///
@@ -534,6 +550,47 @@ pub enum MeshOperation {
     },
 }
 
+/// Private asset identity published with one mesh edit.
+#[derive(Clone, Debug, Serialize)]
+pub struct MeshAssetSummary {
+    pub tag: u32,
+    pub name: String,
+    pub vertices: usize,
+    pub polygons: usize,
+    pub primitives: usize,
+}
+
+/// Result of one undoable mesh edit at the document layer.
+#[derive(Debug, Serialize)]
+pub struct MeshEditResult {
+    pub revision: u64,
+    pub object_id: usize,
+    pub mesh_id: usize,
+    pub changed: bool,
+    pub moved_vertices: usize,
+    pub added_polygons: usize,
+    pub replaced_polygons: usize,
+    pub removed_polygons: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset: Option<MeshAssetSummary>,
+}
+
+/// Document-layer entry point for one bounded mesh edit.
+///
+/// The `edit_mesh` MCP handler is registered by a later change; keeping the
+/// seam here lets the document own copy-on-write asset creation, SCN
+/// retargeting and history while the address and working-copy layers stay
+/// independent of the editor document.
+pub trait MeshEditDocument {
+    /// Applies one bounded batch as a single undoable revision.
+    fn edit_mesh(
+        &mut self,
+        object_id: usize,
+        mesh_id: usize,
+        operations: &[MeshOperation],
+    ) -> Result<MeshEditResult>;
+}
+
 impl MeshOperation {
     fn name(&self) -> &'static str {
         match self {
@@ -568,6 +625,365 @@ pub struct EditedPlacement {
     pub removed_polygons: usize,
 }
 
+/// One immutable private copy-on-write mesh asset created by a document edit.
+///
+/// The asset owns the edited placement's geometry and receives a tag that is
+/// unique across the track's library articles, imports and placements, so
+/// retargeting one SCN record never changes a sibling placement that still
+/// shares the source asset. Versions are immutable: a later edit under the
+/// same tag stores a new value in history while undo restores the previous
+/// one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrivateMeshAsset {
+    tag: u32,
+    name: String,
+    geometry: ArticleGeometry,
+    vertices: usize,
+    polygons: usize,
+    primitives: usize,
+}
+
+impl PrivateMeshAsset {
+    /// Packs one edited placement into a private library article.
+    ///
+    /// The article reuses the source CRP material slots, so it adds no
+    /// textures or material rows. The packed article is written into an
+    /// isolated CRP and decoded again before it is returned; a mismatch is an
+    /// internal failure rather than a user-facing edit error.
+    pub fn from_edit(edited: &EditedPlacement, tag: u32, crp: &Crp, source: &[u8]) -> Result<Self> {
+        ensure!(tag != 0, "A private mesh asset needs a nonzero tag");
+        let mesh = &edited.mesh;
+        if mesh.vertices.len() > MAX_MESH_VERTICES {
+            return Err(MeshError::limit_exceeded(
+                mesh.article_index,
+                "vertices",
+                MAX_MESH_VERTICES,
+                mesh.vertices.len(),
+            )
+            .into());
+        }
+        if mesh.polygons.len() > MAX_MESH_POLYGONS {
+            return Err(MeshError::limit_exceeded(
+                mesh.article_index,
+                "polygons",
+                MAX_MESH_POLYGONS,
+                mesh.polygons.len(),
+            )
+            .into());
+        }
+        let primitives = pack_primitives(mesh, &edited.normals)?;
+        let geometry = ArticleGeometry {
+            name: mesh.name.clone(),
+            base: None,
+            transform: Some(Mat4::IDENTITY.to_cols_array()),
+            transforms: Vec::new(),
+            primitives,
+        };
+        let asset = Self {
+            tag,
+            name: mesh.name.clone(),
+            vertices: geometry
+                .primitives
+                .iter()
+                .map(|primitive| primitive.positions.len())
+                .sum(),
+            polygons: mesh.polygons.len(),
+            primitives: geometry.primitives.len(),
+            geometry,
+        };
+        let materials = crp
+            .material_entries
+            .iter()
+            .map(|entry| NewPart::copy(crp, source, entry))
+            .collect::<Result<Vec<_>>>()?;
+        asset.validate_roundtrip(&materials)?;
+        Ok(asset)
+    }
+
+    pub fn tag(&self) -> u32 {
+        self.tag
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Positions as written into the private article. Packing can repeat a
+    /// position at a primitive boundary, so this can exceed the decoded
+    /// placement's position count.
+    pub fn vertices(&self) -> usize {
+        self.vertices
+    }
+
+    pub fn polygons(&self) -> usize {
+        self.polygons
+    }
+
+    pub fn primitives(&self) -> usize {
+        self.primitives
+    }
+
+    pub(crate) fn parts(&self) -> Result<Vec<NewPart>> {
+        crp_export::private_article_parts(self.tag, &self.name, &self.geometry)
+    }
+
+    fn validate_roundtrip(&self, materials: &[NewPart]) -> Result<()> {
+        let parts = self.parts()?;
+        let bytes = crp_export::write_circuit(vec![parts], materials.to_vec())
+            .context("Cannot assemble the private mesh article")?;
+        let crp = Crp::parse(&bytes).context("Cannot parse the private mesh article")?;
+        let articles = crp
+            .articles(&bytes)
+            .context("Cannot list the private mesh article")?;
+        ensure!(
+            articles.len() == 1,
+            "The private mesh asset produced {} articles",
+            articles.len()
+        );
+        let decoded = crp
+            .article_geometry(&bytes, &articles[0])
+            .context("Cannot decode the private mesh article")?;
+        let base = decoded
+            .base
+            .as_ref()
+            .context("The private mesh article has no Base record")?;
+        ensure!(
+            base.is_library() && base.tag_u32() == self.tag,
+            "The private mesh article lost its library tag"
+        );
+        ensure!(
+            decoded.primitives.len() == self.geometry.primitives.len(),
+            "The private mesh article did not keep its primitive count"
+        );
+        let mut window = 0usize;
+        for (actual, expected) in decoded.primitives.iter().zip(&self.geometry.primitives) {
+            ensure!(
+                actual.lod == expected.lod
+                    && actual.prim_type == expected.prim_type
+                    && actual.flags == expected.flags
+                    && actual.material == expected.material
+                    && actual.key_hi == expected.key_hi
+                    && actual.sphere == expected.sphere
+                    && actual.positions == expected.positions
+                    && actual.normals == expected.normals
+                    && actual.uvs == expected.uvs
+                    && actual.colors == expected.colors
+                    && actual.vertex_indices == expected.vertex_indices
+                    && actual.uv_indices == expected.uv_indices,
+                "The private mesh article changed a primitive"
+            );
+            ensure!(
+                actual.vt_first as usize == window,
+                "The private mesh article lost its packed vertex window"
+            );
+            window += actual.positions.len();
+        }
+        ensure!(
+            window == self.vertices,
+            "The private mesh article changed its packed position count"
+        );
+        Ok(())
+    }
+}
+
+/// Packs the working-copy triangles into triangle-list primitives.
+///
+/// Triangles are grouped by material and split whenever a primitive would
+/// exceed the `u8` index range or the per-primitive corner budget. Normals and
+/// UVs are emitted only when every position or corner in a primitive has one;
+/// otherwise the stream is omitted instead of inventing an attribute.
+fn pack_primitives(mesh: &DecodedMesh, normals: &BTreeMap<usize, Vec3>) -> Result<Vec<Primitive>> {
+    let positions: HashMap<usize, Vec3> = mesh
+        .vertices
+        .iter()
+        .map(|vertex| (vertex.vertex_id, vertex.position))
+        .collect();
+    let mut by_material = BTreeMap::<u16, Vec<&MeshPolygon>>::new();
+    for polygon in &mesh.polygons {
+        by_material
+            .entry(polygon.material)
+            .or_default()
+            .push(polygon);
+    }
+    let mut primitives = Vec::new();
+    let mut packed_vertices = 0usize;
+    for (material, polygons) in by_material {
+        let mut chunk = Vec::new();
+        let mut chunk_vertices = BTreeSet::new();
+        let mut chunk_uvs = BTreeSet::<[u32; 2]>::new();
+        let mut chunk_has_uvs = true;
+        let mut chunk_corners = 0usize;
+        for polygon in polygons {
+            let added = polygon
+                .vertex_ids
+                .iter()
+                .filter(|vertex_id| !chunk_vertices.contains(*vertex_id))
+                .count();
+            let added_uvs = if chunk_has_uvs {
+                polygon.uvs.as_ref().map_or(0, |uvs| {
+                    uvs.iter()
+                        .filter(|uv| !chunk_uvs.contains(&uv.map(f32::to_bits)))
+                        .count()
+                })
+            } else {
+                0
+            };
+            if !chunk.is_empty()
+                && (chunk_vertices.len().saturating_add(added) > MAX_PRIMITIVE_VERTICES
+                    || chunk_uvs.len().saturating_add(added_uvs) > MAX_PRIMITIVE_UVS
+                    || chunk_corners.saturating_add(CORNERS_PER_POLYGON) > MAX_PRIMITIVE_CORNERS)
+            {
+                let primitive = packed_primitive(material, &chunk, &positions, normals)?;
+                packed_vertices = packed_vertices.saturating_add(primitive.positions.len());
+                primitives.push(primitive);
+                chunk.clear();
+                chunk_vertices.clear();
+                chunk_uvs.clear();
+                chunk_has_uvs = true;
+                chunk_corners = 0;
+            }
+            chunk.push(polygon);
+            chunk_vertices.extend(polygon.vertex_ids);
+            match (chunk_has_uvs, polygon.uvs) {
+                (true, Some(uvs)) => {
+                    chunk_uvs.extend(uvs.iter().map(|uv| uv.map(f32::to_bits)));
+                }
+                (true, None) => {
+                    chunk_has_uvs = false;
+                    chunk_uvs.clear();
+                }
+                (false, _) => {}
+            }
+            chunk_corners += CORNERS_PER_POLYGON;
+        }
+        if !chunk.is_empty() {
+            let primitive = packed_primitive(material, &chunk, &positions, normals)?;
+            packed_vertices = packed_vertices.saturating_add(primitive.positions.len());
+            primitives.push(primitive);
+        }
+    }
+    if primitives.len() > MAX_MESH_PRIMITIVES {
+        return Err(MeshError::limit_exceeded(
+            mesh.article_index,
+            "primitives",
+            MAX_MESH_PRIMITIVES,
+            primitives.len(),
+        )
+        .into());
+    }
+    if packed_vertices > MAX_MESH_VERTICES {
+        return Err(MeshError::limit_exceeded(
+            mesh.article_index,
+            "vertices",
+            MAX_MESH_VERTICES,
+            packed_vertices,
+        )
+        .into());
+    }
+    Ok(primitives)
+}
+
+fn packed_primitive(
+    material: u16,
+    chunk: &[&MeshPolygon],
+    positions: &HashMap<usize, Vec3>,
+    normals: &BTreeMap<usize, Vec3>,
+) -> Result<Primitive> {
+    let mut local_positions = Vec::new();
+    let mut local_position_ids = Vec::new();
+    let mut local_index = HashMap::<usize, u8>::new();
+    let mut local_uvs = Vec::new();
+    let mut local_uv_index = HashMap::<[u32; 2], u8>::new();
+    let with_uvs = chunk.iter().all(|polygon| polygon.uvs.is_some());
+    let mut vertex_indices = Vec::with_capacity(chunk.len() * CORNERS_PER_POLYGON);
+    let mut uv_indices = Vec::with_capacity(chunk.len() * CORNERS_PER_POLYGON);
+    let mut colors = Vec::with_capacity(chunk.len() * CORNERS_PER_POLYGON);
+    for polygon in chunk {
+        for (corner, vertex_id) in polygon.vertex_ids.iter().enumerate() {
+            let local = match local_index.get(vertex_id) {
+                Some(&local) => local,
+                None => {
+                    let local = u8::try_from(local_positions.len())
+                        .context("Packed primitive exceeds its vertex window")?;
+                    local_index.insert(*vertex_id, local);
+                    local_positions.push(
+                        *positions
+                            .get(vertex_id)
+                            .context("Packed primitive references a missing position")?,
+                    );
+                    local_position_ids.push(*vertex_id);
+                    local
+                }
+            };
+            vertex_indices.push(local);
+            if with_uvs {
+                let uv = polygon
+                    .uvs
+                    .as_ref()
+                    .and_then(|uvs| uvs.get(corner))
+                    .context("Packed primitive lost a corner UV")?;
+                let key = uv.map(f32::to_bits);
+                let local = match local_uv_index.get(&key) {
+                    Some(&local) => local,
+                    None => {
+                        let local = u8::try_from(local_uvs.len())
+                            .context("Packed primitive exceeds its UV window")?;
+                        local_uv_index.insert(key, local);
+                        local_uvs.push(*uv);
+                        local
+                    }
+                };
+                uv_indices.push(local);
+            }
+            colors.push(u32::MAX);
+        }
+    }
+    if !with_uvs {
+        uv_indices.clone_from(&vertex_indices);
+    }
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for position in &local_positions {
+        min = min.min(*position);
+        max = max.max(*position);
+    }
+    let sphere = if local_positions.is_empty() {
+        [0.0; 4]
+    } else {
+        let centre = (min + max) * 0.5;
+        [centre.x, centre.y, centre.z, max.distance(centre)]
+    };
+    let with_normals = local_position_ids
+        .iter()
+        .all(|vertex_id| normals.contains_key(vertex_id));
+    let local_normals = if with_normals {
+        local_position_ids
+            .iter()
+            .map(|vertex_id| normals[vertex_id].to_array())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(Primitive {
+        lod: 0,
+        prim_type: prim_type::LIST,
+        flags: 0x0202,
+        material,
+        key_hi: 0x8000,
+        sphere,
+        positions: local_positions
+            .iter()
+            .map(|position| position.to_array())
+            .collect(),
+        normals: local_normals,
+        uvs: local_uvs,
+        colors,
+        vertex_indices,
+        uv_indices,
+        vt_first: 0,
+    })
+}
+
 /// The source primitive recorded for triangles added by an operation.
 ///
 /// A working copy is a triangle list; the private-asset writer packs triangles
@@ -578,10 +994,13 @@ impl PlacementMesh {
     /// Applies one bounded batch to a single mesh and returns a validated
     /// working copy without changing this placement.
     ///
-    /// Every operation is checked against this snapshot first: unknown mesh,
-    /// position, polygon or material references, repeated targets, invalid
-    /// coordinates or UVs, degenerate triangles, count limits and the empty
-    /// result are all rejected before any structure is cloned or changed.
+    /// Each operation's references, repeated targets, coordinate bounds, UVs
+    /// and material slot are validated against this snapshot before the
+    /// working copy is built. Degeneracy, normal consistency and the final
+    /// count and empty-result checks run inside `finish` on per-polygon
+    /// working clones, before the returned snapshot is cloned. Nothing
+    /// escapes on failure and the snapshot is cloned only after every check
+    /// has passed.
     pub fn apply(&self, mesh_id: usize, operations: &[MeshOperation]) -> Result<EditedPlacement> {
         let mesh = self
             .meshes
@@ -2843,5 +3262,307 @@ mod tests {
         assert_eq!(error.code, "inconsistent_normals");
         assert_eq!(error.reason, Some("normal"));
         assert_eq!(error.vertex_id, Some(0));
+    }
+
+    fn polygon_positions(mesh: &DecodedMesh, ids: [usize; CORNERS_PER_POLYGON]) -> Vec<Vec3> {
+        ids.iter()
+            .map(|vertex_id| {
+                mesh.vertices
+                    .iter()
+                    .find(|vertex| vertex.vertex_id == *vertex_id)
+                    .unwrap()
+                    .position
+            })
+            .collect()
+    }
+
+    fn private_asset(edited: &EditedPlacement, tag: &[u8; 4], bytes: &[u8]) -> PrivateMeshAsset {
+        let crp = Crp::parse(bytes).unwrap();
+        PrivateMeshAsset::from_edit(edited, u32::from_le_bytes(*tag), &crp, bytes).unwrap()
+    }
+
+    #[test]
+    fn private_asset_packs_the_edited_mesh_without_changing_the_source_article() {
+        let (bytes, placement) = seam_placement();
+        let edited = placement
+            .apply(
+                0,
+                &[
+                    MeshOperation::MoveVertex(MeshVertexMove {
+                        vertex_id: 0,
+                        position: [0.0, 2.0, 0.0],
+                    }),
+                    MeshOperation::ReplaceTriangle {
+                        polygon_id: 1,
+                        face: MeshTriangleFace {
+                            vertex_ids: [1, 3, 0],
+                            material: 0,
+                            uvs: [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]],
+                        },
+                    },
+                ],
+            )
+            .unwrap();
+        let tag = b"i001";
+        let asset = private_asset(&edited, tag, &bytes);
+        assert_eq!(asset.tag(), u32::from_le_bytes(*tag));
+        assert_eq!(asset.name(), "Mesh fixture");
+        assert_eq!(asset.polygons(), edited.mesh.polygons.len());
+        assert_eq!(asset.primitives(), 1);
+        assert_eq!(asset.vertices(), edited.mesh.vertices.len());
+
+        let appended = crp_export::append_articles(&bytes, vec![asset.parts().unwrap()]).unwrap();
+        let crp = Crp::parse(&appended).unwrap();
+        let articles = crp.articles(&appended).unwrap();
+        assert_eq!(articles.len(), 2);
+        let original = Object::scene_placement(
+            7,
+            "Seam prop".into(),
+            "Seam prop".into(),
+            u32::from_le_bytes(*b"TEST"),
+            Transform::new([4.0, 5.0, 6.0]),
+        );
+        let source_after = decode_placement(&crp, &appended, &original).unwrap();
+        // Appending parts renumbers their entry-table indices, which the
+        // decoded `vertex_part` records, but the shared article's positions,
+        // polygons and materials must not change.
+        assert_eq!(
+            source_after.meshes[0]
+                .vertices
+                .iter()
+                .map(|vertex| vertex.position)
+                .collect::<Vec<_>>(),
+            placement.meshes[0]
+                .vertices
+                .iter()
+                .map(|vertex| vertex.position)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            source_after.meshes[0].polygons,
+            placement.meshes[0].polygons
+        );
+        assert_eq!(
+            source_after.meshes[0].materials,
+            placement.meshes[0].materials
+        );
+
+        let private = Object::scene_placement(
+            8,
+            "Private mesh".into(),
+            "Private mesh".into(),
+            u32::from_le_bytes(*tag),
+            Transform::new([0.0; 3]),
+        );
+        let decoded = decode_placement(&crp, &appended, &private).unwrap();
+        assert_eq!(decoded.meshes.len(), 1);
+        let mesh = &decoded.meshes[0];
+        assert_eq!(mesh.polygons.len(), edited.mesh.polygons.len());
+        for (actual, expected) in mesh.polygons.iter().zip(&edited.mesh.polygons) {
+            assert_eq!(actual.material, expected.material);
+            assert_eq!(actual.uvs, expected.uvs);
+            assert_eq!(
+                polygon_positions(mesh, actual.vertex_ids),
+                polygon_positions(&edited.mesh, expected.vertex_ids)
+            );
+        }
+        // The source article's decoded geometry stays byte-equivalent.
+        let source_articles = crp.articles(&appended).unwrap();
+        let before = Crp::parse(&bytes).unwrap();
+        assert_eq!(
+            before
+                .article_geometry(&bytes, &before.articles(&bytes).unwrap()[0])
+                .unwrap(),
+            crp.article_geometry(&appended, &source_articles[0])
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn private_asset_splits_oversized_primitives_and_keeps_triangle_order() {
+        let (bytes, _placement) = seam_placement();
+        let mut edited = seam_placement().1.apply(0, &[]).unwrap();
+        let triangles = MAX_PRIMITIVE_CORNERS / CORNERS_PER_POLYGON + 1;
+        edited.mesh.vertices = (0..3)
+            .map(|index| MeshVertex {
+                vertex_id: index,
+                position: Vec3::new(index as f32, (index % 2) as f32, 0.0),
+                vertex_part: Some(1),
+                source_index: index,
+            })
+            .collect();
+        edited.mesh.polygons = (0..triangles)
+            .map(|polygon_id| MeshPolygon {
+                polygon_id,
+                vertex_ids: [0, 1, 2],
+                uvs: Some([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]),
+                material: 0,
+                primitive_index: 0,
+            })
+            .collect();
+        let tag = b"i002";
+        let asset = private_asset(&edited, tag, &bytes);
+        assert_eq!(asset.primitives(), 2);
+        assert_eq!(asset.vertices(), 6);
+        assert_eq!(asset.polygons(), triangles);
+
+        let appended = crp_export::append_articles(&bytes, vec![asset.parts().unwrap()]).unwrap();
+        let crp = Crp::parse(&appended).unwrap();
+        let private = Object::scene_placement(
+            8,
+            "Split".into(),
+            "Split".into(),
+            u32::from_le_bytes(*tag),
+            Transform::new([0.0; 3]),
+        );
+        let decoded = decode_placement(&crp, &appended, &private).unwrap();
+        let mesh = &decoded.meshes[0];
+        assert_eq!(mesh.polygons.len(), triangles);
+        for polygon in &mesh.polygons {
+            assert_eq!(polygon.vertex_ids.len(), CORNERS_PER_POLYGON);
+            assert_eq!(polygon.uvs, Some([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]));
+        }
+    }
+
+    #[test]
+    fn private_asset_splits_before_the_u8_uv_window_overflows() {
+        let (bytes, _placement) = seam_placement();
+        let mut edited = seam_placement().1.apply(0, &[]).unwrap();
+        edited.mesh.vertices = (0..3)
+            .map(|index| MeshVertex {
+                vertex_id: index,
+                position: Vec3::new(index as f32, (index % 2) as f32, 0.0),
+                vertex_part: Some(1),
+                source_index: index,
+            })
+            .collect();
+        let triangles = 100;
+        edited.mesh.polygons = (0..triangles)
+            .map(|polygon_id| {
+                let base = polygon_id as f32 * 3.0;
+                MeshPolygon {
+                    polygon_id,
+                    vertex_ids: [0, 1, 2],
+                    uvs: Some([[base, 0.0], [base + 1.0, 0.0], [base, 1.0]]),
+                    material: 0,
+                    primitive_index: 0,
+                }
+            })
+            .collect();
+        let asset = private_asset(&edited, b"i004", &bytes);
+        assert_eq!(asset.primitives(), 2);
+        assert_eq!(asset.vertices(), 6);
+        assert_eq!(asset.polygons(), triangles);
+    }
+
+    #[test]
+    fn private_asset_keeps_source_material_slots() {
+        let tag = b"MULT";
+        let mut second = triangle_primitive();
+        second.material = 1;
+        let bytes = crp(
+            vec![library_parts(tag, &[triangle_primitive(), second])],
+            &[*b"test", *b"more"],
+        );
+        let parsed = Crp::parse(&bytes).unwrap();
+        let object = Object::scene_placement(
+            7,
+            "Multi".into(),
+            "Multi".into(),
+            u32::from_le_bytes(*tag),
+            Transform::new([0.0; 3]),
+        );
+        let placement = decode_placement(&parsed, &bytes, &object).unwrap();
+        assert_eq!(placement.meshes[0].polygons.len(), 4);
+        let edited = placement
+            .apply(
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 0,
+                    position: [0.0, 1.0, 0.0],
+                })],
+            )
+            .unwrap();
+        let private_tag = u32::from_le_bytes(*b"i005");
+        let asset = PrivateMeshAsset::from_edit(&edited, private_tag, &parsed, &bytes).unwrap();
+        assert_eq!(asset.primitives(), 2);
+        let appended = crp_export::append_articles(&bytes, vec![asset.parts().unwrap()]).unwrap();
+        let crp = Crp::parse(&appended).unwrap();
+        let private = Object::scene_placement(
+            8,
+            "Private".into(),
+            "Private".into(),
+            private_tag,
+            Transform::new([0.0; 3]),
+        );
+        let decoded = decode_placement(&crp, &appended, &private).unwrap();
+        let materials = decoded.meshes[0]
+            .polygons
+            .iter()
+            .map(|polygon| polygon.material)
+            .collect::<Vec<_>>();
+        assert_eq!(materials, [0, 0, 1, 1]);
+        assert_eq!(
+            decoded.meshes[0].materials.get(&1).map(Option::as_deref),
+            Some(Some("more"))
+        );
+    }
+
+    #[test]
+    fn private_asset_rechecks_mesh_and_primitive_budgets() {
+        let (bytes, _placement) = seam_placement();
+        let crp = Crp::parse(&bytes).unwrap();
+        let tag = u32::from_le_bytes(*b"i003");
+
+        let mut too_many_vertices = seam_placement().1.apply(0, &[]).unwrap();
+        too_many_vertices.mesh.vertices = (0..=MAX_MESH_VERTICES)
+            .map(|index| MeshVertex {
+                vertex_id: index,
+                position: Vec3::ZERO,
+                vertex_part: Some(1),
+                source_index: index,
+            })
+            .collect();
+        let error = mesh_error(
+            PrivateMeshAsset::from_edit(&too_many_vertices, tag, &crp, &bytes).unwrap_err(),
+        );
+        assert_eq!(error.code, "limit_exceeded");
+        assert_eq!(error.limit, Some("vertices"));
+        assert_eq!(error.max, Some(MAX_MESH_VERTICES as u64));
+        assert_eq!(error.found, Some((MAX_MESH_VERTICES + 1) as u64));
+
+        let count = MAX_MESH_PRIMITIVES + 1;
+        let mut too_many_primitives = seam_placement().1.apply(0, &[]).unwrap();
+        too_many_primitives.mesh.vertices = (0..count * CORNERS_PER_POLYGON)
+            .map(|index| MeshVertex {
+                vertex_id: index,
+                position: Vec3::new(index as f32, 0.0, 0.0),
+                vertex_part: Some(1),
+                source_index: index,
+            })
+            .collect();
+        too_many_primitives.mesh.polygons = (0..count)
+            .map(|index| MeshPolygon {
+                polygon_id: index,
+                vertex_ids: [
+                    index * CORNERS_PER_POLYGON,
+                    index * CORNERS_PER_POLYGON + 1,
+                    index * CORNERS_PER_POLYGON + 2,
+                ],
+                uvs: Some([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]),
+                material: u16::try_from(index).unwrap(),
+                primitive_index: 0,
+            })
+            .collect();
+        too_many_primitives.mesh.materials = (0..count)
+            .map(|index| (u16::try_from(index).unwrap(), None))
+            .collect();
+        let error = mesh_error(
+            PrivateMeshAsset::from_edit(&too_many_primitives, tag, &crp, &bytes).unwrap_err(),
+        );
+        assert_eq!(error.code, "limit_exceeded");
+        assert_eq!(error.limit, Some("primitives"));
+        assert_eq!(error.max, Some(MAX_MESH_PRIMITIVES as u64));
+        assert_eq!(error.found, Some(count as u64));
     }
 }
