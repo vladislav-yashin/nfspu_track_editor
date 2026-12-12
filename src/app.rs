@@ -3,14 +3,14 @@ use crate::{
     collision_edges::{CollisionEdges, EffectiveEdge, MATERIALS, material_name},
     document::{Document, HistoryAction, ObjectEdit, Position},
     import::{Installation, SurfaceMaterial, SurfaceTexture, drawable_articles},
-    mcp::{Endpoint, SharedDocument},
+    mcp::{BoundViewport, Endpoint, SharedDocument, ViewportRequest},
     object_import::{self, Asset},
     objects::{MeshKey, Transform},
     settings::Settings,
     textures::{TexturePixels, TexturePreview, read_png},
     theme::{IMAGE_TINT, Palette},
     track_loader,
-    viewport::{self, DrawInstance, Preview, View},
+    viewport::{self, CaptureFailure, DrawInstance, Preview, View},
 };
 use anyhow::{Context as _, Result};
 use eframe::{
@@ -421,6 +421,7 @@ struct Editor {
     texture_import: Option<(String, u64, String)>,
     texture_previews: TexturePreviews,
     mcp: Option<Endpoint>,
+    pending_viewport: Option<BoundViewport>,
     mcp_port: String,
     settings: Settings,
     status: String,
@@ -492,6 +493,7 @@ impl Editor {
             texture_import: None,
             texture_previews: TexturePreviews::default(),
             mcp: None,
+            pending_viewport: None,
             mcp_port,
             settings,
             status: String::new(),
@@ -592,6 +594,7 @@ impl Editor {
     }
 
     fn open_track(&mut self, id: &str, gl: Option<&glow::Context>, confirmed: bool) {
+        self.fail_pending_viewport("The track is changing");
         let Some(installation) = &self.installation else {
             return;
         };
@@ -696,6 +699,92 @@ impl Editor {
         self.edge_draft = None;
         self.object_drag = None;
         self.delete_request = None;
+    }
+
+    fn queue_viewport(&mut self, request: ViewportRequest) {
+        if self.pending_viewport.is_some() {
+            request.fail_unavailable("Another viewport capture is already pending");
+            return;
+        }
+        if self.preview.is_none() {
+            request.fail_unavailable("The viewport renderer is unavailable");
+            return;
+        }
+        if self.object_drag.is_some() {
+            request.fail_unavailable("Finish the active viewport drag before capturing");
+            return;
+        }
+        if self.viewport_is_covered() {
+            request.fail_unavailable("Close panels and dialogs before capturing the viewport");
+            return;
+        }
+        if let Some(bound) = request.bind(&self.document) {
+            self.pending_viewport = Some(bound);
+        }
+    }
+
+    fn fail_pending_viewport(&mut self, message: &str) {
+        if let Some(bound) = self.pending_viewport.take() {
+            bound.deliver_failure(CaptureFailure::Unavailable(message.to_owned()));
+        }
+    }
+
+    fn viewport_is_covered(&self) -> bool {
+        self.pending_track_open.is_some()
+            || self.enhanced_export.is_some()
+            || self.missing_enhanced
+            || self.texture_previews.open.is_some()
+            || self.delete_request.is_some()
+            || self.create_object_draft.is_some()
+            || self.texture_import.is_some()
+    }
+
+    fn paint_viewport_capture(
+        &mut self,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        overlay: Option<egui::Rect>,
+        gl: Option<&glow::Context>,
+    ) {
+        let Some(bound) = self.pending_viewport.take() else {
+            return;
+        };
+        if bound.is_closed() {
+            return;
+        }
+        if gl.is_none() {
+            bound.deliver_failure(CaptureFailure::Unavailable(
+                "The viewport renderer is unavailable".to_owned(),
+            ));
+            return;
+        }
+        if self.object_drag.is_some()
+            || overlay.is_some()
+            || self.viewport_is_covered()
+            || !rect.is_positive()
+        {
+            bound.deliver_failure(CaptureFailure::Unavailable(
+                "The viewport is busy, covered, or incomplete".to_owned(),
+            ));
+            return;
+        }
+        let document = self.document.clone();
+        let (document_id, revision) = {
+            let (document_id, revision) = bound.target();
+            (document_id.to_owned(), revision)
+        };
+        let is_current = move || {
+            let active = document.lock().expect("editor state");
+            active.as_ref().is_some_and(|document| {
+                document.revision() == revision
+                    && Document::context(Some(document)).document_id.as_deref()
+                        == Some(document_id.as_str())
+            })
+        };
+        viewport::paint_capture(painter, rect, is_current, move |result| match result {
+            Ok(frame) => bound.deliver_frame(frame),
+            Err(failure) => bound.deliver_failure(failure),
+        });
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame, palette: Palette) {
@@ -2174,6 +2263,7 @@ impl Editor {
         let rect = response.rect;
         painter.rect_filled(rect, 4.0, palette.recessed);
         let Some(preview) = self.preview.clone() else {
+            self.fail_pending_viewport("The viewport renderer is unavailable");
             let hint = if self.installation.is_some() {
                 "Choose a track from the Track menu"
             } else {
@@ -2206,6 +2296,7 @@ impl Editor {
         let shared = self.document.clone();
         let mut guard = shared.lock().expect("editor state");
         let Some(document) = guard.as_mut() else {
+            self.fail_pending_viewport("No track is open");
             return;
         };
         if let Some(gl) = gl
@@ -2344,6 +2435,7 @@ impl Editor {
                 200.0,
                 palette,
             );
+            self.paint_viewport_capture(&painter, rect, overlay, gl);
             return;
         }
 
@@ -2412,6 +2504,7 @@ impl Editor {
                 200.0,
                 palette,
             );
+            self.paint_viewport_capture(&painter, rect, overlay, gl);
             return;
         }
 
@@ -2560,6 +2653,7 @@ impl Editor {
                 palette,
             );
         }
+        self.paint_viewport_capture(&painter, rect, overlay, gl);
     }
 
     fn footer(&mut self, ui: &mut egui::Ui, palette: Palette) {
@@ -3139,7 +3233,7 @@ fn paint_viewport_help(
 }
 
 impl eframe::App for Editor {
-    fn logic(&mut self, _ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         if let Some(request) = self.mcp.as_ref().and_then(Endpoint::take_open_request)
             && !request.result.is_closed()
         {
@@ -3152,6 +3246,12 @@ impl eframe::App for Editor {
                 self.clear_history_drafts();
             }
             request.respond(result);
+        }
+        if let Some(request) = self.mcp.as_ref().and_then(Endpoint::take_viewport_request)
+            && !request.is_cancelled()
+        {
+            self.queue_viewport(request);
+            ctx.request_repaint();
         }
     }
 
@@ -3205,6 +3305,7 @@ impl eframe::App for Editor {
     }
 
     fn on_exit(&mut self, gl: Option<&glow::Context>) {
+        self.pending_viewport = None;
         if let (Some(preview), Some(gl)) = (&self.preview, gl) {
             preview.destroy(gl);
         }
@@ -3257,6 +3358,7 @@ mod tests {
             texture_import: None,
             texture_previews: TexturePreviews::default(),
             mcp: None,
+            pending_viewport: None,
             mcp_port: String::new(),
             settings: Settings::default(),
             status: String::new(),
@@ -3413,6 +3515,61 @@ mod tests {
         assert_history_drafts_cleared(&editor);
         assert_eq!(history_context(&editor), (Some(2), false, true));
         assert!(!editor.mcp.as_ref().unwrap().has_pending_history());
+    }
+
+    #[test]
+    fn logic_discards_a_disconnected_viewport_request() {
+        use crate::mcp::viewport_request_for_test;
+
+        let document = crate::textures::test_support::document(Path::new(""));
+        let (document_id, revision) = document_context(&document);
+        let mut editor = test_editor(document);
+        let endpoint = Endpoint::start(editor.document.clone(), Default::default(), None).unwrap();
+        let (request, receive) =
+            viewport_request_for_test(Some(document_id), Some(revision), 1280, Arc::new(|| false));
+        drop(receive);
+        endpoint.queue_viewport_for_test(request);
+        editor.mcp = Some(endpoint);
+
+        let context = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::logic(&mut editor, &context, &mut frame);
+
+        assert!(editor.pending_viewport.is_none());
+        assert!(!editor.mcp.as_ref().unwrap().has_pending_viewport());
+    }
+
+    #[test]
+    fn logic_reports_a_viewport_capture_without_a_renderer() {
+        use crate::mcp::viewport_request_for_test;
+
+        let document = crate::textures::test_support::document(Path::new(""));
+        let (document_id, revision) = document_context(&document);
+        let mut editor = test_editor(document);
+        let endpoint = Endpoint::start(editor.document.clone(), Default::default(), None).unwrap();
+        let (request, mut receive) =
+            viewport_request_for_test(Some(document_id), Some(revision), 1280, Arc::new(|| false));
+        endpoint.queue_viewport_for_test(request);
+        editor.mcp = Some(endpoint);
+
+        let context = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        eframe::App::logic(&mut editor, &context, &mut frame);
+
+        let failure = receive.try_recv().unwrap().unwrap_err();
+        assert!(
+            matches!(&failure, CaptureFailure::Unavailable(message) if message.contains("renderer")),
+            "{failure:?}"
+        );
+        assert!(editor.pending_viewport.is_none());
+        assert!(!editor.mcp.as_ref().unwrap().has_pending_viewport());
+    }
+
+    fn document_context(document: &Document) -> (String, u64) {
+        (
+            Document::context(Some(document)).document_id.unwrap(),
+            document.revision(),
+        )
     }
 
     #[test]

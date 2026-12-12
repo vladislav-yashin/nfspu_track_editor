@@ -84,7 +84,7 @@ impl PngImage {
     }
 
     pub fn content(&self) -> ContentBlock {
-        ContentBlock::image(STANDARD.encode(&self.data), PNG_MIME_TYPE)
+        ContentBlock::image(STANDARD.encode(self.data()), PNG_MIME_TYPE)
     }
 }
 
@@ -113,11 +113,6 @@ impl ImageResponse {
         }
     }
 
-    pub fn with_details(mut self, details: Map<String, Value>) -> Self {
-        self.details = details;
-        self
-    }
-
     pub fn metadata(&self) -> Value {
         let mut metadata = self.details.clone();
         // Response fields take precedence over details, including an absent track_id.
@@ -127,8 +122,8 @@ impl ImageResponse {
             metadata.insert("track_id".into(), Value::from(track_id.clone()));
         }
         metadata.insert("revision".into(), Value::from(self.revision));
-        metadata.insert("width".into(), Value::from(self.image.width));
-        metadata.insert("height".into(), Value::from(self.image.height));
+        metadata.insert("width".into(), Value::from(self.image.width()));
+        metadata.insert("height".into(), Value::from(self.image.height()));
         Value::Object(metadata)
     }
 
@@ -393,14 +388,45 @@ mod tests {
     #[test]
     fn wide_downscaling_keeps_the_last_pixel_in_range() {
         let source_width = 2_097_152_u32;
-        let last_bucket = source_width as usize - 1024;
+        let bucket = source_width as usize / MAX_DIMENSION as usize;
+        let last_bucket = source_width as usize - bucket;
         let mut pixels = vec![0; source_width as usize * 4];
         for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.copy_from_slice(&[10, 20, 30, 255]);
         }
-        for pixel in pixels[last_bucket * 4..].as_chunks_mut::<4>().0 {
-            pixel.copy_from_slice(&[200, 100, 50, 255]);
+        // Give the final bucket distinct samples. Its weighted average rounds up
+        // only while the last source pixel is included.
+        for (index, pixel) in pixels[last_bucket * 4..]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let value = if index + 1 == bucket {
+                255
+            } else {
+                100 + (index % 2) as u8
+            };
+            pixel.copy_from_slice(&[value, value, value, 255]);
         }
+        let last_bucket_values = (0..bucket)
+            .map(|index| {
+                if index + 1 == bucket {
+                    255
+                } else {
+                    100 + index % 2
+                }
+            })
+            .collect::<Vec<_>>();
+        let average = |values: &[usize]| {
+            let total: usize = values.iter().sum();
+            (total * 255 + values.len() * 255 / 2) / (values.len() * 255)
+        };
+        assert_eq!(average(&last_bucket_values), 101);
+        assert_eq!(
+            average(&last_bucket_values[..last_bucket_values.len() - 1]),
+            100
+        );
         let image = PngImage::encode(
             RgbaView::new(source_width, 1, &pixels, RowOrder::TopDown).unwrap(),
             MAX_DIMENSION,
@@ -410,7 +436,7 @@ mod tests {
         let (_, _, decoded) = decode_png(image.data());
         assert_eq!(decoded.len(), 2048 * 4);
         assert_eq!(&decoded[2046 * 4..2047 * 4], [10, 20, 30, 255]);
-        assert_eq!(&decoded[2047 * 4..2048 * 4], [200, 100, 50, 255]);
+        assert_eq!(&decoded[2047 * 4..2048 * 4], [101, 101, 101, 255]);
     }
 
     #[test]
@@ -465,8 +491,8 @@ mod tests {
         let mut details = Map::new();
         details.insert("kind".into(), Value::from("texture"));
         details.insert("texture_name".into(), Value::from("base"));
-        let response =
-            ImageResponse::new(image, "doc-7", Some("coastal".into()), 12).with_details(details);
+        let mut response = ImageResponse::new(image, "doc-7", Some("coastal".into()), 12);
+        response.details = details;
         let metadata = response.metadata();
         assert_eq!(
             metadata,
@@ -515,9 +541,11 @@ mod tests {
             PngImage::encode(RgbaView::new(1, 1, &pixels, RowOrder::TopDown).unwrap(), 1).unwrap();
         let mut details = Map::new();
         details.insert("track_id".into(), Value::from("ghost"));
-        let metadata = ImageResponse::new(image, "doc-9", None, 0)
-            .with_details(details)
-            .metadata();
+        let metadata = {
+            let mut response = ImageResponse::new(image, "doc-9", None, 0);
+            response.details = details;
+            response.metadata()
+        };
         assert_eq!(
             metadata,
             json!({
