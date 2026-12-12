@@ -2,7 +2,7 @@
 
 ## 1. Geometry projection
 
-- [ ] 1.1 Compare authored and native slice projections against a banked fixture with a shifted start. Assert order, elevation and width.
+- [x] 1.1 Compare authored and native slice projections against a banked fixture with a shifted start. Assert order, elevation and width.
 - [ ] 1.2 Project effective mesh and instance records. Reconstruct indexed polygons in tests and verify skipped primitives are reported.
 
 ## 2. MCP pages

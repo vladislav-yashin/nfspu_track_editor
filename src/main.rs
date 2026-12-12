@@ -18,6 +18,8 @@ mod objects;
 mod settings;
 mod textures;
 mod theme;
+#[cfg(test)]
+mod track_geometry;
 mod track_loader;
 mod validation;
 mod viewport;
