@@ -1,6 +1,9 @@
 use crate::{
     circuit::{self, Circuit},
-    circuit_gameplay::{Direction, GameplayError, PrimitiveSurfaceAssignment, SurfaceAssignment},
+    circuit_gameplay::{
+        Direction, EffectiveRacingLine, GameplayError, PrimitiveSurfaceAssignment,
+        RacingLineSource, SurfaceAssignment,
+    },
     collision_edges::{self, EdgeEditError, EdgeReplacement, EffectiveEdge},
     collision_probe::CarBox,
     document::{
@@ -298,6 +301,15 @@ struct SetRacingLineRequest {
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+struct GetRacingLineRequest {
+    #[serde(flatten)]
+    target: GameplayTarget,
+    /// Forward or backward.
+    direction: String,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct ProbeCollisionRequest {
     position: Position,
     velocity: Option<Position>,
@@ -482,6 +494,43 @@ fn parse_direction(direction: &str, position: Option<Position>) -> Result<Direct
             )
         }
         .into()),
+    }
+}
+
+fn racing_line_payload(
+    document: &Document,
+    direction: Direction,
+    line: EffectiveRacingLine,
+) -> serde_json::Value {
+    let context = Document::context(Some(document));
+    match line {
+        EffectiveRacingLine::Generated(line) => json!({
+            "document_id": context.document_id,
+            "track_id": context.track_id,
+            "revision": context.revision,
+            "direction": direction,
+            "point_count": line.points.len(),
+            "points": line.points,
+            "source": line.source,
+            "dimensions": "xyz",
+            "heights": "available",
+            "index_convention": "route_slice",
+            "start_slice": line.start_slice,
+            "crp_indices": line.crp_indices,
+        }),
+        EffectiveRacingLine::Native(line) => json!({
+            "document_id": context.document_id,
+            "track_id": context.track_id,
+            "revision": context.revision,
+            "direction": direction,
+            "point_count": line.points.len(),
+            "points": line.points,
+            "source": RacingLineSource::Native,
+            "dimensions": "xz",
+            "heights": "unavailable",
+            "index_convention": "crp_point",
+            "resource": line.path,
+        }),
     }
 }
 
@@ -915,6 +964,33 @@ impl EditorTools {
             let (changed, start) = document.set_start(request.position, direction)?;
             Ok(json!({ "revision": document.revision(), "changed": changed, "start": start }))
         })
+    }
+
+    #[tool(
+        description = "Read the effective forward or backward racing line with the active document ID and revision. Generated circuits return XYZ points in original route order; installed tracks return native CRP-order XZ points without heights. Does not change editor state."
+    )]
+    fn get_racing_line(
+        &self,
+        Parameters(request): Parameters<GetRacingLineRequest>,
+    ) -> CallToolResult {
+        let active = self.document.lock().expect("editor state");
+        let result: Result<serde_json::Value> = (|| {
+            let document = active
+                .as_ref()
+                .ok_or_else(|| GameplayError::new("no_document", "Open a track first"))?;
+            document.check_revision(
+                &request.target.document_id,
+                request.target.expected_revision,
+            )?;
+            let direction = parse_direction(&request.direction, None)?;
+            document
+                .racing_line(direction)
+                .map(|line| racing_line_payload(document, direction, line))
+        })();
+        match result {
+            Ok(payload) => CallToolResult::structured(payload),
+            Err(error) => gameplay_error(error, "cannot_read_racing_line"),
+        }
     }
 
     #[tool(
@@ -2036,6 +2112,339 @@ mod tests {
                 "selected_camera": null
             }),
         );
+    }
+
+    #[test]
+    fn racing_line_read_preserves_state_and_undoes_a_backward_edit() {
+        use crate::circuit::tests::oval;
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = crate::document::tests::enhanced_export_fixture(source.path(), &[]);
+        document.select(0);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let content = |id, name, arguments| {
+            let result = tool(id, name, arguments);
+            assert_ne!(result["isError"], true, "{result:#}");
+            result["structuredContent"].clone()
+        };
+        let error = |id, name, arguments| {
+            let result = tool(id, name, arguments);
+            assert_eq!(result["isError"], true, "{result:#}");
+            result["structuredContent"].clone()
+        };
+
+        let context = content(2, "get_editor_context", json!({}));
+        assert_eq!(context["revision"], 0);
+        assert_eq!(context["selected_camera"]["id"], 0);
+        let target = |revision| {
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": revision,
+            })
+        };
+        let slices = oval().slices().unwrap();
+        let count = slices.len();
+        let start = slices[37].center.to_array();
+        let mut start_request = target(0);
+        start_request["position"] = json!(start);
+        start_request["direction"] = json!("backward");
+        let start_result = content(3, "set_circuit_start", start_request);
+        assert_eq!(start_result["revision"], 1);
+        assert_eq!(start_result["start"]["slice"], 37);
+        let current = content(4, "get_editor_context", json!({}));
+        assert_eq!(current["revision"], 1);
+        assert_eq!(current["can_undo"], true);
+        assert_eq!(current["can_redo"], false);
+
+        let mut read_request = target(1);
+        read_request["direction"] = json!("backward");
+        let baseline = content(5, "get_racing_line", read_request.clone());
+        let centers: Vec<_> = slices.iter().map(|slice| slice.center.to_array()).collect();
+        assert_eq!(baseline["document_id"], context["document_id"]);
+        assert_eq!(baseline["track_id"], "coastal");
+        assert_eq!(baseline["revision"], 1);
+        assert_eq!(baseline["direction"], "backward");
+        assert_eq!(baseline["point_count"], count);
+        let points: Vec<[f32; 3]> = serde_json::from_value(baseline["points"].clone()).unwrap();
+        assert_eq!(points, centers);
+        assert_eq!(baseline["source"], "generated");
+        assert_eq!(baseline["dimensions"], "xyz");
+        assert_eq!(baseline["heights"], "available");
+        assert_eq!(baseline["index_convention"], "route_slice");
+        assert_eq!(baseline["start_slice"], 37);
+        let crp_indices: Vec<_> = (0..count)
+            .map(|index| (index + count - 37) % count)
+            .collect();
+        assert_eq!(baseline["crp_indices"], json!(crp_indices));
+
+        let before = {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.selected,
+                document.has_unsaved_changes(),
+                document.revision(),
+                document.can_undo(),
+                document.can_redo(),
+            )
+        };
+        assert_eq!(before, (Some(0), true, 1, true, false));
+        assert_eq!(
+            content(6, "get_racing_line", read_request.clone()),
+            baseline
+        );
+        assert_eq!(content(7, "get_editor_context", json!({})), current);
+        let after = {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.selected,
+                document.has_unsaved_changes(),
+                document.revision(),
+                document.can_undo(),
+                document.can_redo(),
+            )
+        };
+        assert_eq!(after, before);
+
+        let mut stale_request = target(0);
+        stale_request["direction"] = json!("backward");
+        assert_eq!(
+            error(8, "get_racing_line", stale_request)["code"],
+            "conflict"
+        );
+        let mut invalid_request = target(1);
+        invalid_request["direction"] = json!("sideways");
+        assert_eq!(
+            error(9, "get_racing_line", invalid_request)["code"],
+            "invalid_direction"
+        );
+
+        let backward: Vec<_> = slices
+            .iter()
+            .map(|slice| (slice.center - slice.right * 0.5).to_array())
+            .collect();
+        let mut set_request = target(1);
+        set_request["direction"] = json!("backward");
+        set_request["points"] = json!(backward);
+        let set = content(10, "set_racing_line", set_request);
+        assert_eq!(set["revision"], 2);
+        assert_eq!(set["changed"], true);
+        assert_eq!(set["line"]["direction"], "backward");
+        assert_eq!(set["line"]["point_count"], count);
+        assert_eq!(set["line"]["explicit"], true);
+
+        let mut authored_request = target(2);
+        authored_request["direction"] = json!("backward");
+        let authored = content(11, "get_racing_line", authored_request);
+        assert_eq!(authored["revision"], 2);
+        assert_eq!(authored["source"], "authored");
+        assert_eq!(authored["point_count"], count);
+        let points: Vec<[f32; 3]> = serde_json::from_value(authored["points"].clone()).unwrap();
+        assert_eq!(points, backward);
+        assert_eq!(points[0], backward[0]);
+        assert_ne!(points[0], backward[count - 1]);
+        assert_eq!(
+            error(12, "get_racing_line", read_request)["code"],
+            "conflict"
+        );
+
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 1);
+        let undo = content(13, "undo", target(2));
+        assert_eq!(undo["revision"], 3);
+        pump.join().unwrap();
+
+        let mut restored_request = target(3);
+        restored_request["direction"] = json!("backward");
+        let restored = content(14, "get_racing_line", restored_request);
+        let mut expected = baseline.clone();
+        expected["revision"] = json!(3);
+        assert_eq!(restored, expected);
+    }
+
+    #[test]
+    fn racing_line_read_returns_native_points_and_diagnoses_invalid_files() {
+        use crate::circuit::tests::oval;
+        use std::fs;
+
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::enhanced_export_fixture(source.path(), &[]);
+        fs::remove_file(source.path().join(crate::circuit::marker("coastal"))).unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let content = |id, name, arguments| {
+            let result = tool(id, name, arguments);
+            assert_ne!(result["isError"], true, "{result:#}");
+            result["structuredContent"].clone()
+        };
+        let error = |id, name, arguments| {
+            let result = tool(id, name, arguments);
+            assert_eq!(result["isError"], true, "{result:#}");
+            result["structuredContent"].clone()
+        };
+
+        let context = content(2, "get_editor_context", json!({}));
+        assert_eq!(context["revision"], 0);
+        let target = |revision| {
+            json!({
+                "document_id": context["document_id"],
+                "expected_revision": revision,
+            })
+        };
+        let count = oval().slices().unwrap().len();
+        let line_bytes = |points: &[[f32; 2]]| {
+            let mut bytes = 1u32.to_le_bytes().to_vec();
+            for [x, z] in points {
+                bytes.extend(x.to_le_bytes());
+                bytes.extend(z.to_le_bytes());
+            }
+            bytes
+        };
+        let forward_points: Vec<_> = (0..count)
+            .map(|index| [index as f32, index as f32 + 0.25])
+            .collect();
+        let backward_points: Vec<_> = (0..count)
+            .map(|index| [1000.0 - index as f32, index as f32 + 0.5])
+            .collect();
+        let forward_path = source
+            .path()
+            .join(crate::circuit::line_path("coastal", false));
+        let backward_path = source
+            .path()
+            .join(crate::circuit::line_path("coastal", true));
+        fs::create_dir_all(forward_path.parent().unwrap()).unwrap();
+        fs::write(&forward_path, line_bytes(&forward_points)).unwrap();
+        fs::write(&backward_path, line_bytes(&backward_points)).unwrap();
+
+        let mut forward_request = target(0);
+        forward_request["direction"] = json!("forward");
+        let forward = content(3, "get_racing_line", forward_request.clone());
+        assert_eq!(forward["track_id"], "coastal");
+        assert_eq!(forward["revision"], 0);
+        assert_eq!(forward["direction"], "forward");
+        assert_eq!(forward["point_count"], count);
+        let points: Vec<[f32; 2]> = serde_json::from_value(forward["points"].clone()).unwrap();
+        assert_eq!(points, forward_points);
+        assert_eq!(forward["source"], "native");
+        assert_eq!(forward["dimensions"], "xz");
+        assert_eq!(forward["heights"], "unavailable");
+        assert_eq!(forward["index_convention"], "crp_point");
+        assert!(
+            forward["resource"]
+                .as_str()
+                .is_some_and(|path| path.contains("coastal0.lsp")),
+            "{forward:#}"
+        );
+
+        let mut backward_request = target(0);
+        backward_request["direction"] = json!("backward");
+        let backward = content(4, "get_racing_line", backward_request);
+        assert_eq!(backward["point_count"], count);
+        let points: Vec<[f32; 2]> = serde_json::from_value(backward["points"].clone()).unwrap();
+        assert_eq!(points, backward_points);
+        assert_ne!(points, forward_points);
+        assert_eq!(points[0], backward_points[0]);
+        assert_ne!(points[0], backward_points[count - 1]);
+
+        let before = {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.selected,
+                document.has_unsaved_changes(),
+                document.revision(),
+                document.can_undo(),
+                document.can_redo(),
+            )
+        };
+        assert_eq!(before, (None, false, 0, false, false));
+        assert_eq!(content(5, "get_editor_context", json!({})), context);
+        let mut invalid_request = target(0);
+        invalid_request["direction"] = json!("sideways");
+        assert_eq!(
+            error(6, "get_racing_line", invalid_request)["code"],
+            "invalid_direction"
+        );
+
+        let mut header = 2u32.to_le_bytes().to_vec();
+        header.extend_from_slice(&line_bytes(&forward_points)[4..]);
+        fs::write(&forward_path, header).unwrap();
+        let bad_header = error(7, "get_racing_line", forward_request.clone());
+        assert_eq!(bad_header["code"], "line_header");
+        assert!(
+            bad_header["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("header 2; expected 1")),
+            "{bad_header:#}"
+        );
+
+        let mut malformed = 1u32.to_le_bytes().to_vec();
+        malformed.extend([1, 2, 3, 4, 5, 6]);
+        fs::write(&forward_path, malformed).unwrap();
+        assert_eq!(
+            error(8, "get_racing_line", forward_request.clone())["code"],
+            "line_malformed"
+        );
+
+        fs::write(&forward_path, line_bytes(&forward_points[..2])).unwrap();
+        let count_error = error(9, "get_racing_line", forward_request.clone());
+        assert_eq!(count_error["code"], "line_point_count");
+        assert_eq!(count_error["point_index"], 2);
+        assert!(
+            count_error["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(&format!("expected {count}"))),
+            "{count_error:#}"
+        );
+
+        let mut non_finite = forward_points.clone();
+        non_finite[5] = [f32::NAN, 12.0];
+        fs::write(&forward_path, line_bytes(&non_finite)).unwrap();
+        let non_finite = error(10, "get_racing_line", forward_request.clone());
+        assert_eq!(non_finite["code"], "line_non_finite");
+        assert_eq!(non_finite["point_index"], 5);
+
+        fs::remove_file(&forward_path).unwrap();
+        let missing = error(11, "get_racing_line", forward_request);
+        assert_eq!(missing["code"], "line_missing");
+        assert!(
+            missing["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("coastal0.lsp")),
+            "{missing:#}"
+        );
+
+        let after = {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.selected,
+                document.has_unsaved_changes(),
+                document.revision(),
+                document.can_undo(),
+                document.can_redo(),
+            )
+        };
+        assert_eq!(after, before);
     }
 
     fn run_history_requests(

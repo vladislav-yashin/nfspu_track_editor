@@ -1,9 +1,13 @@
-use crate::{circuit::Slice, collision_edges, crp_export::floats, document::Position};
+use crate::{
+    circuit::{Circuit, Slice},
+    collision_edges,
+    crp_export::floats,
+    document::Position,
+};
 use glam::{Vec2, Vec3};
 use nfs_formats::{ais::RacingLine, edg::EdgeFile, scn::Scene};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-#[cfg(test)]
 use std::io::Read;
 
 use crate::crp_export::PrimitiveId;
@@ -17,6 +21,26 @@ pub enum Direction {
     #[default]
     Forward,
     Backward,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RacingLineSource {
+    Authored,
+    Generated,
+    Native,
+}
+
+pub(crate) struct GeneratedRacingLine {
+    pub points: Vec<Position>,
+    pub source: RacingLineSource,
+    pub start_slice: usize,
+    pub crp_indices: Vec<usize>,
+}
+
+pub(crate) enum EffectiveRacingLine {
+    Generated(GeneratedRacingLine),
+    Native(NativeRacingLine),
 }
 
 #[derive(
@@ -669,21 +693,67 @@ pub(crate) fn parse_racing_line(
     Ok(line.points)
 }
 
+/// Reads the effective generated line from the prepared gameplay snapshot and
+/// rotates its staged points back into the original route order. Authored Y
+/// values are kept; derived lines use the route centre heights.
+pub(crate) fn read_generated_racing_line(
+    circuit: &Circuit,
+    direction: Direction,
+) -> anyhow::Result<GeneratedRacingLine> {
+    let slices = circuit.slices()?;
+    let prepared = circuit.prepare_gameplay()?;
+    let index = usize::from(direction == Direction::Backward);
+    let effective = RacingLine::parse(&prepared.lines[index])
+        .map_err(|error| line_malformed(direction, error))?;
+    let count = slices.len();
+    anyhow::ensure!(
+        effective.points.len() == count,
+        "The effective {direction:?} racing line has {} points; the route has {count} slices",
+        effective.points.len()
+    );
+    let authored = match direction {
+        Direction::Forward => circuit.gameplay.forward_line.as_deref(),
+        Direction::Backward => circuit.gameplay.backward_line.as_deref(),
+    };
+    let source = if authored.is_some() {
+        RacingLineSource::Authored
+    } else {
+        RacingLineSource::Generated
+    };
+    // A missing backward line reuses the effective forward line, so its Y
+    // values follow the forward authored points when they exist.
+    let heights = authored.or(match direction {
+        Direction::Forward => None,
+        Direction::Backward => circuit.gameplay.forward_line.as_deref(),
+    });
+    let start_slice = prepared.start_slice;
+    let mut points = vec![[0.0; 3]; count];
+    let mut crp_indices = vec![0; count];
+    for (staged_index, &[x, z]) in effective.points.iter().enumerate() {
+        let route_index = (start_slice + staged_index) % count;
+        let y = heights.map_or(slices[route_index].center.y, |line| line[route_index][1]);
+        points[route_index] = [x, y, z];
+        crp_indices[route_index] = staged_index;
+    }
+    Ok(GeneratedRacingLine {
+        points,
+        source,
+        start_slice,
+        crp_indices,
+    })
+}
+
 /// Resolves a native LSP through the active track source, including loader roles.
-/// Gated until the MCP racing-line read registers the tool that consumes it.
-#[cfg(test)]
 #[derive(Debug)]
 pub(crate) struct NativeRacingLine {
     pub path: std::path::PathBuf,
     pub points: Vec<[f32; 2]>,
 }
 
-#[cfg(test)]
 /// Copy size for native line bodies; buffers grow as data arrives instead of
 /// allocating the whole metadata length up front.
 const LINE_READ_CHUNK: usize = 64 * 1024;
 
-#[cfg(test)]
 fn read_line_exact(
     reader: &mut impl Read,
     buffer: &mut [u8],
@@ -701,7 +771,6 @@ fn read_line_exact(
     })
 }
 
-#[cfg(test)]
 fn read_line_body(
     reader: &mut impl Read,
     bytes: &mut Vec<u8>,
@@ -732,7 +801,6 @@ fn read_line_body(
     }
 }
 
-#[cfg(test)]
 pub(crate) fn read_native_racing_line(
     installation: &std::path::Path,
     files: &crate::import::TrackFiles,
