@@ -546,7 +546,7 @@ impl EditorTools {
     }
 
     #[tool(
-        description = "Export the active generated circuit as a redistributable NFS5 Enhanced CustomTracks package. Validates first, writes a ZIP with CustomTracks/<track-id>/manifest.json and README, and does not bundle the loader ASI."
+        description = "Export the active generated circuit or installed CustomTracks package as a redistributable Track Loader ZIP. Validates the package before writing CustomTracks/<track-id>/manifest.json, its resources and installation instructions."
     )]
     async fn export_enhanced_package(
         &self,
@@ -2271,7 +2271,7 @@ mod tests {
         for (relative, bytes) in [
             (&files.geometry, crp.as_slice()),
             (&files.fsh, catalog.source()),
-            (&files.camera_scene, scene.as_bytes()),
+            (files.camera_scene.as_ref().unwrap(), scene.as_bytes()),
             (files.object_scene.as_ref().unwrap(), b""),
         ] {
             let resource = source.path().join(relative);

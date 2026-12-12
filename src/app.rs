@@ -9,6 +9,7 @@ use crate::{
     settings::Settings,
     textures::{TexturePixels, TexturePreview, read_png},
     theme::{IMAGE_TINT, Palette},
+    track_loader,
     viewport::{self, DrawInstance, Preview, View},
 };
 use anyhow::{Context as _, Result};
@@ -157,20 +158,27 @@ struct EnhancedExportDraft {
     name: String,
     version: String,
     author: String,
-    track_type: crate::enhanced_export::TrackType,
-    accelerate_rendering: bool,
+    track_type: Option<crate::enhanced_export::TrackType>,
+    accelerate_rendering: Option<bool>,
+    installed: bool,
 }
 
 impl EnhancedExportDraft {
-    fn new(id: String) -> Self {
-        let metadata = crate::enhanced_export::Metadata::for_id(&id);
+    fn new(id: String, installed_metadata: Option<crate::enhanced_export::Metadata>) -> Self {
+        let installed = installed_metadata.is_some();
+        let metadata = installed_metadata.unwrap_or_else(|| crate::enhanced_export::Metadata {
+            track_type: Some(crate::enhanced_export::TrackType::Circuit),
+            accelerate_rendering: Some(true),
+            ..crate::enhanced_export::Metadata::for_id(&id)
+        });
         Self {
             id,
             name: metadata.name,
             version: metadata.version.unwrap_or_default(),
             author: metadata.author.unwrap_or_default(),
-            track_type: crate::enhanced_export::TrackType::Circuit,
-            accelerate_rendering: true,
+            track_type: metadata.track_type,
+            accelerate_rendering: metadata.accelerate_rendering,
+            installed,
         }
     }
 }
@@ -408,6 +416,7 @@ struct Editor {
     settings: Settings,
     status: String,
     error: bool,
+    missing_enhanced: bool,
 }
 
 impl Editor {
@@ -478,12 +487,61 @@ impl Editor {
             settings,
             status: String::new(),
             error: false,
+            missing_enhanced: false,
         }
     }
 
     fn report(&mut self, result: Result<String>) {
         self.error = result.is_err();
+        self.missing_enhanced = result.as_ref().is_err_and(|error| error.is::<track_loader::MissingEnhanced>());
         self.status = result.unwrap_or_else(|error| format!("{error:#}"));
+    }
+
+    fn create_installed_circuit(&mut self, template: &str, gl: Option<&glow::Context>) -> Result<()> {
+        let source = self.installation.as_ref().context("Open the game folder first")?;
+        track_loader::require_enhanced(&source.root)?;
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Open circuit route")
+            .add_filter("Circuit JSON", &["json"])
+            .pick_file()
+        else {
+            return Ok(());
+        };
+        let route = Circuit::read(&path)?;
+        let installed = circuit::install(&route, source, template)?;
+        self.installation = Some(Installation::discover(&source.root)
+            .with_context(|| format!("Circuit installed at {}. Cannot refresh the track list", installed.directory.display()))?);
+        self.report(Ok(String::new()));
+        self.open_track(&route.id, gl, false);
+        anyhow::ensure!(!self.error, "Circuit installed at {}. {}", installed.directory.display(), self.status);
+        let loader_status = if installed.loader_installed { "Track Loader installed. " } else { "" };
+        let race_type = if installed.circuit_race_type {
+            ""
+        } else {
+            " The loader uses its default race type."
+        };
+        self.report(Ok(format!(
+            "{} added to CustomTracks. {loader_status}Start or restart the game to see it.{race_type}",
+            route.id
+        )));
+        Ok(())
+    }
+
+    fn missing_enhanced_dialog(&mut self, ctx: &egui::Context) {
+        if !self.missing_enhanced {
+            return;
+        }
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::new("missing-nfs5-enhanced")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.heading("Install NFS5 Enhanced");
+            ui.label(&self.status);
+            ui.hyperlink_to("Open NFS5 Enhanced releases", track_loader::ENHANCED_RELEASES);
+            close = ui.button("Close").clicked();
+        });
+        if close || response.should_close() {
+            self.missing_enhanced = false;
+        }
     }
 
     fn discover(&mut self, path: &Path) -> Option<String> {
@@ -526,7 +584,12 @@ impl Editor {
                 imported_tags: track.imported_tags,
             };
             let preview = Arc::new(render_track.preview(gl, &[], None)?);
-            self.view = View::near(document.cameras[0].position);
+            let position = document.cameras.first().map(|camera| camera.position).or_else(|| {
+                render_track.geometry.world.iter()
+                    .flat_map(|article| article.meshes())
+                    .find_map(|mesh| mesh.mesh.vertices.first().map(|vertex| vertex.position))
+            }).unwrap_or_default();
+            self.view = View::near(position);
             let count = document.cameras.len();
             let objects = document.objects().count();
             if let Some(previous) = self.preview.replace(preview) {
@@ -587,8 +650,8 @@ impl Editor {
             let mut browse = false;
             let mut create_circuit = false;
             let mut export_enhanced = false;
-            let generated = self.document.lock().expect("editor state").as_ref()
-                .is_some_and(Document::is_generated_circuit);
+            let can_export = self.document.lock().expect("editor state").as_ref()
+                .is_some_and(Document::can_export_track_loader_package);
             let mut requested_track = None;
             ui.menu_button("Track…", |ui| {
                 ui.set_min_width(210.0);
@@ -608,8 +671,8 @@ impl Editor {
                 browse = ui.button("Open installation…").clicked();
                 create_circuit = ui.add_enabled(track_id.is_some() && self.installation.is_some(),
                     egui::Button::new("Create circuit from JSON…")).clicked();
-                export_enhanced = ui.add_enabled(generated,
-                    egui::Button::new("Export Enhanced package…")).clicked();
+                export_enhanced = ui.add_enabled(can_export,
+                    egui::Button::new("Export track loader package…")).clicked();
                 if browse || create_circuit || export_enhanced || requested_track.is_some() {
                     ui.close();
                 }
@@ -617,29 +680,15 @@ impl Editor {
             if export_enhanced
                 && let Some(id) = track_id.clone()
             {
-                self.enhanced_export = Some(EnhancedExportDraft::new(id));
+                let metadata = self.document.lock().expect("editor state").as_ref()
+                    .and_then(Document::package_metadata);
+                self.enhanced_export = Some(EnhancedExportDraft::new(id, metadata));
             }
             if create_circuit
                 && let Some(template) = track_id.as_deref()
-                && let Some(source) = &self.installation
-                && let Some(path) = rfd::FileDialog::new().set_title("Open circuit route")
-                    .add_filter("Circuit JSON", &["json"]).pick_file()
-                && let Some(parent) = rfd::FileDialog::new().set_title("Choose circuit staging folder").pick_folder()
+                && let Err(error) = self.create_installed_circuit(template, frame.gl().map(Arc::as_ref))
             {
-                let result = Circuit::read(&path).and_then(|circuit| {
-                    circuit::generate(&circuit, &source.root, template, &parent, &[])
-                });
-                match result {
-                    Ok(package) => {
-                        let busy = self.document.lock().expect("editor state").as_ref()
-                            .is_some_and(Document::has_unsaved_changes);
-                        let result = if busy { Ok(serde_json::Value::Null) } else {
-                            self.open_circuit(&package, frame.gl().map(Arc::as_ref))
-                        };
-                        self.report(result.map(|_| format!("Circuit staged at {}", package.display())));
-                    }
-                    Err(error) => self.report(Err(error)),
-                }
+                self.report(Err(error));
             }
             if browse
                 && let Some(path) = rfd::FileDialog::new()
@@ -808,7 +857,7 @@ impl Editor {
         let mut cancel = false;
         let dialog = egui::Modal::new(egui::Id::new("export-enhanced-package")).show(ctx, |ui| {
             ui.set_width(470.0);
-            ui.heading("Export Enhanced package");
+            ui.heading("Export track loader package");
             ui.label(
                 RichText::new(format!(
                     "Track ID {} stays the same across exports.",
@@ -845,20 +894,31 @@ impl Editor {
                     ui.label("Track type");
                     ui.horizontal(|ui| {
                         use crate::enhanced_export::TrackType;
-                        ui.radio_value(&mut draft.track_type, TrackType::Circuit, "Circuit");
-                        ui.radio_value(&mut draft.track_type, TrackType::Sprint, "Sprint");
+                        if draft.installed {
+                            ui.radio_value(&mut draft.track_type, None, "Loader default");
+                        }
+                        ui.radio_value(&mut draft.track_type, Some(TrackType::Circuit), "Circuit");
+                        ui.radio_value(&mut draft.track_type, Some(TrackType::Sprint), "Sprint");
                     });
                     ui.end_row();
                     ui.label("Rendering");
-                    ui.checkbox(&mut draft.accelerate_rendering, "Accelerated rendering");
+                    if draft.installed {
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut draft.accelerate_rendering, None, "Loader default");
+                            ui.radio_value(&mut draft.accelerate_rendering, Some(true), "Accelerated");
+                            ui.radio_value(&mut draft.accelerate_rendering, Some(false), "Native");
+                        });
+                    } else {
+                        ui.checkbox(draft.accelerate_rendering.get_or_insert(true), "Accelerated rendering");
+                    }
                     ui.end_row();
                 });
             let metadata = crate::enhanced_export::Metadata {
                 name: draft.name.clone(),
                 version: Some(draft.version.trim().to_owned()).filter(|value| !value.is_empty()),
                 author: Some(draft.author.trim().to_owned()).filter(|value| !value.is_empty()),
-                track_type: Some(draft.track_type),
-                accelerate_rendering: Some(draft.accelerate_rendering),
+                track_type: draft.track_type,
+                accelerate_rendering: draft.accelerate_rendering,
             };
             let valid = crate::enhanced_export::validate(&draft.id, &metadata);
             if let Err(error) = &valid {
@@ -868,8 +928,7 @@ impl Editor {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(
-                    "Players need nfs5_custom_tracks.asi with schema 1, track type and \
-                     acceleration support. The ZIP includes installation instructions.",
+                    "Players need nfs5_custom_tracks.asi. The ZIP includes the loader requirements and installation instructions.",
                 )
                 .color(palette.muted),
             );
@@ -898,7 +957,7 @@ impl Editor {
             return;
         };
         let Some(parent) = rfd::FileDialog::new()
-            .set_title("Select a folder for the Enhanced package archive")
+            .set_title("Select a folder for the Track Loader package")
             .pick_folder()
         else {
             return;
@@ -920,7 +979,7 @@ impl Editor {
                     format!(" ({warnings} warning(s))")
                 };
                 self.report(Ok(format!(
-                    "Exported Enhanced package {}{suffix}",
+                    "Exported Track Loader package {}{suffix}",
                     exported.archive.display()
                 )));
             }
@@ -3034,6 +3093,7 @@ impl eframe::App for Editor {
             .show_inside(ui, |ui| self.toolbar(ui, frame, palette));
         self.track_open_dialog(ui.ctx(), frame.gl().map(Arc::as_ref));
         self.enhanced_export_dialog(ui.ctx(), palette);
+        self.missing_enhanced_dialog(ui.ctx());
         egui::Panel::bottom("status")
             .frame(
                 workspace_frame(palette, Chrome::Panel)
@@ -3097,9 +3157,15 @@ mod tests {
 
     #[test]
     fn a_new_enhanced_export_draft_enables_acceleration() {
-        let draft = EnhancedExportDraft::new("test_oval".to_owned());
+        let draft = EnhancedExportDraft::new("test_oval".to_owned(), None);
         assert_eq!(draft.id, "test_oval");
-        assert!(draft.accelerate_rendering);
+        assert_eq!(draft.accelerate_rendering, Some(true));
+        assert_eq!(draft.track_type, Some(crate::enhanced_export::TrackType::Circuit));
+
+        let metadata = crate::enhanced_export::Metadata::for_id("test_oval");
+        let installed = EnhancedExportDraft::new("test_oval".to_owned(), Some(metadata));
+        assert_eq!(installed.accelerate_rendering, None);
+        assert_eq!(installed.track_type, None);
     }
 
     #[test]

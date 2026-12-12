@@ -2,6 +2,7 @@ use anyhow::{Context, Result, ensure};
 use nfs_formats::scn::{ElementKind, Scene};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     fs,
     io::Write,
     ops::Range,
@@ -17,6 +18,7 @@ use crate::{
     object_import::{self, Asset, Bindings, Prepared},
     objects::{LibraryAsset, MeshKey, Object, Transform},
     textures::{Replacements, TextureCatalog, TexturePixels, TexturePreview, TextureState},
+    track_loader::InstalledPackage,
 };
 
 #[path = "document_gameplay.rs"]
@@ -986,9 +988,29 @@ impl Document {
     }
 
     pub fn is_generated_circuit(&self) -> bool {
-        self.installation
-            .join(crate::circuit::marker(&self.files.id))
-            .is_file()
+        self.installation.join(self.files.marker()).is_file()
+    }
+
+    pub fn can_export_track_loader_package(&self) -> bool {
+        self.files.package.is_some() || self.is_generated_circuit()
+    }
+
+    pub fn package_metadata(&self) -> Option<crate::enhanced_export::Metadata> {
+        self.files
+            .package
+            .as_ref()
+            .map(|package| package.manifest.metadata())
+    }
+
+    fn staging_parent(&self, parent: &Path) -> Result<PathBuf> {
+        let parent = parent
+            .canonicalize()
+            .context("Cannot open staging directory")?;
+        ensure!(
+            !parent.starts_with(self.installation.canonicalize()?),
+            "Choose a staging directory outside the source installation"
+        );
+        Ok(parent)
     }
 
     fn prepare_track_snapshot(
@@ -1003,13 +1025,7 @@ impl Document {
             self.can_stage_track(),
             "This track has no editable forward scene or EDG"
         );
-        let parent = parent
-            .canonicalize()
-            .context("Cannot open staging directory")?;
-        ensure!(
-            !parent.starts_with(self.installation.canonicalize()?),
-            "Choose a staging directory outside the source installation"
-        );
+        let parent = self.staging_parent(parent)?;
         let marker = crate::circuit::marker(&self.files.id);
         let circuit = self.generated_circuit()?;
         let generated = circuit.is_some();
@@ -1031,9 +1047,16 @@ impl Document {
         };
         let fsh = self.texture_bytes(distributable)?;
         self.validate_import_textures(&fsh)?;
+        let native_path = |current: &Path, suffix| {
+            if self.files.package.is_some() {
+                crate::import::package_track_path(&self.files.id, suffix)
+            } else {
+                current.to_owned()
+            }
+        };
         let mut resources = vec![
-            (self.files.geometry.clone(), crp),
-            (self.files.fsh.clone(), fsh),
+            (native_path(&self.files.geometry, ".crp"), crp),
+            (native_path(&self.files.fsh, ".fsh"), fsh),
         ];
         let active_gameplay = circuit
             .as_ref()
@@ -1057,9 +1080,19 @@ impl Document {
                 self.scene_objects(),
                 |object| matches!(object.source, MeshKey::Scn(tag) if baked.contains(&tag)),
             )?;
+            let path = native_path(path, "_fstart.scn");
             if generated {
                 let backwards = active_gameplay.as_ref().map_or_else(
-                    || Ok(scene.clone()),
+                    || {
+                        if let Some(package) = &self.files.package {
+                            let backwards =
+                                crate::import::package_track_path(&self.files.id, "_bstart.scn");
+                            if let Some(source) = package.resource(&backwards) {
+                                return Ok(fs::read(self.installation.join(source))?);
+                            }
+                        }
+                        Ok(scene.clone())
+                    },
                     |gameplay| {
                         crate::circuit_gameplay::merge_start_scene(&scene, &gameplay.scenes[1])
                     },
@@ -1074,13 +1107,15 @@ impl Document {
             } else {
                 scene
             };
-            resources.push((path.clone(), scene));
+            resources.push((path, scene));
         }
         if let Some((path, edges)) = self.files.edg.as_ref().zip(self.edges.as_ref()) {
-            resources.push((path.clone(), edges.serialize()?));
+            resources.push((native_path(path, ".edg"), edges.serialize()?));
         }
         if generated {
-            resources.push((self.files.camera_scene.clone(), self.camera_bytes()?));
+            if let Some(path) = &self.files.camera_scene {
+                resources.push((native_path(path, "_cameras.scn"), self.camera_bytes()?));
+            }
             let mut registrations = registration::registrations(&self.installation)?;
             if !targets.is_empty() {
                 registrations.retain(|entry| entry.directory.as_os_str().is_empty());
@@ -1095,7 +1130,10 @@ impl Document {
                     ));
                 }
             } else {
-                paths.push(marker);
+                resources.push((
+                    marker,
+                    fs::read(self.installation.join(self.files.marker()))?,
+                ));
                 paths.extend(
                     [false, true].map(|reverse| crate::circuit::line_path(&self.files.id, reverse)),
                 );
@@ -1107,6 +1145,18 @@ impl Document {
                 &self.installation,
                 &registrations,
             )?);
+            if !distributable && self.files.package.is_some() {
+                let (primary, files) = registration::prepare(
+                    &registration::Target {
+                        installation: self.installation.clone(),
+                        save_directory: None,
+                    },
+                    &self.files.id,
+                    PathBuf::new(),
+                )?;
+                registrations.push(primary);
+                resources.extend(files);
+            }
             registration::add_targets(
                 &mut resources,
                 &mut registrations,
@@ -1117,24 +1167,26 @@ impl Document {
             if !registrations.is_empty() {
                 resources.push(registration::manifest(&registrations)?);
             }
-            let dir = self
-                .files
-                .geometry
-                .parent()
-                .context("Invalid track resource directory")?;
             for suffix in crate::circuit::EXTRA_FILES {
-                paths.push(dir.join(format!("{}{suffix}", self.files.id)));
+                paths.push(crate::import::package_track_path(&self.files.id, suffix));
             }
             paths.extend(
                 crate::circuit::SKY_EXTENSIONS
                     .iter()
                     .filter_map(|extension| {
                         let path = crate::circuit::sky_path(&self.files.id, extension);
-                        self.installation.join(&path).is_file().then_some(path)
+                        self.files
+                            .source_path(&path)
+                            .is_some_and(|source| self.installation.join(source).is_file())
+                            .then_some(path)
                     }),
             );
             for path in paths {
-                let bytes = fs::read(self.installation.join(&path))
+                let source = self
+                    .files
+                    .source_path(&path)
+                    .with_context(|| format!("Missing circuit resource {}", path.display()))?;
+                let bytes = fs::read(self.installation.join(source))
                     .with_context(|| format!("Missing circuit resource {}", path.display()))?;
                 resources.push((path, bytes));
             }
@@ -1160,8 +1212,16 @@ impl Document {
             slices: &validation_slices,
             gameplay: circuit.as_ref().map(|circuit| &circuit.gameplay),
             prepared: validation_prepared.as_ref(),
-            source_installation: Some(&self.installation),
-            source_track_id: Some(&self.files.id),
+            source_installation: self
+                .files
+                .package
+                .is_none()
+                .then_some(self.installation.as_path()),
+            source_track_id: self
+                .files
+                .package
+                .is_none()
+                .then_some(self.files.id.as_str()),
             primary_target: None,
             targets,
             racer_count,
@@ -1169,11 +1229,79 @@ impl Document {
             visual: None,
         };
         let report = if distributable {
-            crate::validation::validate_distributable(&input)
+            crate::validation::validate_distributable(snapshot.path(), &self.files.id)
         } else {
             crate::validation::validate(&input)
         };
         crate::validation::write_report(snapshot.path(), &report)?;
+        Ok(StagedTrack { snapshot, report })
+    }
+
+    fn prepare_installed_export(
+        &self,
+        package: &InstalledPackage,
+        parent: &Path,
+    ) -> Result<StagedTrack> {
+        let parent = self.staging_parent(parent)?;
+        let snapshot = tempfile::Builder::new()
+            .prefix(".track-pending-")
+            .tempdir_in(parent)?;
+        let mut edits = BTreeMap::<&Path, Vec<u8>>::new();
+        let mut add_edit = |path, bytes| -> Result<()> {
+            if let Some(previous) = edits.insert(path, bytes) {
+                ensure!(
+                    edits[path] == previous,
+                    "The manifest shares {} between separately edited resources",
+                    path.display()
+                );
+            }
+            Ok(())
+        };
+        let imports_changed = self.imports_changed();
+        if self.gameplay.changed()
+            || imports_changed
+            || objects_changed(self.geometry_objects(), &self.saved_geometry)
+        {
+            add_edit(
+                self.files.geometry.as_path(),
+                self.gameplay_geometry_bytes()?,
+            )?;
+        }
+        if imports_changed || self.textures_changed() {
+            let fsh = self.texture_bytes(true)?;
+            self.validate_import_textures(&fsh)?;
+            add_edit(self.files.fsh.as_path(), fsh)?;
+        }
+        if let Some(path) = self.files.object_scene.as_deref()
+            && (imports_changed || objects_changed(self.scene_objects(), &self.saved_scene))
+        {
+            add_edit(path, self.scene_bytes()?)?;
+        }
+        if let Some(path) = self.files.camera_scene.as_deref()
+            && self.cameras_changed()
+        {
+            add_edit(path, self.camera_bytes()?)?;
+        }
+        if let Some((path, edges)) = self.files.edg.as_deref().zip(self.edges.as_ref())
+            && edges.changed()
+        {
+            add_edit(path, edges.serialize()?)?;
+        }
+        for (native, name) in package.manifest.files() {
+            let relative = package
+                .resource(&native)
+                .with_context(|| format!("Missing package file {name}"))?;
+            let destination = snapshot.path().join(native);
+            fs::create_dir_all(destination.parent().context("Invalid staged track path")?)?;
+            if let Some(bytes) = edits.get(relative) {
+                fs::write(&destination, bytes)
+                    .with_context(|| format!("Cannot stage package file {name}"))?;
+            } else {
+                fs::copy(self.installation.join(relative), &destination)
+                    .with_context(|| format!("Cannot copy package file {name}"))?;
+            }
+        }
+        let report = crate::validation::validate_distributable(snapshot.path(), &self.files.id);
         Ok(StagedTrack { snapshot, report })
     }
 
@@ -1201,33 +1329,70 @@ impl Document {
         Ok(path)
     }
 
-    /// Export a redistributable Enhanced package from a freshly validated snapshot.
+    /// Export a redistributable Track Loader package from a freshly validated snapshot.
     pub fn export_enhanced_package(
         &self,
         parent: &Path,
         metadata: &crate::enhanced_export::Metadata,
     ) -> Result<crate::enhanced_export::Export> {
         ensure!(
-            self.is_generated_circuit(),
-            "Enhanced package export requires a generated circuit"
+            self.can_export_track_loader_package(),
+            "Track Loader package export requires a generated circuit or an installed CustomTracks package"
         );
         crate::enhanced_export::validate(&self.files.id, metadata)?;
+        let installed = self
+            .files
+            .package
+            .as_ref()
+            .map(|package| package.refresh(&self.installation))
+            .transpose()?;
         let StagedTrack {
             snapshot,
             mut report,
-        } =
-            self.prepare_track_snapshot(parent, &[], crate::validation::DEFAULT_RACER_COUNT, true)?;
-        report.merge(crate::validation::validate_stock_identity(
-            &self.files.id,
-            &metadata.name,
-            &self.installation,
-        ));
+        } = match &installed {
+            Some(package) if !self.is_generated_circuit() => {
+                self.prepare_installed_export(package, parent)?
+            }
+            _ => self.prepare_track_snapshot(
+                parent,
+                &[],
+                crate::validation::DEFAULT_RACER_COUNT,
+                true,
+            )?,
+        };
+        if installed.is_none()
+            || self
+                .installation
+                .join(crate::circuit_registration::CATALOGUE)
+                .try_exists()?
+        {
+            report.merge(crate::validation::validate_stock_identity(
+                &self.files.id,
+                &metadata.name,
+                &self.installation,
+            ));
+        }
         crate::validation::write_report(snapshot.path(), &report)?;
         if !report.publishable {
             let package = snapshot.keep();
             return Err(crate::validation::ValidationFailed::new(report, package).into());
         }
-        crate::enhanced_export::export(snapshot.path(), &self.files.id, metadata, parent, report)
+        match installed {
+            Some(package) => crate::enhanced_export::export_installed(
+                snapshot.path(),
+                package.manifest,
+                metadata,
+                parent,
+                report,
+            ),
+            None => crate::enhanced_export::export(
+                snapshot.path(),
+                &self.files.id,
+                metadata,
+                parent,
+                report,
+            ),
+        }
     }
 
     /// Validate the active document's staged output without publishing it.
@@ -1321,7 +1486,10 @@ impl Document {
                     &mut prepared,
                     SavedResource::Camera,
                     &self.installation,
-                    &self.files.camera_scene,
+                    self.files
+                        .camera_scene
+                        .as_deref()
+                        .context("This track has no editable camera scene")?,
                     expected,
                     self.camera_bytes(),
                 )?;
@@ -1503,11 +1671,12 @@ fn validate_position(position: Position) -> Result<()> {
 pub fn track_fixture() -> TrackFiles {
     TrackFiles {
         id: "coastal".into(),
-        camera_scene: "GameData/Track/Coastal_Cameras.scn".into(),
+        camera_scene: Some("GameData/Track/Coastal_Cameras.scn".into()),
         object_scene: Some("GameData/Track/Coastal_FStart.scn".into()),
         geometry: "GameData/Track/Coastal.crp".into(),
         fsh: "GameData/Track/Coastal.FSH".into(),
         edg: None,
+        package: None,
     }
 }
 
@@ -1902,7 +2071,7 @@ pub(crate) mod tests {
         document.files.object_scene = None;
         let path = write_resource(
             &document.installation,
-            &document.files.camera_scene,
+            document.files.camera_scene.as_deref().unwrap(),
             SOURCE.as_bytes(),
         );
         let geometry = write_resource(
@@ -1984,7 +2153,7 @@ pub(crate) mod tests {
         let fsh = write_resource(&document.installation, &document.files.fsh, &original);
         let camera = write_resource(
             &document.installation,
-            &document.files.camera_scene,
+            document.files.camera_scene.as_deref().unwrap(),
             SOURCE.as_bytes(),
         );
         document.select(0);
@@ -2035,7 +2204,7 @@ pub(crate) mod tests {
         let mut document = document(source.path());
         let path = write_resource(
             &document.installation,
-            &document.files.camera_scene,
+            document.files.camera_scene.as_deref().unwrap(),
             SOURCE.as_bytes(),
         );
         let locked = fs::OpenOptions::new()
@@ -2124,6 +2293,180 @@ pub(crate) mod tests {
         document.edges =
             Some(crate::collision_edges::CollisionEdges::parse(edges.to_vec()).unwrap());
         document
+    }
+
+    #[test]
+    fn installed_loader_circuit_reopens_saves_declared_files_and_exports() {
+        use crate::{circuit, enhanced_export, import::Installation, track_loader};
+        let game = tempfile::tempdir().unwrap();
+        let export = tempfile::tempdir().unwrap();
+        let root = game.path();
+        let catalogue = [0; nfs_formats::career::TRACK_RECORD_SIZE];
+        let fixture = enhanced_export_fixture(root, &catalogue);
+        let texture = crate::textures::test_support::sized_archive(4, 4);
+        let texture = texture.as_slice();
+        for (suffix, contents) in [
+            (".crp", fixture.track_geometry.as_slice()),
+            (".fsh", texture),
+            (".env", texture),
+            ("_cameras.scn", SOURCE.as_bytes()),
+        ] {
+            write_resource(
+                root,
+                &crate::import::package_track_path("coastal", suffix),
+                contents,
+            );
+        }
+        fs::write(root.join("Porsche.exe"), []).unwrap();
+        let source = Installation::discover(root).unwrap();
+        let route = circuit::tests::oval();
+        let error = circuit::install(&route, &source, "coastal").err().unwrap();
+        assert!(error.is::<track_loader::MissingEnhanced>());
+        assert!(!root.join("CustomTracks").exists());
+        assert!(!root.join(enhanced_export::LOADER).exists());
+
+        fs::write(root.join("nfs5_enhanced.asi"), []).unwrap();
+        let bundled = !track_loader::BUNDLED_LOADER.is_empty();
+        if !bundled {
+            fs::write(root.join(enhanced_export::LOADER), b"existing loader").unwrap();
+        }
+        let installed = circuit::install(&route, &source, "coastal")
+            .unwrap_or_else(|error| panic!("Could not install fixture: {error:#}"));
+        assert_eq!(installed.loader_installed, bundled);
+        let loader = fs::read(root.join(enhanced_export::LOADER)).unwrap();
+        assert!(!track_loader::ensure_loader(&source.root).unwrap());
+        assert_eq!(
+            fs::read(root.join(enhanced_export::LOADER)).unwrap(),
+            loader
+        );
+        assert!(circuit::install(&route, &source, "coastal").is_err());
+        assert_eq!(
+            fs::read(root.join(crate::circuit_registration::CATALOGUE)).unwrap(),
+            catalogue
+        );
+
+        let manifest_path = installed.directory.join(enhanced_export::MANIFEST);
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        let track_type = installed.circuit_race_type.then_some("circuit");
+        assert_eq!(manifest["track_type"].as_str(), track_type);
+        assert_eq!(
+            installed.circuit_race_type,
+            track_loader::supports_track_type(&source.root)
+        );
+        let original_camera = manifest["resources"]["cameras"].as_str().unwrap();
+        let camera_path = installed.directory.join("authored-camera.scn");
+        fs::rename(installed.directory.join(original_camera), &camera_path).unwrap();
+        manifest["resources"]["cameras"] = serde_json::json!("authored-camera.scn");
+        let geometry = manifest["resources"]["geometry"].as_str().unwrap();
+        fs::rename(
+            installed.directory.join(geometry),
+            installed.directory.join("authored-road.crp"),
+        )
+        .unwrap();
+        manifest["resources"]["geometry"] = serde_json::json!("authored-road.crp");
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let reopened = Installation::discover(root).unwrap();
+        assert_eq!(reopened.tracks.len(), 2);
+        let track = reopened.load(&route.id).unwrap();
+        let mut document =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        document.load_objects(track.objects, track.object_scene, track.track_geometry);
+        document.load_textures(track.texture_catalog);
+        document.edges = track.edges;
+        document.select(0);
+        document.move_selected([100.0, 5.0, 5.0]).unwrap();
+        assert_eq!(document.save_changes().saved, [camera_path.clone()]);
+        let zip = document
+            .export_enhanced_package(export.path(), &enhanced_export::Metadata::for_id(&route.id))
+            .unwrap();
+        assert!(zip.archive.is_file());
+
+        fs::remove_file(
+            installed
+                .directory
+                .join(format!("{}.circuit.json", route.id)),
+        )
+        .unwrap();
+        let track = Installation::discover(root)
+            .unwrap()
+            .load(&route.id)
+            .unwrap();
+        let mut document =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        document.load_objects(track.objects, track.object_scene, track.track_geometry);
+        document.load_textures(track.texture_catalog);
+        document.edges = track.edges;
+        assert!(!document.is_generated_circuit());
+        assert!(document.can_export_track_loader_package());
+        let original_camera = fs::read(&camera_path).unwrap();
+        let original_names = manifest["resources"].clone();
+        document.select(0);
+        document.move_selected([110.0, 6.0, 7.0]).unwrap();
+        let repackaged = document
+            .export_enhanced_package(export.path(), &document.package_metadata().unwrap())
+            .unwrap();
+        assert_eq!(repackaged.manifest["resources"], original_names);
+        let entries = enhanced_export::tests::unzip(&fs::read(repackaged.archive).unwrap());
+        for name in original_names.as_object().unwrap().values() {
+            let name = name.as_str().unwrap();
+            let entry = format!("CustomTracks/{}/{name}", route.id);
+            let bytes = &entries.iter().find(|(path, _)| path == &entry).unwrap().1;
+            if name == "authored-camera.scn" {
+                assert_eq!(*bytes, document.camera_bytes().unwrap());
+            } else {
+                assert_eq!(*bytes, fs::read(installed.directory.join(name)).unwrap());
+            }
+        }
+        assert_eq!(fs::read(&camera_path).unwrap(), original_camera);
+        let missing_line = manifest["resources"]["racing_line_backward"]
+            .as_str()
+            .unwrap();
+        let line = installed.directory.join(missing_line);
+        let renamed = line.with_extension("bak");
+        fs::rename(&line, &renamed).unwrap();
+        let error = document
+            .export_enhanced_package(export.path(), &document.package_metadata().unwrap())
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(missing_line));
+        assert_eq!(fs::read_dir(export.path()).unwrap().count(), 2);
+        fs::rename(renamed, line).unwrap();
+
+        manifest["resources"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cameras");
+        fs::write(manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let no_camera = Installation::discover(root)
+            .unwrap()
+            .load(&route.id)
+            .unwrap();
+        assert!(no_camera.files.camera_scene.is_none());
+        assert!(no_camera.camera_bytes.is_empty());
+        let mut document = Document::new(
+            no_camera.root,
+            no_camera.files,
+            no_camera.camera_bytes,
+            &no_camera.scene,
+        )
+        .unwrap();
+        document.load_objects(
+            no_camera.objects,
+            no_camera.object_scene,
+            no_camera.track_geometry,
+        );
+        document.load_textures(no_camera.texture_catalog);
+        document.edges = no_camera.edges;
+        let no_camera_zip = document
+            .export_enhanced_package(export.path(), &document.package_metadata().unwrap())
+            .unwrap();
+        assert!(no_camera_zip.manifest["resources"].get("cameras").is_none());
+        let entries = enhanced_export::tests::unzip(&fs::read(no_camera_zip.archive).unwrap());
+        assert!(
+            entries
+                .iter()
+                .all(|(path, _)| !path.ends_with("/authored-camera.scn"))
+        );
     }
 
     #[test]
@@ -2265,7 +2608,7 @@ pub(crate) mod tests {
         let original = format!("{SOURCE}\r\n\r\n{FIRST}{SECOND}").into_bytes();
         let camera = write_resource(
             &document.installation,
-            &document.files.camera_scene,
+            document.files.camera_scene.as_deref().unwrap(),
             SOURCE.as_bytes(),
         );
         let scene = write_resource(
@@ -2488,7 +2831,11 @@ pub(crate) mod tests {
             track.files.object_scene.as_deref().unwrap(),
             &original_scn,
         );
-        let camera_path = write_resource(&root, &track.files.camera_scene, &track.camera_bytes);
+        let camera_path = write_resource(
+            &root,
+            track.files.camera_scene.as_deref().unwrap(),
+            &track.camera_bytes,
+        );
         let input = maybe_decompress(&original_crp).unwrap();
         let crp = Crp::parse(&input).unwrap();
         let articles = crp.articles(&input).unwrap();

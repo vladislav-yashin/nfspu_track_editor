@@ -18,6 +18,7 @@ mod objects;
 mod settings;
 mod textures;
 mod theme;
+mod track_loader;
 mod validation;
 mod viewport;
 

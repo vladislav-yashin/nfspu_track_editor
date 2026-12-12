@@ -1,6 +1,6 @@
 use super::{Document, Edit, Position};
 use crate::{
-    circuit::{self, Circuit},
+    circuit::Circuit,
     circuit_gameplay::{
         self, Direction, GameplayError, PrimitiveSurfaceAssignment, SurfaceAssignment, SurfaceEntry,
     },
@@ -8,7 +8,7 @@ use crate::{
     crp_export::{self, PrimitiveId},
 };
 use anyhow::Result;
-use nfs_assets::{GamePaths, track::TrackAssets};
+use nfs_assets::track::TrackAssets;
 use nfs_formats::{
     crp::{Base, Crp, tags},
     scn::Scene,
@@ -45,7 +45,7 @@ pub(crate) struct LineSummary {
 
 impl Document {
     fn base_circuit(&self) -> Result<Option<Circuit>> {
-        let marker = self.installation.join(circuit::marker(&self.files.id));
+        let marker = self.installation.join(self.files.marker());
         if marker.is_file() {
             Ok(Some(Circuit::read(&marker)?))
         } else {
@@ -374,12 +374,7 @@ impl Document {
             )
             .into());
         }
-        let mut track = TrackAssets::load(
-            &GamePaths {
-                root: self.installation.clone(),
-            },
-            &self.files.id,
-        )?;
+        let mut track = self.files.load_assets(&self.installation)?;
         track.crp_data =
             nfs_formats::refpack::maybe_decompress(&self.gameplay_geometry_bytes()?)?.into_owned();
         track.crp = Crp::parse(&track.crp_data)?;

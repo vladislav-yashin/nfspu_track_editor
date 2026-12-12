@@ -304,7 +304,17 @@ pub struct GridSlot {
 
 /// Validate a prepared package and return all findings.
 pub fn validate(input: &PackageInput<'_>) -> ValidationReport {
-    validate_inner(input)
+    let circuit_package = input.circuit.is_some() || !input.slices.is_empty();
+    let scope = if circuit_package {
+        ResourceScope::Circuit
+    } else {
+        ResourceScope::Track
+    };
+    validate_inner(input, scope)
+}
+
+pub fn validate_loader_circuit(input: &PackageInput<'_>) -> ValidationReport {
+    validate_inner(input, ResourceScope::Distributable)
 }
 
 /// Validate only the files a distributable loader package contains.
@@ -314,25 +324,14 @@ pub fn validate(input: &PackageInput<'_>) -> ValidationReport {
 /// gameplay checks stay in the staging preflight, where the editor generated the
 /// package from that route. Registration identity is checked separately by
 /// [`validate_stock_identity`].
-pub fn validate_distributable(input: &PackageInput<'_>) -> ValidationReport {
+pub fn validate_distributable(root: &Path, track_id: &str) -> ValidationReport {
     let mut builder = Builder::default();
-    check_resources(
-        &mut builder,
-        input.root,
-        input.track_id,
-        ResourceScope::Distributable,
-    );
+    check_resources(&mut builder, root, track_id, ResourceScope::Distributable);
     builder.finish()
 }
 
-fn validate_inner(input: &PackageInput<'_>) -> ValidationReport {
+fn validate_inner(input: &PackageInput<'_>, scope: ResourceScope) -> ValidationReport {
     let mut builder = Builder::default();
-    let circuit_package = input.circuit.is_some() || !input.slices.is_empty();
-    let scope = if circuit_package {
-        ResourceScope::Circuit
-    } else {
-        ResourceScope::Track
-    };
     check_resources(&mut builder, input.root, input.track_id, scope);
 
     let edges = read_edges(input.root, input.track_id, &mut builder);
@@ -2310,7 +2309,7 @@ mod tests {
             "{full:#?}"
         );
 
-        let report = validate_distributable(&input);
+        let report = validate_distributable(input.root, input.track_id);
         assert!(report.publishable, "{report:#?}");
         assert_eq!(report.error_count, 0);
 
@@ -2325,7 +2324,7 @@ mod tests {
         }
         assert!(!validate(&input).publishable);
         // The engine loads both lines at race start, so the archive ships them.
-        let report = validate_distributable(&input);
+        let report = validate_distributable(input.root, input.track_id);
         assert!(!report.publishable, "{report:#?}");
         assert_eq!(
             report
@@ -2344,7 +2343,7 @@ mod tests {
                 .join("GameData/Track/test_track_bstart.scn"),
         )
         .unwrap();
-        let report = validate_distributable(&input);
+        let report = validate_distributable(input.root, input.track_id);
         assert!(report.diagnostics.iter().any(|entry| {
             entry.code == "missing_resource"
                 && entry
@@ -2372,7 +2371,7 @@ mod tests {
             collision: Some(&flat_grid(&fixture.slices)),
             visual: None,
         };
-        let report = validate_distributable(&input);
+        let report = validate_distributable(input.root, input.track_id);
         assert!(report.publishable, "{report:#?}");
 
         fs::remove_file(
@@ -2382,7 +2381,7 @@ mod tests {
                 .join("GameData/Track/racer/work/test_track1.lsp"),
         )
         .unwrap();
-        let report = validate_distributable(&input);
+        let report = validate_distributable(input.root, input.track_id);
         assert!(!report.publishable, "{report:#?}");
         assert_eq!(report.error_count, 1, "{report:#?}");
         assert!(report.diagnostics.iter().any(|entry| {
@@ -2414,13 +2413,13 @@ mod tests {
             visual: None,
         };
         // A circuit without a sky ships no sky files and stays publishable.
-        assert!(validate_distributable(&input).publishable);
+        assert!(validate_distributable(input.root, input.track_id).publishable);
 
         for extension in crate::circuit::SKY_EXTENSIONS {
             let path = crate::circuit::sky_path("test_track", extension);
             write_file(fixture.root.path(), &path.display().to_string(), b"sky");
         }
-        let report = validate_distributable(&input);
+        let report = validate_distributable(input.root, input.track_id);
         assert!(report.publishable, "{report:#?}");
 
         fs::remove_file(
@@ -2430,7 +2429,7 @@ mod tests {
                 .join(crate::circuit::sky_path("test_track", "bin")),
         )
         .unwrap();
-        let report = validate_distributable(&input);
+        let report = validate_distributable(input.root, input.track_id);
         assert!(!report.publishable, "{report:#?}");
         assert_eq!(report.error_count, 1, "{report:#?}");
         assert!(report.diagnostics.iter().any(|entry| {

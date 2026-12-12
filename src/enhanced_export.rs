@@ -7,6 +7,7 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
@@ -20,8 +21,8 @@ const MAX_NAME_LEN: usize = 19;
 const MAX_VERSION_LEN: usize = 32;
 const MAX_AUTHOR_LEN: usize = 64;
 const TRACK_DIR: &str = "GameData/Track";
-const PACKAGE_ROOT: &str = "CustomTracks";
-const MANIFEST: &str = "manifest.json";
+pub(crate) const PACKAGE_ROOT: &str = "CustomTracks";
+pub(crate) const MANIFEST: &str = "manifest.json";
 const README: &str = "README.txt";
 pub const LOADER: &str = "nfs5_custom_tracks.asi";
 
@@ -48,7 +49,9 @@ impl Metadata {
     #[must_use]
     pub fn for_id(id: &str) -> Self {
         Self {
-            name: crate::circuit_registration::display_name(id),
+            name: crate::circuit_registration::display_name(id)
+                .trim()
+                .to_owned(),
             version: Some("1.0.0".to_owned()),
             author: None,
             track_type: None,
@@ -74,10 +77,11 @@ pub struct Export {
     pub validation: crate::validation::ValidationReport,
 }
 
-#[derive(Serialize)]
-struct Manifest {
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Manifest {
     schema: u32,
-    id: String,
+    pub id: String,
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
@@ -90,7 +94,8 @@ struct Manifest {
     resources: Resources,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Resources {
     geometry: String,
     textures: String,
@@ -149,7 +154,7 @@ fn sky(staged: &Path, id: &str) -> Result<Option<Sky>> {
 pub fn validate(id: &str, metadata: &Metadata) -> Result<()> {
     ensure!(
         !id.is_empty() && id.len() <= MAX_ID_LEN,
-        "Track ID '{id}' must be 1-{MAX_ID_LEN} characters for an Enhanced package"
+        "Track ID '{id}' must be 1-{MAX_ID_LEN} characters for a Track Loader package"
     );
     ensure!(
         id.chars()
@@ -218,9 +223,9 @@ fn validate_resource_reference(name: &str, extension: &str) -> Result<()> {
         "Package resource '{name}' exceeds the 96-character file name limit"
     );
     ensure!(
-        !name
-            .chars()
-            .any(|c| matches!(c, '/' | '\\' | ':' | '\0') || c.is_control()),
+        !name.chars().any(
+            |c| matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*') || c.is_control()
+        ),
         "Package resource '{name}' must be a single plain file name"
     );
     ensure!(
@@ -245,6 +250,98 @@ fn is_reserved_device_name(name: &str) -> bool {
         || (stem.len() == 4
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
             && stem[3..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+impl Manifest {
+    pub fn parse(json: &str) -> Result<Self> {
+        let manifest: Self = serde_json::from_str(json.trim_start_matches('\u{feff}'))?;
+        ensure!(
+            manifest.schema == SCHEMA,
+            "Unsupported Track Loader package schema {}",
+            manifest.schema
+        );
+        validate(&manifest.id, &manifest.metadata())?;
+        let sky_count = [
+            &manifest.resources.sky_textures,
+            &manifest.resources.sky_geometry,
+            &manifest.resources.sky_config,
+        ]
+        .into_iter()
+        .filter(|name| name.is_some())
+        .count();
+        ensure!(
+            matches!(sky_count, 0 | 3),
+            "Incomplete Track Loader sky resources"
+        );
+        for (native, name) in manifest.files() {
+            let extension = native
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .expect("resource extension");
+            validate_resource_reference(name, extension)?;
+        }
+        Ok(manifest)
+    }
+
+    pub fn metadata(&self) -> Metadata {
+        Metadata {
+            name: self.name.clone(),
+            version: self.version.clone(),
+            author: self.author.clone(),
+            track_type: self.track_type,
+            accelerate_rendering: self.accelerate_rendering,
+        }
+    }
+
+    fn with_metadata(mut self, metadata: &Metadata) -> Self {
+        self.name = metadata.name.clone();
+        self.version = metadata.version().map(str::to_owned);
+        self.author = metadata.author().map(str::to_owned);
+        self.track_type = metadata.track_type;
+        self.accelerate_rendering = metadata.accelerate_rendering;
+        self
+    }
+
+    /// Maps the engine's native resource paths to the filenames in the package.
+    pub fn files(&self) -> impl Iterator<Item = (PathBuf, &str)> {
+        let id = &self.id;
+        let resources = &self.resources;
+        [
+            (".crp", Some(resources.geometry.as_str())),
+            (".fsh", Some(resources.textures.as_str())),
+            (".edg", Some(resources.edges.as_str())),
+            (".env", Some(resources.environment.as_str())),
+            (".map", Some(resources.map.as_str())),
+            ("_fstart.scn", Some(resources.start_forward.as_str())),
+            ("_bstart.scn", Some(resources.start_backward.as_str())),
+            ("_cameras.scn", resources.cameras.as_deref()),
+        ]
+        .into_iter()
+        .map(move |(suffix, name)| (crate::import::package_track_path(id, suffix), name))
+        .chain([
+            (
+                crate::circuit::line_path(id, false),
+                Some(resources.racing_line_forward.as_str()),
+            ),
+            (
+                crate::circuit::line_path(id, true),
+                Some(resources.racing_line_backward.as_str()),
+            ),
+            (
+                crate::circuit::sky_path(id, "fsh"),
+                resources.sky_textures.as_deref(),
+            ),
+            (
+                crate::circuit::sky_path(id, "bin"),
+                resources.sky_geometry.as_deref(),
+            ),
+            (
+                crate::circuit::sky_path(id, "txt"),
+                resources.sky_config.as_deref(),
+            ),
+        ])
+        .filter_map(|(path, name)| Some((path, name?)))
+    }
 }
 
 fn manifest(id: &str, metadata: &Metadata, staged: &Path) -> Result<Manifest> {
@@ -340,6 +437,27 @@ fn readme(id: &str, metadata: &Metadata, large_textures: bool) -> String {
     )
 }
 
+pub(crate) fn write_directory(
+    staged: &Path,
+    id: &str,
+    metadata: &Metadata,
+    directory: &Path,
+) -> Result<()> {
+    let manifest = manifest(id, metadata, staged)?;
+    for (native, name) in manifest.files() {
+        fs::copy(staged.join(&native), directory.join(name))
+            .with_context(|| format!("Cannot package {}", native.display()))?;
+    }
+    let large_textures =
+        fs::metadata(directory.join(&manifest.resources.textures))?.len() > CIRCUIT_TEXTURE_BUDGET;
+    fs::write(directory.join(README), readme(id, metadata, large_textures))?;
+    fs::write(
+        directory.join(MANIFEST),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    Ok(())
+}
+
 /// Builds the archive from a validated staging snapshot.
 pub fn export(
     staged: &Path,
@@ -352,16 +470,46 @@ pub fn export(
     let staged = staged
         .canonicalize()
         .context("Cannot open the staged circuit")?;
+    write_archive(
+        &staged,
+        &manifest(id, metadata, &staged)?,
+        parent,
+        validation,
+    )
+}
+
+pub(crate) fn export_installed(
+    staged: &Path,
+    manifest: Manifest,
+    metadata: &Metadata,
+    parent: &Path,
+    validation: crate::validation::ValidationReport,
+) -> Result<Export> {
+    validate(&manifest.id, metadata)?;
+    write_archive(
+        staged,
+        &manifest.with_metadata(metadata),
+        parent,
+        validation,
+    )
+}
+
+fn write_archive(
+    staged: &Path,
+    manifest: &Manifest,
+    parent: &Path,
+    validation: crate::validation::ValidationReport,
+) -> Result<Export> {
+    let id = &manifest.id;
     let parent = parent
         .canonicalize()
         .context("Cannot open the export directory")?;
-    let manifest = manifest(id, metadata, &staged)?;
     let manifest_bytes =
-        serde_json::to_vec_pretty(&manifest).context("Cannot serialize the package manifest")?;
+        serde_json::to_vec_pretty(manifest).context("Cannot serialize the package manifest")?;
     let manifest_value =
-        serde_json::to_value(&manifest).context("Cannot serialize the package manifest")?;
+        serde_json::to_value(manifest).context("Cannot serialize the package manifest")?;
     let package = format!("{PACKAGE_ROOT}/{id}");
-    let textures_path = staged.join(TRACK_DIR).join(&manifest.resources.textures);
+    let textures_path = staged.join(crate::import::package_track_path(id, ".fsh"));
     let large_textures = fs::metadata(&textures_path)
         .with_context(|| {
             format!(
@@ -375,65 +523,28 @@ pub fn export(
     let temporary =
         tempfile::NamedTempFile::new_in(&parent).context("Cannot create the package archive")?;
     let mut zip = ZipWriter::new(BufWriter::new(temporary.as_file()));
+    let readme_name = if manifest
+        .files()
+        .any(|(_, name)| name.eq_ignore_ascii_case(README))
+    {
+        "TRACK-LOADER-README.txt"
+    } else {
+        README
+    };
     zip.add(
-        &format!("{package}/{README}"),
-        readme(id, metadata, large_textures).as_bytes(),
+        &format!("{package}/{readme_name}"),
+        readme(id, &manifest.metadata(), large_textures).as_bytes(),
     )
     .context("Cannot write the package README")?;
     zip.add(&format!("{package}/{MANIFEST}"), &manifest_bytes)
         .context("Cannot write the package manifest")?;
 
-    let required = [
-        &manifest.resources.geometry,
-        &manifest.resources.textures,
-        &manifest.resources.edges,
-        &manifest.resources.environment,
-        &manifest.resources.map,
-        &manifest.resources.start_forward,
-        &manifest.resources.start_backward,
-    ];
-    let optional = manifest.resources.cameras.iter();
-    for name in required.into_iter().chain(optional) {
-        let path = staged.join(TRACK_DIR).join(name);
-        zip.add_file(&format!("{package}/{name}"), &path)
-            .with_context(|| {
-                format!(
-                    "The staged package is missing required resource {}",
-                    path.display()
-                )
-            })?;
-    }
-    // The engine builds `GameData\Track\racer\work\<stem><0|1>.lsp` at race start
-    // and loads it through `FILE_loadpack`. The staged files keep that path; the
-    // package stores them beside the other resources under the stems the manifest
-    // declares.
-    for (name, backwards) in [
-        (&manifest.resources.racing_line_forward, false),
-        (&manifest.resources.racing_line_backward, true),
-    ] {
-        let path = staged.join(crate::circuit::line_path(id, backwards));
-        zip.add_file(&format!("{package}/{name}"), &path)
-            .with_context(|| {
-                format!(
-                    "The staged package is missing required resource {}",
-                    path.display()
-                )
-            })?;
-    }
-    // The engine loads the backdrop from `GameData\Track\Sky\<stem>.{fsh,bin,txt}`.
-    // The staged files keep that layout; the package stores them under the
-    // `<id>_sky` stems the manifest declares, so the sky texture archive cannot
-    // collide with the track's own `<id>.fsh`.
-    let sky = [
-        (manifest.resources.sky_textures.as_deref(), "fsh"),
-        (manifest.resources.sky_geometry.as_deref(), "bin"),
-        (manifest.resources.sky_config.as_deref(), "txt"),
-    ];
-    for (name, extension) in sky {
-        let Some(name) = name else {
+    let mut archived = BTreeSet::new();
+    for (native, name) in manifest.files() {
+        if !archived.insert(name.to_ascii_lowercase()) {
             continue;
-        };
-        let path = staged.join(crate::circuit::sky_path(id, extension));
+        }
+        let path = staged.join(native);
         zip.add_file(&format!("{package}/{name}"), &path)
             .with_context(|| {
                 format!(

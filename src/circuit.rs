@@ -2,7 +2,7 @@ use crate::{
     circuit_gameplay::{Gameplay, GameplayError, PreparedGameplay},
     circuit_registration::{self as registration, Target},
     crp_export::{NewPart, floats, primitive_parts, sort_parts, surface_materials, write_circuit},
-    import::Installation,
+    import::{Installation, package_track_path},
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Vec2, Vec3};
@@ -276,7 +276,7 @@ pub fn open_package(root: &Path) -> Result<(Installation, String)> {
     let mut generated = installation
         .tracks
         .iter()
-        .filter(|track| installation.root.join(marker(&track.id)).is_file());
+        .filter(|track| installation.root.join(track.marker()).is_file());
     let id = generated
         .next()
         .context("Folder contains no generated circuit")?
@@ -308,8 +308,6 @@ pub fn generate(
     parent: &Path,
     targets: &[Target],
 ) -> Result<PathBuf> {
-    let slices = circuit.slices()?;
-    let gameplay = circuit.gameplay.prepare(&slices)?;
     let source = Installation::discover(root)?;
     let parent = parent
         .canonicalize()
@@ -318,47 +316,148 @@ pub fn generate(
         !parent.starts_with(&source.root),
         "Choose a staging directory outside the source installation"
     );
+    let scratch = prepare_generation(circuit, &source, template, &parent, Some(targets))?;
+    let published = parent.join(format!("track-{}-{}", circuit.id, uuid::Uuid::new_v4()));
+    crate::file_transaction::publish_snapshot(scratch.path(), &published)
+        .context("Cannot publish circuit")?;
+    Ok(published)
+}
+
+pub struct InstalledCircuit {
+    pub directory: PathBuf,
+    pub loader_installed: bool,
+    pub circuit_race_type: bool,
+}
+
+pub fn install(
+    circuit: &Circuit,
+    source: &Installation,
+    template: &str,
+) -> Result<InstalledCircuit> {
+    use crate::{enhanced_export, track_loader};
+    track_loader::require_enhanced(&source.root)?;
+    let id = &circuit.id;
+    let mut metadata = enhanced_export::Metadata::for_id(id);
+    enhanced_export::validate(id, &metadata)?;
+    let identity = crate::validation::validate_stock_identity(id, &metadata.name, &source.root);
+    ensure!(
+        identity.publishable,
+        "Cannot check the stock track catalogue: {}",
+        identity
+            .diagnostics
+            .iter()
+            .map(|finding| finding.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+    ensure!(
+        !identity
+            .diagnostics
+            .iter()
+            .any(|finding| finding.code == "registration_duplicate_track_file"),
+        "The stock track catalogue already includes {id}"
+    );
+
+    let scratch = prepare_generation(circuit, source, template, &std::env::temp_dir(), None)?;
+    let custom = track_loader::custom_root(&source.root)?;
+    let destination = custom.join(id);
+    ensure!(
+        !fs::read_dir(&custom)?
+            .filter_map(Result::ok)
+            .any(|entry| entry.file_name().eq_ignore_ascii_case(id.as_str())),
+        "A Track Loader package folder already exists at {}",
+        destination.display()
+    );
+    // Keep the unpublished manifest out of CustomTracks and rename on the same volume.
+    let pending = tempfile::Builder::new()
+        .prefix(".track-loader-pending-")
+        .tempdir_in(&source.root)
+        .with_context(|| {
+            format!(
+                "Cannot write to the game folder {}. Select a writable copy of the game.",
+                source.root.display()
+            )
+        })?;
+    let route = marker(id);
+    let filename = route
+        .file_name()
+        .context("Invalid circuit route filename")?;
+    fs::copy(scratch.path().join(&route), pending.path().join(filename))?;
+    let loader_installed = track_loader::ensure_loader(&source.root)?;
+    let circuit_race_type = track_loader::supports_track_type(&source.root);
+    if circuit_race_type {
+        metadata.track_type = Some(enhanced_export::TrackType::Circuit);
+    }
+    enhanced_export::write_directory(scratch.path(), id, &metadata, pending.path())?;
+    crate::file_transaction::publish_snapshot(pending.path(), &destination)
+        .with_context(|| format!("Cannot install circuit at {}", destination.display()))?;
+    Ok(InstalledCircuit {
+        directory: destination,
+        loader_installed,
+        circuit_race_type,
+    })
+}
+
+fn prepare_generation(
+    circuit: &Circuit,
+    source: &Installation,
+    template: &str,
+    parent: &Path,
+    targets: Option<&[Target]>,
+) -> Result<tempfile::TempDir> {
+    let slices = circuit.slices()?;
+    let gameplay = circuit.gameplay.prepare(&slices)?;
     let assets = GamePaths {
         root: source.root.clone(),
     };
     let id = &circuit.id;
     ensure!(
-        !TrackAssets::list(&assets)
+        !source
+            .tracks
             .iter()
-            .any(|current| current.eq_ignore_ascii_case(id)),
+            .any(|track| track.id.eq_ignore_ascii_case(id))
+            && !TrackAssets::list(&assets)
+                .iter()
+                .any(|current| current.eq_ignore_ascii_case(id)),
         "The installation already has a track named {id}"
     );
     let template_file = source
         .tracks
         .iter()
-        .find(|file| file.id == template)
+        .find(|file| file.id.eq_ignore_ascii_case(template))
         .context("Choose an installed material and environment source")?;
+    let template = &template_file.id;
     let source_dir = source.root.join(
         template_file
             .geometry
             .parent()
             .context("Invalid resource directory")?,
     );
-    let template_env = GamePaths::find_file(&source_dir, &format!("{template}.env"))
-        .context("Source environment is missing")?;
+    let template_env = if let Some(package) = &template_file.package {
+        package
+            .resource(&package_track_path(template, ".env"))
+            .map(|path| source.root.join(path))
+    } else {
+        GamePaths::find_file(&source_dir, &format!("{template}.env"))
+    }
+    .context("Source environment is missing")?;
     let scratch = tempfile::Builder::new()
         .prefix(".circuit-pending-")
-        .tempdir_in(&parent)?;
-    let (primary, mut files) = registration::prepare(
-        &Target {
-            installation: source.root.clone(),
-            save_directory: None,
-        },
-        id,
-        PathBuf::new(),
-    )?;
-    let mut registrations = vec![primary];
-    registration::add_targets(&mut files, &mut registrations, targets, id, &parent)?;
-    files.push(registration::manifest(&registrations)?);
-    for (relative, bytes) in files {
-        let path = scratch.path().join(relative);
-        fs::create_dir_all(path.parent().context("Invalid registration path")?)?;
-        fs::write(path, bytes)?;
+        .tempdir_in(parent)?;
+    let source_target = Target {
+        installation: source.root.clone(),
+        save_directory: None,
+    };
+    if let Some(targets) = targets {
+        let (primary, mut files) = registration::prepare(&source_target, id, PathBuf::new())?;
+        let mut registrations = vec![primary];
+        registration::add_targets(&mut files, &mut registrations, targets, id, parent)?;
+        files.push(registration::manifest(&registrations)?);
+        for (relative, bytes) in files {
+            let path = scratch.path().join(relative);
+            fs::create_dir_all(path.parent().context("Invalid registration path")?)?;
+            fs::write(path, bytes)?;
+        }
     }
     let track_dir = scratch.path().join(TRACK_DIR);
     fs::create_dir_all(track_dir.join("racer/work"))?;
@@ -369,22 +468,28 @@ pub fn generate(
         &gameplay.surfaces,
         gameplay.start_slice,
     )?;
-    let geom = if circuit.use_imported_road {
+    let geom = if circuit.use_imported_road && targets.is_some() {
         geom
     } else {
         crate::crp_export::static_circuit(&geom, id, &[], false)?.0
     };
     fs::write(track_dir.join(format!("{id}.crp")), geom)?;
-    fs::write(
+    fs::copy(
+        source.root.join(&template_file.fsh),
         track_dir.join(format!("{id}.fsh")),
-        fs::read(source.root.join(&template_file.fsh))?,
     )?;
     fs::copy(template_env, track_dir.join(format!("{id}.env")))?;
     let source_sky = source_dir.join("Sky");
     for extension in SKY_EXTENSIONS {
-        if let Some(file) = GamePaths::find_file(&source_sky, &format!("{template}.{extension}"))
-            .or_else(|| GamePaths::find_file(&source_sky, &format!("default.{extension}")))
-        {
+        let file = if let Some(package) = &template_file.package {
+            package
+                .resource(&sky_path(template, extension))
+                .map(|path| source.root.join(path))
+        } else {
+            GamePaths::find_file(&source_sky, &format!("{template}.{extension}"))
+                .or_else(|| GamePaths::find_file(&source_sky, &format!("default.{extension}")))
+        };
+        if let Some(file) = file {
             let path = scratch.path().join(sky_path(id, extension));
             fs::create_dir_all(track_dir.join("Sky"))?;
             fs::copy(file, path)?;
@@ -453,34 +558,37 @@ pub fn generate(
         }
     }
     Installation::discover(scratch.path())?.load(id)?;
-    let source_target = Target {
-        installation: source.root.clone(),
-        save_directory: None,
-    };
-    let report = crate::validation::validate(&crate::validation::PackageInput {
+    // Install a visible starter road while retaining the import intent in the route metadata.
+    let initial_route = (targets.is_none() && circuit.use_imported_road).then(|| Circuit {
+        use_imported_road: false,
+        ..circuit.clone()
+    });
+    let input = crate::validation::PackageInput {
         root: scratch.path(),
         track_id: id,
-        circuit: Some(circuit),
+        circuit: Some(initial_route.as_ref().unwrap_or(circuit)),
         slices: &slices,
         gameplay: Some(&circuit.gameplay),
         prepared: Some(&gameplay),
-        source_installation: Some(&source.root),
-        source_track_id: Some(template),
-        primary_target: Some(&source_target),
-        targets,
+        source_installation: template_file.package.is_none().then_some(source.root.as_path()),
+        source_track_id: template_file.package.is_none().then_some(template.as_str()),
+        primary_target: targets.map(|_| &source_target),
+        targets: targets.unwrap_or_default(),
         racer_count: crate::validation::DEFAULT_RACER_COUNT,
         collision: None,
         visual: None,
-    });
+    };
+    let report = if targets.is_some() {
+        crate::validation::validate(&input)
+    } else {
+        crate::validation::validate_loader_circuit(&input)
+    };
     crate::validation::write_report(scratch.path(), &report)?;
     if !report.publishable {
         let package = scratch.keep();
         return Err(crate::validation::ValidationFailed::new(report, package).into());
     }
-    let published = parent.join(format!("track-{id}-{}", uuid::Uuid::new_v4()));
-    crate::file_transaction::publish_snapshot(scratch.path(), &published)
-        .context("Cannot publish circuit")?;
-    Ok(published)
+    Ok(scratch)
 }
 
 pub(crate) fn road_crp(

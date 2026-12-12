@@ -1,4 +1,7 @@
-use crate::{collision_edges::CollisionEdges, objects::MeshKey, textures::TextureCatalog};
+use crate::{
+    collision_edges::CollisionEdges, objects::MeshKey, textures::TextureCatalog,
+    track_loader::InstalledPackage,
+};
 use anyhow::{Context, Result, ensure};
 use nfs_assets::{
     GamePaths,
@@ -15,11 +18,63 @@ use std::{
 #[derive(Clone)]
 pub struct TrackFiles {
     pub id: String,
-    pub camera_scene: PathBuf,
+    pub camera_scene: Option<PathBuf>,
     pub object_scene: Option<PathBuf>,
     pub geometry: PathBuf,
     pub fsh: PathBuf,
     pub edg: Option<PathBuf>,
+    pub package: Option<InstalledPackage>,
+}
+
+impl TrackFiles {
+    fn from_package(package: InstalledPackage) -> Option<Self> {
+        let resource = |suffix| {
+            package
+                .resource(&package_track_path(&package.manifest.id, suffix))
+                .map(Path::to_owned)
+        };
+        Some(Self {
+            id: package.manifest.id.clone(),
+            camera_scene: resource("_cameras.scn"),
+            object_scene: resource("_fstart.scn"),
+            geometry: resource(".crp")?,
+            fsh: resource(".fsh")?,
+            edg: resource(".edg"),
+            package: Some(package),
+        })
+    }
+
+    pub fn marker(&self) -> PathBuf {
+        self.package.as_ref().map_or_else(
+            || crate::circuit::marker(&self.id),
+            |package| package.directory.join(format!("{}.circuit.json", self.id)),
+        )
+    }
+
+    pub fn source_path<'a>(&'a self, native: &'a Path) -> Option<&'a Path> {
+        match &self.package {
+            Some(package) => package.resource(native),
+            None => Some(native),
+        }
+    }
+
+    pub fn load_assets(&self, root: &Path) -> Result<TrackAssets> {
+        if let Some(package) = &self.package {
+            package.load_assets(root)
+        } else {
+            TrackAssets::load(
+                &GamePaths {
+                    root: root.to_owned(),
+                },
+                &self.id,
+            )
+            .with_context(|| format!("Cannot load the {} resource bundle", self.id))
+        }
+    }
+}
+
+pub fn package_track_path(id: &str, suffix: &str) -> PathBuf {
+    Path::new("GameData/Track").join(format!("{id}{suffix}"))
 }
 
 pub struct Installation {
@@ -35,14 +90,21 @@ impl Installation {
         let track_dir = GamePaths { root: root.clone() }.track_dir();
         let relative_dir = track_dir.strip_prefix(&root)?;
         let mut files = BTreeMap::new();
-        for entry in fs::read_dir(&track_dir)
-            .with_context(|| format!("Cannot list tracks in {}", track_dir.display()))?
-        {
-            let entry = entry?;
-            if let Ok(name) = entry.file_name().into_string()
-                && entry.path().is_file()
-            {
-                files.insert(name.to_ascii_lowercase(), relative_dir.join(name));
+        match fs::read_dir(&track_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    if let Ok(name) = entry.file_name().into_string()
+                        && entry.path().is_file()
+                    {
+                        files.insert(name.to_ascii_lowercase(), relative_dir.join(name));
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Cannot list tracks in {}", track_dir.display()));
             }
         }
         let mut tracks: Vec<_> = files
@@ -58,20 +120,32 @@ impl Installation {
                 }
                 Some(TrackFiles {
                     id: id.to_owned(),
-                    camera_scene: camera_scene.clone(),
+                    camera_scene: Some(camera_scene.clone()),
                     object_scene: files.get(&format!("{id}_fstart.scn")).cloned(),
                     geometry: files.get(&format!("{id}.crp"))?.clone(),
                     fsh: files.get(&format!("{id}.fsh"))?.clone(),
                     edg: files.get(&format!("{id}.edg")).cloned(),
+                    package: None,
                 })
             })
             .collect();
+        let mut ids: BTreeSet<_> = files
+            .keys()
+            .filter_map(|name| name.strip_suffix(".crp").map(str::to_owned))
+            .collect();
+        tracks.extend(
+            InstalledPackage::discover(&root)
+                .into_iter()
+                .filter(|package| ids.insert(package.manifest.id.to_ascii_lowercase()))
+                .filter_map(TrackFiles::from_package),
+        );
         ensure!(
             !tracks.is_empty(),
-            "No editable tracks found in {}",
-            track_dir.display()
+            "No editable tracks found in {} or {}",
+            track_dir.display(),
+            root.join(crate::enhanced_export::PACKAGE_ROOT).display()
         );
-        tracks.sort_by(|a, b| a.id.cmp(&b.id));
+        tracks.sort_by_cached_key(|track| track.id.to_ascii_lowercase());
         Ok(Self { root, tracks })
     }
 
@@ -161,28 +235,30 @@ impl Track {
             .map(Path::to_owned)
             .context("Invalid track resource path")?;
         let recovered = crate::file_transaction::recover(root, &track_dir)?;
-        let paths = GamePaths {
-            root: root.to_owned(),
-        };
-        let camera_path = root.join(&files.camera_scene);
-        let camera_name = files.camera_scene.display();
         let geometry_name = files.geometry.display();
-        let camera_bytes = fs::read(&camera_path)
-            .with_context(|| format!("Cannot read {}", camera_path.display()))?;
-        let scene = Scene::parse(
-            std::str::from_utf8(&camera_bytes)
-                .with_context(|| format!("{camera_name} is not UTF-8"))?,
-        )
-        .with_context(|| format!("Invalid camera scene {camera_name}"))?;
-        ensure!(
-            scene
-                .of_kind(&nfs_formats::scn::ElementKind::Camera)
-                .next()
-                .is_some(),
-            "{camera_name} contains no camera records"
-        );
-        let track = TrackAssets::load(&paths, &files.id)
-            .with_context(|| format!("Cannot load the {} resource bundle", files.id))?;
+        let (camera_bytes, scene) = if let Some(relative) = &files.camera_scene {
+            let path = root.join(relative);
+            let bytes =
+                fs::read(&path).with_context(|| format!("Cannot read {}", path.display()))?;
+            let scene = Scene::parse(
+                std::str::from_utf8(&bytes)
+                    .with_context(|| format!("{} is not UTF-8", path.display()))?,
+            )
+            .with_context(|| format!("Invalid camera scene {}", path.display()))?;
+            ensure!(
+                files.package.is_some()
+                    || scene
+                        .of_kind(&nfs_formats::scn::ElementKind::Camera)
+                        .next()
+                        .is_some(),
+                "{} contains no camera records",
+                path.display()
+            );
+            (bytes, scene)
+        } else {
+            (Vec::new(), Scene::parse("")?)
+        };
+        let track = files.load_assets(root)?;
         let mut geometry = track
             .build_geometry()
             .with_context(|| format!("Cannot decode geometry from {geometry_name}"))?;
@@ -190,7 +266,7 @@ impl Track {
             !geometry.world.is_empty(),
             "{geometry_name} contains no world geometry"
         );
-        if root.join(crate::circuit::marker(&files.id)).is_file() {
+        if root.join(files.marker()).is_file() {
             geometry.world.retain(|article| {
                 !crate::circuit::is_generated_road(&article.name, article.tag)
                     || article
@@ -242,7 +318,7 @@ impl Track {
         let assets = crate::objects::read_assets(&geometry);
         let imported_tags = crate::crp_export::imported_asset_tags(&track.crp, &track.crp_data)?;
         Ok(Self {
-            root: paths.root,
+            root: root.to_owned(),
             files: files.clone(),
             camera_bytes,
             scene,
@@ -307,7 +383,12 @@ mod tests {
         assert_eq!(edges.get(0), edges.get(1));
         assert_eq!(edges.serialize().unwrap(), edg);
         assert_eq!(
-            coastal.camera_scene.file_name().unwrap(),
+            coastal
+                .camera_scene
+                .as_deref()
+                .unwrap()
+                .file_name()
+                .unwrap(),
             "Coastal_Cameras.SCN"
         );
         assert_eq!(coastal.geometry.file_name().unwrap(), "Coastal.CRP");

@@ -10,7 +10,7 @@ Use Rust 1.95 or later, a working Windows Rust linker toolchain, and a graphics 
 cargo run --locked
 ```
 
-Choose **Track… → Open installation…** and select the game folder containing `GameData`. The editor opens the first track in sorted order. Use **Track…** to switch to another track. The header shows the loaded track. Use **Save changes** for camera, object, and texture edits and **Stage track…** for collision edge edits. Verify staged exports on a separate copy.
+Choose **Track… → Open installation…** and select the game folder containing `GameData`. The track list includes stock tracks and schema 1 packages from `CustomTracks`. The editor opens the first track in sorted order. Use **Track…** to switch tracks. **Save changes** writes camera, object, and texture edits to the opened track's own files. Use **Stage track…** for collision edge edits and verify staged exports on a separate copy.
 
 List track IDs or inspect a particular track from a terminal.
 
@@ -34,7 +34,9 @@ cargo test --locked installed_alps_resources_save_round_trip -- --ignored
 cargo build --release --locked
 ```
 
-The result is `target/release/porsche-track-editor.exe`, about 7 MB. The release profile in `Cargo.toml` optimizes the shipped payload rather than build time:
+The result is `target/release/porsche-track-editor.exe`. To distribute automatic Track Loader installation in a single executable, set `NFS5_TRACK_LOADER_ASI` to the path of a compatible 32-bit `nfs5_custom_tracks.asi` before building. The build also picks up the sibling Track Loader checkout's `dist/nfs5_custom_tracks.asi` when available. Distributions built without an embedded loader can ship the ASI next to the editor executable.
+
+The release profile in `Cargo.toml` optimizes the shipped payload rather than build time.
 
 - `opt-level = "s"`, `lto = "fat"`, and `codegen-units = 1` trade compile time for a smaller image. A clean release build recompiles every dependency and takes a few minutes; a rebuild that changes only the editor relinks in seconds.
 - `strip = "symbols"` removes the COFF symbol and string table that the GNU linker otherwise writes into the image. That table was most of the old 46 MB payload.
@@ -231,7 +233,12 @@ $points = 0..119 | ForEach-Object {
     ConvertTo-Json -Depth 4 | Set-Content "<route.json>" -Encoding utf8NoBOM
 ```
 
-In the editor, open the installation and select a track with an opaque asphalt material, such as Alps. Choose **Track… → Create circuit from JSON…**, select the route and choose an external staging folder. The editor derives road geometry, collision barriers, the start grid and both racing lines from the route. It uses the selected track's material and environment resources. Import self-contained GLB sections with the same units and coordinate origin. Use **Stage track…** to publish pending edits together with the gameplay files and catalogue.
+1. Install [NFS5 Enhanced](https://github.com/iArtorias/nfs5_enhanced#installation) in the game folder. If `nfs5_enhanced.asi` is missing next to `Porsche.exe`, the editor shows the expected location and links to the official releases.
+2. Open that game folder in the editor and select a track with an opaque asphalt material, such as Alps. Choose **Track… → Create circuit from JSON…** and select the route.
+3. The editor derives the road, barriers, start grid and racing lines and creates `CustomTracks/<track-id>/`. If Track Loader is absent, the editor installs its supplied `nfs5_custom_tracks.asi` next to `Porsche.exe`. An existing loader is used as installed. Compatible builds register the track as a circuit with lap settings. Older builds use their default race type.
+4. Start or restart the game and look for the new track in Single Race. To distribute the track, open it in the editor and choose **Export track loader package…**.
+
+The new track uses the selected track's material and environment resources. Import self-contained GLB sections with the same units and coordinate origin. Use **Stage track…** to publish pending edits together with the native gameplay files and catalogue for verification on a separate copy.
 
 Set `"use_imported_road": true` in the route JSON when your GLB sections include the road surface. The initial package shows the generated road to help you align the model. Once a GLB is placed, staging exports its visible geometry and keeps the generated road for driving physics.
 
@@ -250,11 +257,11 @@ The route accepts these optional gameplay fields. Sections are zero-based segmen
 
 The test oval example uses all the defaults. Supply `start_position` or `direction` to generate explicit start triggers for both race directions. The package starts its CRP slice table and both LSP files at the resolved start slice. Section numbering in the route and MCP keeps its original order. The selected grid slot and opponents determine the car positions relative to the trigger's route slice.
 
-To do the same through MCP, call `create_circuit` with `source_installation`, `template_track_id`, `staging_directory` and `circuit` containing the JSON route as an object. Call `open_circuit` with the returned `package` path, then use scene tools such as `inspect_object_import`, `import_object` and `move_camera`. Call `stage_track` with the latest `document_id`, `expected_revision` and `staging_directory`. The result is a fresh playable snapshot.
+To create a circuit directly in an external staging directory through MCP, call `create_circuit` with `source_installation`, `template_track_id`, `staging_directory` and `circuit` containing the JSON route as an object. Call `open_circuit` with the returned `package` path, then use scene tools such as `inspect_object_import`, `import_object` and `move_camera`. Call `stage_track` with the latest `document_id`, `expected_revision` and `staging_directory`. The result is a fresh playable snapshot.
 
 The original PC v3.5 renderer sets the common export profile. Imported placements become static geometry in the snapshot. Saving and staging serialize the same FSH entries, and circuit textures keep their source dimensions, including 1024 × 1024 entries. The hard limits are 2048 pixels per side, a 64 MiB decoded texture budget, and a 16 MiB FSH image block. The original v3.5 renderer is only verified up to 256 pixels per side, so larger entries produce an `fsh_large_texture` warning; the package remains publishable and OpenUnleashed is the primary target for full-resolution packages. The same `GameData/Track` files go to both engines.
 
-Enhanced package export has its own staging path. It accepts a track texture archive above the 64 MiB decoded budget when the archive satisfies the compatible loader's contract: at most 1 GiB, at most 8192 entries, at most 4096 pixels per side, non-overlapping tiles, a declared size that matches the file, and a mip chain inside each tile. The FSH image-block limit still applies. Native saving and staging keep the 64 MiB budget.
+Track Loader package export has its own staging path. It accepts a track texture archive above the 64 MiB decoded budget when the archive satisfies the compatible loader's contract: at most 1 GiB, at most 8192 entries, at most 4096 pixels per side, non-overlapping tiles, a declared size that matches the file, and a mip chain inside each tile. The FSH image-block limit still applies. Native saving and staging keep the 64 MiB budget.
 
 To prepare registration for additional installations, pass the optional `registration_targets` array to MCP's `create_circuit` or `stage_track`. Each item contains `installation` and an optional `save_directory`. For OpenUnleashed, use the directory containing `GameData` and `FEData` and, to preserve existing records, the profile folder containing `nfs5.trk`. Omit the array on later staging calls to carry forward the registration in the open package.
 
@@ -268,9 +275,9 @@ $env:NFS5_SAVE_DIR = "<temporary-saves>"
 & "<OpenUnleashed.exe>" test_oval --opponents 2
 ```
 
-### Export an Enhanced package
+### Export a Track Loader package
 
-Open a generated circuit and choose **Track… → Export Enhanced package…**. The dialog prefills the display name from the track ID, a `1.0.0` version, an empty author, **Circuit** as the track type and a checked **Accelerated rendering** checkbox. Choose **Sprint** to register the package as a sprint, or clear **Accelerated rendering** to use native rendering for the package. The name accepts 1–19 printable ASCII characters without surrounding whitespace, the version up to 32 characters, and the author up to 64. The track ID is fixed by the circuit and is not derived from the display name, so renaming keeps the same package identity.
+Open a track from `CustomTracks` or a generated circuit and choose **Track… → Export track loader package…**. Installed packages use the resource names, optional resources and metadata from `manifest.json`. The archive includes pending edits and keeps the original bytes of unedited resources on tracks without editor route metadata. **Loader default** keeps the corresponding manifest field absent. For legacy staged circuits the dialog prefills the display name from the track ID, a `1.0.0` version, an empty author, **Circuit** as the track type and a checked **Accelerated rendering** checkbox. Choose **Sprint** to register the package as a sprint, or **Native** rendering to disable acceleration for the package. The name accepts 1–19 printable ASCII characters without surrounding whitespace, the version up to 32 characters, and the author up to 64. Changing the display name keeps the same track ID.
 
 The editor prepares a fresh snapshot before writing anything. Export validates the files the archive ships — geometry, textures, edges, environment, map, both start scenes, both racing lines, the optional sky group and the manifest — plus the built-in identity. Missing or invalid resources or invalid metadata keep the ZIP unpublished, and the message names the error codes, their counts and `validation/report.json`. A staged package whose racing lines are absent, such as one prepared before the archive shipped them, is reported as incomplete with `line_missing` instead of being exported. Route-relative staging findings are not part of this gate: the archive has no route metadata and publishes its racing lines as staged, so a package that races correctly in the game may legitimately disagree with the editor's route. Export also never ships the editor's registration overlay (`FEData`, locale, saved records). The export folder receives `<track-id>-enhanced-<unique>.zip`:
 
