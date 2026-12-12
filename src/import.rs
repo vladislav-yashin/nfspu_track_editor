@@ -179,15 +179,16 @@ impl Installation {
             .with_context(|| format!("Cannot open game installation {}", root.display()))?;
         let track_dir = GamePaths { root: root.clone() }.track_dir();
         let relative_dir = track_dir.strip_prefix(&root)?;
-        let mut files = BTreeMap::new();
+        let mut names = Vec::new();
         match fs::read_dir(&track_dir) {
             Ok(entries) => {
                 for entry in entries {
                     let entry = entry?;
-                    if let Ok(name) = entry.file_name().into_string()
-                        && entry.path().is_file()
-                    {
-                        files.insert(name.to_ascii_lowercase(), relative_dir.join(name));
+                    if !entry.metadata()?.is_file() {
+                        continue;
+                    }
+                    if let Ok(name) = entry.file_name().into_string() {
+                        names.push(name);
                     }
                 }
             }
@@ -197,6 +198,7 @@ impl Installation {
                     .with_context(|| format!("Cannot list tracks in {}", track_dir.display()));
             }
         }
+        let files = track_file_map(relative_dir, names);
         let mut tracks: Vec<_> = files
             .iter()
             .filter_map(|(name, camera_scene)| {
@@ -285,6 +287,28 @@ impl Installation {
     }
 }
 
+/// Folds files by ASCII-lowercased name. Names are ordered by that key and then
+/// by exact spelling so case-colliding entries on a case-sensitive directory
+/// resolve independently of the enumeration order.
+fn track_file_map(
+    relative_dir: &Path,
+    names: impl IntoIterator<Item = String>,
+) -> BTreeMap<String, PathBuf> {
+    let mut names: Vec<_> = names.into_iter().collect();
+    names.sort_by(|left, right| {
+        left.to_ascii_lowercase()
+            .cmp(&right.to_ascii_lowercase())
+            .then_with(|| left.cmp(right))
+    });
+    let mut files = BTreeMap::new();
+    for name in names {
+        files
+            .entry(name.to_ascii_lowercase())
+            .or_insert_with(|| relative_dir.join(name));
+    }
+    files
+}
+
 fn stock_display_names(root: &Path) -> HashMap<String, String> {
     let Ok(bytes) = fs::read(root.join(crate::circuit_registration::CATALOGUE)) else {
         return HashMap::new();
@@ -342,6 +366,10 @@ fn catalogue_token(
         hash_path(&mut hash, track.edg.as_deref());
         if let Some(package) = &track.package {
             hash_path(&mut hash, Some(&package.directory));
+            for (native, relative) in package.resources() {
+                hash_path(&mut hash, Some(native));
+                hash_path(&mut hash, Some(relative));
+            }
         }
     }
     CatalogueToken(format!("{hash:016x}"))
@@ -453,10 +481,34 @@ impl Track {
         } else {
             (Vec::new(), Scene::parse("")?)
         };
-        let track = files.load_assets(root)?;
-        let mut geometry = track
-            .build_geometry()
-            .with_context(|| format!("Cannot decode geometry from {geometry_name}"))?;
+        let (crp, crp_data, textures, mut geometry, materials) = if let Some(package) =
+            &files.package
+            && !policy.recover
+        {
+            let assets = package.load_assets_read_only(root)?;
+            (
+                assets.crp,
+                assets.crp_data,
+                assets.textures,
+                assets.geometry,
+                assets.materials,
+            )
+        } else {
+            let track = files.load_assets(root)?;
+            let geometry = track
+                .build_geometry()
+                .with_context(|| format!("Cannot decode geometry from {geometry_name}"))?;
+            let materials = track
+                .materials()
+                .with_context(|| format!("Cannot decode materials from {geometry_name}"))?;
+            (
+                track.crp,
+                track.crp_data,
+                track.textures,
+                geometry,
+                materials,
+            )
+        };
         ensure!(
             !geometry.world.is_empty(),
             "{geometry_name} contains no world geometry"
@@ -470,19 +522,13 @@ impl Track {
                         .any(|mesh| mesh.flags & crate::circuit::ROAD_DRAW_FLAGS != 0)
             });
         }
-        let images: HashMap<_, _> = track
-            .textures
+        let images: HashMap<_, _> = textures
             .iter()
             .enumerate()
             .map(|(index, image)| (image.name.as_str(), index))
             .collect();
-        let methods = track
-            .crp
-            .render_methods(&track.crp_data)
-            .unwrap_or_default();
-        let materials: Vec<_> = track
-            .materials()
-            .with_context(|| format!("Cannot decode materials from {geometry_name}"))?
+        let methods = crp.render_methods(&crp_data).unwrap_or_default();
+        let materials: Vec<_> = materials
             .iter()
             .map(|material| {
                 let blend = render_states(&methods, material)
@@ -492,7 +538,7 @@ impl Track {
             .collect();
         let fsh = fs::read(root.join(&files.fsh))
             .with_context(|| format!("Cannot read {}", files.fsh.display()))?;
-        let texture_catalog = TextureCatalog::new(fsh, &geometry, &materials, &track.textures)?;
+        let texture_catalog = TextureCatalog::new(fsh, &geometry, &materials, &textures)?;
         let object_scene = files
             .object_scene
             .as_ref()
@@ -508,10 +554,10 @@ impl Track {
             crate::objects::read_scn(source, &mut objects)
                 .with_context(|| format!("Cannot import {}", path.display()))?;
         }
-        crate::objects::read_crp(&track.crp, &track.crp_data, &geometry, &mut objects)
+        crate::objects::read_crp(&crp, &crp_data, &geometry, &mut objects)
             .context("Cannot import CRP articles")?;
         let assets = crate::objects::read_assets(&geometry);
-        let imported_tags = crate::crp_export::imported_asset_tags(&track.crp, &track.crp_data)?;
+        let imported_tags = crate::crp_export::imported_asset_tags(&crp, &crp_data)?;
         Ok(Self {
             root: root.to_owned(),
             files: files.clone(),
@@ -519,7 +565,7 @@ impl Track {
             scene,
             geometry,
             materials,
-            textures: track.textures,
+            textures,
             texture_catalog,
             object_scene,
             track_geometry,
@@ -582,6 +628,29 @@ mod tests {
         ] {
             fs::write(dir.join(resource(suffix)), []).unwrap();
         }
+    }
+
+    fn set_package_resource(root: &Path, id: &str, key: &str, file: &str) {
+        let dir = root.join("CustomTracks").join(id);
+        let manifest_path = dir.join("manifest.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["resources"][key] = serde_json::Value::String(file.to_owned());
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        if !dir.join(file).exists() {
+            fs::write(dir.join(file), []).unwrap();
+        }
+    }
+
+    fn directory_snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name().into_string().unwrap();
+                (name, fs::read(entry.path()).unwrap())
+            })
+            .collect()
     }
 
     fn stock_catalogue(root: &Path, records: &[(&str, &str)]) {
@@ -718,6 +787,55 @@ mod tests {
     }
 
     #[test]
+    fn catalogue_token_covers_the_complete_package_resource_mapping() {
+        let root = tempfile::tempdir().unwrap();
+        package_track(root.path(), "harbor", "Harbor Loop");
+        let first = Installation::discover(root.path())
+            .unwrap()
+            .catalogue()
+            .token
+            .clone();
+
+        set_package_resource(root.path(), "harbor", "map", "alternate.map");
+        let second = Installation::discover(root.path())
+            .unwrap()
+            .catalogue()
+            .token
+            .clone();
+        assert_ne!(first, second, "a map reference must change the token");
+
+        set_package_resource(root.path(), "harbor", "environment", "alternate.env");
+        let third = Installation::discover(root.path())
+            .unwrap()
+            .catalogue()
+            .token
+            .clone();
+        assert_ne!(
+            second, third,
+            "an environment reference must change the token"
+        );
+
+        let rediscovered = Installation::discover(root.path())
+            .unwrap()
+            .catalogue()
+            .token
+            .clone();
+        assert_eq!(third, rediscovered, "the same mapping must keep its token");
+    }
+
+    #[test]
+    fn case_colliding_track_files_resolve_deterministically() {
+        let names = ["Coastal.CRP".to_owned(), "coastal.crp".to_owned()];
+        let forward = track_file_map(Path::new("GameData/Track"), names.iter().cloned());
+        let backward = track_file_map(Path::new("GameData/Track"), names.iter().rev().cloned());
+        assert_eq!(forward, backward);
+        assert_eq!(
+            forward.get("coastal.crp").unwrap(),
+            &Path::new("GameData/Track").join("Coastal.CRP")
+        );
+    }
+
+    #[test]
     fn discovery_requires_an_installation_with_editable_tracks() {
         let root = tempfile::tempdir().unwrap();
         let error = match Installation::discover(root.path()) {
@@ -725,6 +843,28 @@ mod tests {
             Err(error) => error,
         };
         assert!(format!("{error:#}").contains("No editable tracks"));
+    }
+
+    #[test]
+    fn read_only_package_load_resolves_the_mapping_without_writing() {
+        let root = tempfile::tempdir().unwrap();
+        stock_track(root.path(), "Coastal");
+        package_track(root.path(), "harbor", "Harbor Loop");
+        set_package_resource(root.path(), "harbor", "geometry", "custom_geometry.crp");
+        let package_dir = root.path().join("CustomTracks/harbor");
+        let before = directory_snapshot(&package_dir);
+
+        let installation = Installation::discover(root.path()).unwrap();
+        let error = match installation.load_with("harbor", LoadPolicy::new(false)) {
+            Ok(_) => panic!("empty package resources cannot be decoded"),
+            Err(error) => error,
+        };
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("custom_geometry.crp"),
+            "read-only loading must resolve the declared file: {message}"
+        );
+        assert_eq!(directory_snapshot(&package_dir), before);
     }
 
     #[test]

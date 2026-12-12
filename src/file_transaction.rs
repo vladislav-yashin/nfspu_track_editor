@@ -248,7 +248,7 @@ pub fn pending_recovery(track_dir: &Path) -> Result<Option<RecoveryPending>> {
             continue;
         }
         let journal = entry.path().join(JOURNAL_NAME);
-        if journal.is_file() {
+        if inspect_journal(&journal)? {
             journals.push(journal);
         }
     }
@@ -257,6 +257,16 @@ pub fn pending_recovery(track_dir: &Path) -> Result<Option<RecoveryPending>> {
         .into_iter()
         .next()
         .map(|journal| RecoveryPending { journal }))
+}
+
+/// A missing journal is absent; any other inspection failure must surface so the
+/// probe cannot silently treat an unreadable journal as a safe state.
+fn inspect_journal(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("Cannot inspect {}", path.display())),
+    }
 }
 
 pub fn recover(installation: &Path, track_dir: &Path) -> Result<bool> {
@@ -482,5 +492,11 @@ mod tests {
         fs::create_dir_all(&staging).unwrap();
         assert!(pending_recovery(&track).unwrap().is_none());
         assert!(staging.exists());
+    }
+
+    #[test]
+    fn probing_surfaces_inspection_errors_instead_of_treating_them_as_absence() {
+        let error = inspect_journal(Path::new("unreadable\0journal.json")).unwrap_err();
+        assert!(format!("{error:#}").contains("Cannot inspect"), "{error:#}");
     }
 }
