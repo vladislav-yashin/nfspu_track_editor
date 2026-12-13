@@ -3,10 +3,8 @@
 //! A CRP primitive descriptor names its vertex stream by the slot its material's
 //! render method owns for it: an index into the method's key table, the sorted,
 //! de-duplicated op keys of its `RMth` record (what [`RenderMethod::resolve`]
-//! reads back). The bindings are data-driven: every method's kind-to-slot
-//! mapping comes from the native primitives that already use that method in the
-//! same CRP, so a new primitive can be written with the slots its material
-//! actually drives.
+//! reads back). Prefer direct evidence. A declared but unused cutout can
+//! instead inherit unique semantic keys, never slot numbers, from this CRP.
 
 use anyhow::{Context, Result, anyhow};
 use nfs_formats::crp::{
@@ -66,19 +64,21 @@ pub(crate) struct StreamBindings {
 
 impl StreamBindings {
     /// Derives every render method's binding from the native primitives of
-    /// `crp`. A method without consistent in-range native evidence, or without
-    /// both a VT and a UV binding, has no usable binding and is reported by
-    /// [`Self::slots`]. Generated road articles may only confirm `Opaque`: a
+    /// `crp`. Never repair conflicting or partial native evidence. Generated
+    /// road articles may only confirm `Opaque`: a
     /// circuit stored without native scenery would otherwise have no evidence
     /// at all for its own road material.
     pub(crate) fn resolve(crp: &Crp, source: &[u8]) -> Result<Self> {
         let mut methods = Vec::new();
+        let mut duplicate = BTreeSet::new();
         for method in crp.render_methods(source)? {
             if !methods
                 .iter()
                 .any(|known: &RenderMethod| known.name == method.name)
             {
                 methods.push(method);
+            } else {
+                duplicate.insert(method.name);
             }
         }
         let materials = crp.materials(source)?;
@@ -124,6 +124,7 @@ impl StreamBindings {
                 let Some(observed) = evidence.get_mut(material.render_method.as_str()) else {
                     continue;
                 };
+                observed.used = true;
                 for stream in &record.streams {
                     if stream.slot != NO_SLOT && STREAM_KINDS.contains(&stream.kind) {
                         observed.observe(stream.kind, stream.slot, article, primitive);
@@ -166,7 +167,7 @@ impl StreamBindings {
                 .filter(|kind| !native.slots.contains_key(kind))
                 .map(stream_kind_name)
                 .collect::<Vec<_>>();
-            if native.slots.is_empty() {
+            if !native.used {
                 bindings
                     .unusable
                     .insert(method.name.clone(), NO_NATIVE_EVIDENCE.to_owned());
@@ -195,7 +196,73 @@ impl StreamBindings {
                 },
             );
         }
+        // A newly generated circuit often has only road primitives. A
+        // cutout's first use must not rely on an imported article's slots
+        // (possibly from an old exporter) or on another inferred method.
+        let mut proved = BTreeMap::<u16, BTreeSet<u32>>::new();
+        for slots in bindings.methods.values() {
+            if !duplicate.contains(&slots.method.name) {
+                for (&kind, &slot) in &slots.slots {
+                    proved
+                        .entry(kind)
+                        .or_default()
+                        .insert(slots.keys[slot as usize]);
+                }
+            }
+        }
+        for method in methods {
+            if matches!(
+                method.name.as_str(),
+                "FullAmbient" | "Normal" | "NormMatState"
+            ) && !duplicate.contains(&method.name)
+                && bindings
+                    .unusable
+                    .get(&method.name)
+                    .is_some_and(|s| s == NO_NATIVE_EVIDENCE)
+                && let Some(slots) = bindings.infer_unused(&proved, &method)
+            {
+                bindings.unusable.remove(&method.name);
+                bindings.methods.insert(method.name.clone(), slots);
+            }
+        }
         Ok(bindings)
+    }
+
+    fn infer_unused(
+        &self,
+        proved: &BTreeMap<u16, BTreeSet<u32>>,
+        method: &RenderMethod,
+    ) -> Option<StreamSlots> {
+        let keys = key_table(method);
+        let mut slots = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        for kind in STREAM_KINDS {
+            let Some(values) = self.keys.get(&kind) else {
+                if matches!(kind, stream_kind::VT | stream_kind::UV) {
+                    return None;
+                }
+                continue;
+            };
+            if values.len() != 1 || proved.get(&kind) != Some(values) {
+                return None;
+            }
+            let key = *values.first()?;
+            if !seen.insert(key) {
+                return None;
+            }
+            match keys.binary_search(&key) {
+                Ok(slot) => {
+                    slots.insert(kind, u32::try_from(slot).ok()?);
+                }
+                Err(_) if matches!(kind, stream_kind::VT | stream_kind::UV) => return None,
+                Err(_) => {}
+            }
+        }
+        Some(StreamSlots {
+            method: method.clone(),
+            keys,
+            slots,
+        })
     }
 
     /// The resolved binding of `method`, or a diagnostic naming the method and
@@ -551,6 +618,7 @@ struct NativeSlot {
 
 #[derive(Default)]
 struct MethodEvidence {
+    used: bool,
     slots: BTreeMap<u16, NativeSlot>,
     problem: Option<String>,
 }
@@ -1067,6 +1135,47 @@ mod tests {
             "{error}"
         );
         assert!(!error.contains("bind no"), "{error}");
+    }
+
+    #[test]
+    fn unused_cutouts_require_unique_verified_keys_and_never_repair_partial_draws() {
+        let scene = |keys: &[u32], extra: Vec<NewPart>| {
+            circuit(
+                vec![
+                    method("Opaque", &OPAQUE_OPS),
+                    method("FullAmbient", &plain_ops(keys)),
+                    method("Other", &OPAQUE_OPS),
+                ],
+                vec![
+                    material(0, "Opaque", 0),
+                    material(1, "FullAmbient", 0),
+                    material(2, "Other", 0),
+                ],
+                vec![vec![native_primitive(0, &OPAQUE_STREAMS)], extra],
+            )
+        };
+        let valid = bindings(&scene(&FULL_AMBIENT_KEYS, vec![]));
+        let cutout = valid.slots("FullAmbient").unwrap();
+        assert_eq!(cutout.slot(stream_kind::UV), Some(8));
+        assert_eq!(cutout.slot(stream_kind::VT), Some(9));
+        assert_eq!(cutout.slot(stream_kind::DF), None);
+        for bytes in [
+            scene(&FULL_AMBIENT_KEYS[..9], vec![]),
+            scene(&FULL_AMBIENT_KEYS, vec![native_primitive(1, &[])]),
+            scene(
+                &FULL_AMBIENT_KEYS,
+                vec![native_primitive(1, &[(stream_kind::VT, 9)])],
+            ),
+            scene(
+                &FULL_AMBIENT_KEYS,
+                vec![native_primitive(
+                    2,
+                    &[(stream_kind::UV, 7), (stream_kind::VT, 11)],
+                )],
+            ),
+        ] {
+            assert!(bindings(&bytes).slots("FullAmbient").is_err());
+        }
     }
 
     #[test]

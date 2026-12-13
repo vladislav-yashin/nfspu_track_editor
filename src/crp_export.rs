@@ -510,13 +510,16 @@ fn static_runs(
     write_u32(&mut base, 68, 0);
     transform_bounds(&mut base, transform)?;
     let mut draws = Vec::new();
-    for primitive in primitives {
+    for (index, primitive) in primitives.iter().enumerate() {
+        let streams = bindings.resolve(primitive, index)?;
         ensure!(
             primitive.prim_type == prim_type::LIST
                 && !primitive.vertex_indices.is_empty()
                 && primitive.vertex_indices.len().is_multiple_of(3)
                 && primitive.vertex_indices.len() == primitive.uv_indices.len()
-                && primitive.vertex_indices.len() == primitive.colors.len(),
+                && (primitive.vertex_indices.len() == primitive.colors.len()
+                    || (primitive.colors.is_empty()
+                        && streams.stream_slot(stream_kind::DF)?.is_none())),
             "Circuit model {asset_name:?} has unsupported triangle streams"
         );
         for start in (0..primitive.vertex_indices.len()).step_by(CORNERS_PER_DRAW) {
@@ -557,7 +560,11 @@ fn static_runs(
                 positions,
                 uvs,
                 normals: Vec::new(),
-                colors: primitive.colors[start..end].to_vec(),
+                colors: if primitive.colors.is_empty() {
+                    Vec::new()
+                } else {
+                    primitive.colors[start..end].to_vec()
+                },
                 vertex_indices: indices.clone(),
                 uv_indices: indices,
                 vt_first: 0,
@@ -2022,6 +2029,41 @@ mod tests {
             .article_geometry(output, &articles[existing_articles])
             .unwrap();
         (crp, articles, materials, geometry)
+    }
+
+    #[test]
+    fn first_cutout_on_an_opaque_only_track_bakes_without_a_diffuse_stream() {
+        let source = fixtures::circuit(
+            vec![
+                fixtures::method("Opaque", &fixtures::OPAQUE_OPS),
+                cutout_method("FullAmbient", &fixtures::FULL_AMBIENT_KEYS, 0),
+            ],
+            vec![
+                fixtures::material(0, "Opaque", 0),
+                fixtures::textured_material(1, "FullAmbient", 0, b"cutx"),
+            ],
+            vec![vec![fixtures::native_primitive(
+                0,
+                &fixtures::OPAQUE_STREAMS,
+            )]],
+        );
+        let output = append_assets(&source, &[masked_asset()]).unwrap();
+        let (crp, articles, _, geometry) = staged_asset(&output, 1);
+        let bindings = SourceBindings::resolve(&crp, &output).unwrap();
+        let mut runs = Vec::new();
+        static_runs(
+            crp.entry_data(&output, articles[1].level(tags::BASE).unwrap())
+                .unwrap(),
+            "Circuit model mask",
+            &geometry.primitives,
+            Mat4::IDENTITY,
+            &bindings.table(),
+            &mut runs,
+        )
+        .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].1.iter().all(|draw| draw.colors.is_empty()));
+        assert!(runs[0].0.iter().all(|part| part.tag[2..] != *b"fd"));
     }
 
     #[test]
