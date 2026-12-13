@@ -56,6 +56,7 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -1045,28 +1046,104 @@ impl EditMeshOperationRequest {
 /// One typed surface operation in an `assign_texture` request.
 ///
 /// A polygon target names its inspected mesh and polygon explicitly, so a
-/// stale address cannot silently retarget a different triangle.
-#[derive(Clone, Copy, Deserialize, rmcp::schemars::JsonSchema)]
-#[schemars(crate = "rmcp::schemars")]
+/// stale address cannot silently retarget a different triangle. A serde tag
+/// enum silently ignores fields that belong to the other variant, so the
+/// leftover fields and missing polygon addresses are kept for the handler to
+/// reject before any document work.
+#[derive(Clone, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum AssignTextureTargetRequest {
-    /// Every triangle of the placement.
-    Placement,
-    /// One triangle from an `edit_mesh` inspect page at `expected_revision`.
-    Polygon { mesh_id: usize, polygon_id: usize },
+    Placement {
+        #[serde(flatten)]
+        extra: BTreeMap<String, serde_json::Value>,
+    },
+    Polygon {
+        #[serde(default)]
+        mesh_id: Option<usize>,
+        #[serde(default)]
+        polygon_id: Option<usize>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, serde_json::Value>,
+    },
+}
+
+/// Advertises the two accepted target shapes.
+///
+/// The runtime shape check lives in `AssignTextureTargetRequest::target`,
+/// because internally tagged serde enums ignore fields that belong to another
+/// variant before the handler can inspect them.
+impl rmcp::schemars::JsonSchema for AssignTextureTargetRequest {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "AssignTextureTargetRequest".into()
+    }
+
+    fn json_schema(generator: &mut rmcp::schemars::SchemaGenerator) -> rmcp::schemars::Schema {
+        use rmcp::schemars::json_schema;
+
+        let mesh_id = generator.subschema_for::<usize>();
+        let polygon_id = generator.subschema_for::<usize>();
+        json_schema!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "description": "Every triangle of the placement.",
+                    "properties": {
+                        "kind": {"const": "placement", "type": "string"}
+                    },
+                    "required": ["kind"]
+                },
+                {
+                    "type": "object",
+                    "description": "One triangle from an `edit_mesh` inspect page at `expected_revision`.",
+                    "properties": {
+                        "kind": {"const": "polygon", "type": "string"},
+                        "mesh_id": mesh_id,
+                        "polygon_id": polygon_id
+                    },
+                    "required": ["kind", "mesh_id", "polygon_id"]
+                }
+            ]
+        })
+    }
 }
 
 impl AssignTextureTargetRequest {
-    fn target(self) -> SurfaceTarget {
+    fn target(&self) -> Result<SurfaceTarget> {
+        let extra = match self {
+            Self::Placement { extra } => extra,
+            Self::Polygon { extra, .. } => extra,
+        };
+        if !extra.is_empty() {
+            let fields = extra.keys().cloned().collect::<Vec<_>>().join(", ");
+            let kind = match self {
+                Self::Placement { .. } => "placement",
+                Self::Polygon { .. } => "polygon",
+            };
+            return Err(mesh_request_error(
+                "invalid_request",
+                format!(
+                    "A {kind} target does not accept {fields}; use one target shape per request"
+                ),
+            ));
+        }
         match self {
-            Self::Placement => SurfaceTarget::Placement,
+            Self::Placement { .. } => Ok(SurfaceTarget::Placement),
             Self::Polygon {
                 mesh_id,
                 polygon_id,
-            } => SurfaceTarget::Polygon {
-                mesh_id,
-                polygon_id,
-            },
+                ..
+            } => {
+                let (Some(mesh_id), Some(polygon_id)) = (*mesh_id, *polygon_id) else {
+                    return Err(mesh_request_error(
+                        "invalid_request",
+                        "A polygon target requires mesh_id and polygon_id",
+                    ));
+                };
+                Ok(SurfaceTarget::Polygon {
+                    mesh_id,
+                    polygon_id,
+                })
+            }
         }
     }
 }
@@ -1120,7 +1197,8 @@ struct EditUvRequest {
 }
 
 /// A request-shape failure kept separate from mesh address and edit failures so
-/// it can be returned with its own structured code.
+/// it can be returned with its own structured code. Surface targets share this
+/// type so both tool families map shape errors identically.
 #[derive(Debug)]
 struct MeshRequestError {
     code: &'static str,
@@ -2121,6 +2199,12 @@ fn surface_error(error: anyhow::Error, fallback: &'static str) -> CallToolResult
         return CallToolResult::structured_error(json!({
             "code": "conflict",
             "message": format!("{error:#}"),
+        }));
+    }
+    if let Some(request) = error.downcast_ref::<MeshRequestError>() {
+        return CallToolResult::structured_error(json!({
+            "code": request.code,
+            "message": request.message,
         }));
     }
     if let Some(surface) = error.downcast_ref::<SurfaceError>() {
@@ -3201,7 +3285,7 @@ impl EditorTools {
             let assignment = SurfaceEditDocument::assign_texture(
                 document,
                 request.object_id,
-                request.target.target(),
+                request.target.target()?,
                 &request.texture_name,
             )?;
             let mut payload = serde_json::to_value(&assignment)
@@ -11051,6 +11135,63 @@ mod tests {
         assert_eq!(error["polygon_id"], 9);
         assert_eq!(snapshot(), original);
 
+        // The advertised target oneOf is enforced before the document work.
+        // A placement target must not carry polygon addressing, and a polygon
+        // target must not carry placement-only extras or omit its address.
+        let placement_with_polygon = tool(
+            17,
+            "assign_texture",
+            assignment(
+                0,
+                "othr",
+                json!({"kind": "placement", "mesh_id": 9, "polygon_id": 5}),
+            ),
+        );
+        let error = assert_error(&placement_with_polygon, "invalid_request");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("mesh_id"), "{error:#}");
+        assert!(message.contains("polygon_id"), "{error:#}");
+        assert_eq!(snapshot(), original);
+
+        let polygon_with_extra = tool(
+            18,
+            "assign_texture",
+            assignment(
+                0,
+                "othr",
+                json!({
+                    "kind": "polygon",
+                    "mesh_id": 0,
+                    "polygon_id": 0,
+                    "object_id": 0,
+                }),
+            ),
+        );
+        let error = assert_error(&polygon_with_extra, "invalid_request");
+        assert!(
+            error["message"].as_str().unwrap().contains("object_id"),
+            "{error:#}"
+        );
+        assert_eq!(snapshot(), original);
+
+        let polygon_without_mesh = tool(
+            19,
+            "assign_texture",
+            assignment(0, "othr", json!({"kind": "polygon", "polygon_id": 0})),
+        );
+        let error = assert_error(&polygon_without_mesh, "invalid_request");
+        assert!(error["message"].as_str().unwrap().contains("mesh_id"));
+        assert_eq!(snapshot(), original);
+
+        let polygon_without_polygon = tool(
+            20,
+            "assign_texture",
+            assignment(0, "othr", json!({"kind": "polygon", "mesh_id": 0})),
+        );
+        let error = assert_error(&polygon_without_polygon, "invalid_request");
+        assert!(error["message"].as_str().unwrap().contains("polygon_id"));
+        assert_eq!(snapshot(), original);
+
         let wrong_uv_mesh = tool(
             7,
             "edit_uv",
@@ -11176,7 +11317,8 @@ mod tests {
                 "expected_revision": 1,
                 "object_id": 99,
                 "texture_name": "zzzz",
-                "target": {"kind": "placement"},
+                // A conflicting context wins over this target-shape failure.
+                "target": {"kind": "placement", "mesh_id": 9, "polygon_id": 5},
             }),
         );
         assert_error(&stale_document, "conflict");

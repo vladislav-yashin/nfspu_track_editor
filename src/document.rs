@@ -5887,6 +5887,589 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn surface_edit_stages_and_reopens_only_the_retargeted_textured_placement() {
+        use crate::import::{Installation, SurfaceMaterial, Track};
+
+        fn load_document(track: Track) -> Document {
+            let mut document =
+                Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+            document.load_objects(track.objects, track.object_scene, track.track_geometry);
+            document.load_assets(track.assets);
+            document.load_textures(track.texture_catalog);
+            document.edges = track.edges;
+            document
+        }
+
+        /// The textured library article behind one world ground article, so the
+        /// synthetic track survives `Installation::load`.
+        fn surface_track_geometry() -> Vec<u8> {
+            use crate::crp_export::{NewPart, copy_parts, primitive_parts, write_circuit};
+            use nfs_formats::crp::{Primitive, prim_type, tags};
+
+            let surface_bytes = surface_geometry(b"base");
+            let surface_crp = Crp::parse(&surface_bytes).unwrap();
+            let surface_articles = surface_crp.articles(&surface_bytes).unwrap();
+            let surface_parts =
+                copy_parts(&surface_crp, &surface_bytes, &surface_articles[0].parts).unwrap();
+            let materials = surface_crp
+                .material_entries
+                .iter()
+                .map(|entry| NewPart::copy(&surface_crp, &surface_bytes, entry).unwrap())
+                .collect();
+            let ground = Primitive {
+                lod: 0,
+                prim_type: prim_type::LIST,
+                flags: 0,
+                material: 0,
+                key_hi: 0,
+                sphere: [0.0; 4],
+                positions: vec![
+                    [-10.0, 0.0, -10.0],
+                    [10.0, 0.0, -10.0],
+                    [10.0, 0.0, 10.0],
+                    [-10.0, 0.0, 10.0],
+                ],
+                normals: Vec::new(),
+                uvs: Vec::new(),
+                colors: Vec::new(),
+                vertex_indices: vec![0, 1, 2, 0, 2, 3],
+                uv_indices: vec![0, 1, 2, 0, 2, 3],
+                vt_first: 0,
+            };
+            let mut base = vec![0; 112];
+            base[68..72].copy_from_slice(b"WRLD");
+            let mut world = vec![
+                NewPart::level(tags::BASE, base),
+                NewPart::level(tags::NAME, b"Ground\0".to_vec()),
+            ];
+            world.extend(primitive_parts(&[ground]).unwrap());
+            write_circuit(vec![world, surface_parts], materials).unwrap()
+        }
+
+        const WORLD_TAG: u32 = u32::from_le_bytes(*b"WRLD");
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let restaging = tempfile::tempdir().unwrap();
+        let isolated = tempfile::tempdir().unwrap();
+        let scene_path = PathBuf::from("GameData/Track/Coastal_FStart.scn");
+        let geometry_path = PathBuf::from("GameData/Track/Coastal.crp");
+        let fsh_path = PathBuf::from("GameData/Track/Coastal.FSH");
+        let untouched = [
+            fsh_path.clone(),
+            PathBuf::from("GameData/Track/Coastal.env"),
+            PathBuf::from("GameData/Track/Coastal.map"),
+            PathBuf::from("GameData/Track/Coastal_Cameras.scn"),
+        ];
+        let corner = [[0.0, 1.0], [1.5, 0.25], [1.0, 1.0]];
+
+        let fixture = surface_fixture(source.path());
+        let source_scene = fixture.object_scene.clone().unwrap();
+        let source_geometry = surface_track_geometry();
+        write_track_resources(
+            &fixture,
+            &source_geometry,
+            std::str::from_utf8(&source_scene).unwrap(),
+        );
+        drop(fixture);
+        let source_hashes = tree_fingerprint(source.path());
+        let source_contents = tree_contents(source.path());
+        assert_eq!(source_contents[&scene_path], source_scene);
+        assert_eq!(source_contents[&geometry_path], source_geometry);
+
+        macro_rules! source_unchanged {
+            ($operation:expr) => {{
+                assert_eq!(
+                    tree_fingerprint(source.path()),
+                    source_hashes,
+                    "before {}",
+                    stringify!($operation)
+                );
+                let result = $operation;
+                assert_eq!(
+                    tree_fingerprint(source.path()),
+                    source_hashes,
+                    "after {}",
+                    stringify!($operation)
+                );
+                assert_eq!(
+                    tree_contents(source.path()),
+                    source_contents,
+                    "after {}",
+                    stringify!($operation)
+                );
+                result
+            }};
+        }
+
+        // Open the written source installation rather than reusing the
+        // fixture's in-memory state, so every later byte comparison starts
+        // from the files that must stay untouched.
+        let installation =
+            source_unchanged!(Installation::discover(source.path()).expect("discover source"));
+        let track = source_unchanged!(installation.load("coastal").expect("load source"));
+        assert_eq!(track.materials.len(), 1, "one source material row");
+        let mut document = load_document(track);
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.scene_objects().count(), 2);
+        let target_before = document.inspect_mesh(0).unwrap();
+        let sibling_before = document.inspect_mesh(1).unwrap();
+        let fsh_before = document.texture_bytes(false).unwrap();
+        assert_eq!(fsh_before, source_contents[&fsh_path]);
+        let preview_before = document.texture_preview("othr").unwrap().rgba.to_vec();
+        let scene_before = document.scene_bytes().unwrap();
+        let geometry_before = document.gameplay_geometry_bytes().unwrap();
+        let articles_before = library_payloads(&geometry_before);
+        let materials_before = material_payloads(&geometry_before);
+        let flags_before = material_flags(&geometry_before);
+        assert_eq!(articles_before.len(), 2);
+        assert_eq!(article_tags(&geometry_before), [WORLD_TAG, SURFACE_TAG]);
+        assert_eq!(materials_before.len(), 1);
+        let target_textures_before = texture_names(&document, 0);
+        let sibling_textures_before = texture_names(&document, 1);
+        assert_eq!(target_textures_before, sibling_textures_before);
+
+        // A whole-placement assignment copies the source material record with
+        // only the texture reference changed and retargets one SCN record.
+        let assignment = source_unchanged!(
+            document
+                .assign_texture(0, SurfaceTarget::Placement, "othr")
+                .unwrap()
+        );
+        assert!(assignment.changed);
+        assert_eq!(assignment.changed_faces, 2);
+        assert_eq!(assignment.material_copies.len(), 1);
+        let tag = assignment.asset.as_ref().unwrap().tag;
+        assert_ne!(tag, SURFACE_TAG);
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        assert_eq!(
+            document.object(1).unwrap().source,
+            MeshKey::Scn(SURFACE_TAG)
+        );
+        assert_eq!(document.revision(), 1);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert!(document.has_unsaved_changes());
+        assert_eq!(texture_names(&document, 0), ["othr"]);
+        assert_eq!(texture_names(&document, 1), sibling_textures_before);
+        assert_eq!(document.texture_bytes(false).unwrap(), fsh_before);
+        assert_eq!(
+            document.texture_preview("othr").unwrap().rgba,
+            preview_before
+        );
+        assert!(document.replacements().is_empty());
+        assert_same_surface(&document.inspect_mesh(1).unwrap(), &sibling_before);
+        let assignment_geometry = document.gameplay_geometry_bytes().unwrap();
+        let assignment_articles = library_payloads(&assignment_geometry);
+        assert_eq!(assignment_articles.len(), articles_before.len() + 1);
+        assert_eq!(
+            &assignment_articles[..articles_before.len()],
+            &articles_before[..]
+        );
+        let assignment_materials = material_payloads(&assignment_geometry);
+        assert_eq!(assignment_materials.len(), materials_before.len() + 1);
+        assert_eq!(
+            &assignment_materials[..materials_before.len()],
+            &materials_before[..]
+        );
+        assert_eq!(
+            &assignment_materials[materials_before.len()][40..44],
+            b"othr"
+        );
+
+        // One isolated corner change separates a shared UV index. The private
+        // tag is reused as a new immutable version and no material row moves.
+        let uv = source_unchanged!(
+            document
+                .edit_uv(
+                    0,
+                    0,
+                    &[UvEdit {
+                        polygon_id: 1,
+                        corner: 1,
+                        uv: [1.5, 0.25],
+                    }],
+                )
+                .unwrap()
+        );
+        assert!(uv.changed);
+        assert_eq!(uv.changed_corners, 1);
+        assert_eq!(uv.asset.as_ref().unwrap().tag, tag);
+        assert_eq!(document.revision(), 2);
+        assert_eq!(document.history_lengths(), (2, 0));
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        assert_eq!(
+            document.object(1).unwrap().source,
+            MeshKey::Scn(SURFACE_TAG)
+        );
+        let mesh = &document.inspect_mesh(0).unwrap().meshes[0];
+        assert_eq!(mesh.polygons[1].uvs.unwrap(), corner);
+        assert_eq!(
+            mesh.polygons[0].uvs,
+            target_before.meshes[0].polygons[0].uvs
+        );
+        assert_eq!(document.texture_bytes(false).unwrap(), fsh_before);
+        assert_same_surface(&document.inspect_mesh(1).unwrap(), &sibling_before);
+
+        let edited_scene = source_unchanged!(document.scene_bytes().unwrap());
+        let edited_geometry = source_unchanged!(document.gameplay_geometry_bytes().unwrap());
+        let edited_text = std::str::from_utf8(&edited_scene).unwrap();
+        let parsed = Scene::parse(edited_text).unwrap();
+        assert_eq!(Scene::param_u32(&parsed.elements[0], 0, 1), Some(tag));
+        assert_eq!(
+            Scene::param_u32(&parsed.elements[1], 0, 1),
+            Some(SURFACE_TAG)
+        );
+        let source_text = std::str::from_utf8(&source_scene).unwrap();
+        let sibling_record =
+            &source_text[source_text.match_indices("GEOM_ELEMENT").nth(1).unwrap().0..];
+        assert!(
+            edited_text.contains(sibling_record),
+            "the sibling SCN record must keep its exact source bytes"
+        );
+        assert_eq!(
+            article_tags(&edited_geometry),
+            [WORLD_TAG, SURFACE_TAG, tag]
+        );
+        let edited_articles = library_payloads(&edited_geometry);
+        assert_eq!(edited_articles.len(), articles_before.len() + 1);
+        assert_eq!(
+            &edited_articles[..articles_before.len()],
+            &articles_before[..]
+        );
+        assert_ne!(edited_articles[articles_before.len()], articles_before[1]);
+        let edited_materials = material_payloads(&edited_geometry);
+        assert_eq!(edited_materials.len(), materials_before.len() + 1);
+        assert_eq!(
+            &edited_materials[..materials_before.len()],
+            &materials_before[..]
+        );
+        let copied = &edited_materials[materials_before.len()];
+        assert_eq!(&copied[..40], &materials_before[0][..40]);
+        assert_eq!(&copied[40..44], b"othr");
+        assert_eq!(&copied[44..], &materials_before[0][44..]);
+        let flags_after = material_flags(&edited_geometry);
+        assert_eq!(flags_after.len(), 2);
+        assert_eq!(flags_after[0], flags_before[0]);
+        assert_eq!(
+            flags_after[1], flags_before[0],
+            "the copied material keeps every source render flag"
+        );
+        let edited_target = decoded_object(&document, &edited_geometry, 0);
+        assert_eq!(edited_target.meshes[0].polygons[1].uvs.unwrap(), corner);
+        assert!(
+            edited_target.meshes[0]
+                .materials
+                .values()
+                .all(|name| name.as_deref() == Some("othr"))
+        );
+        let edited_sibling = decoded_object(&document, &edited_geometry, 1);
+        assert_same_surface(&edited_sibling, &sibling_before);
+
+        // A pending camera change plus the pending surface edit makes the
+        // composed save gate reject the whole save instead of writing that
+        // camera around the pending scene and geometry.
+        source_unchanged!(document.select(0));
+        source_unchanged!(document.move_selected([25.0, 4.0, 5.0]).unwrap());
+        assert_eq!(document.revision(), 3);
+        let report = source_unchanged!(document.save_changes());
+        assert!(report.saved.is_empty());
+        assert_eq!(report.failed, ["Pending mesh edits require Stage track"]);
+        assert_eq!(document.revision(), 3);
+        assert_eq!(document.history_lengths(), (3, 0));
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.camera_positions().next(), Some([25.0, 4.0, 5.0]));
+        assert_eq!(document.scene_bytes().unwrap(), edited_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), edited_geometry);
+
+        let staged = source_unchanged!(document.stage_track(staging.path()).unwrap());
+        assert!(document.has_unsaved_changes(), "staging must stay pending");
+        assert_eq!(document.revision(), 3);
+        assert_eq!(document.history_lengths(), (3, 0));
+        assert_eq!(document.camera_positions().next(), Some([25.0, 4.0, 5.0]));
+        let staged_contents = tree_contents(&staged);
+        assert_eq!(staged_contents[&scene_path], edited_scene);
+        assert_eq!(staged_contents[&geometry_path], edited_geometry);
+        assert_eq!(staged_contents[&fsh_path], source_contents[&fsh_path]);
+        let staged_scene =
+            Scene::parse(std::str::from_utf8(&staged_contents[&scene_path]).unwrap()).unwrap();
+        assert_eq!(Scene::param_u32(&staged_scene.elements[0], 0, 1), Some(tag));
+        assert_eq!(
+            Scene::param_u32(&staged_scene.elements[1], 0, 1),
+            Some(SURFACE_TAG)
+        );
+        assert!(
+            std::str::from_utf8(&staged_contents[&scene_path])
+                .unwrap()
+                .contains(sibling_record)
+        );
+        assert_eq!(
+            article_tags(&staged_contents[&geometry_path]),
+            [WORLD_TAG, SURFACE_TAG, tag]
+        );
+        let staged_materials = material_payloads(&staged_contents[&geometry_path]);
+        assert_eq!(staged_materials.len(), materials_before.len() + 1);
+        assert_eq!(
+            &staged_materials[..materials_before.len()],
+            &materials_before[..]
+        );
+        assert_eq!(&staged_materials[materials_before.len()][40..44], b"othr");
+        let staged_target = decoded_object(&document, &staged_contents[&geometry_path], 0);
+        assert_eq!(staged_target.meshes[0].polygons[1].uvs.unwrap(), corner);
+        assert!(
+            staged_target.meshes[0]
+                .materials
+                .values()
+                .all(|name| name.as_deref() == Some("othr"))
+        );
+        let staged_sibling = decoded_object(&document, &staged_contents[&geometry_path], 1);
+        assert_same_surface(&staged_sibling, &sibling_before);
+
+        // The source UV stream had one index shared by polygon 1 corner 2 and
+        // corner 3. The staged private article keeps every other index and
+        // appends exactly one entry for the changed corner.
+        let source_crp = Crp::parse(&geometry_before).unwrap();
+        let source_articles = source_crp.articles(&geometry_before).unwrap();
+        let source_geometry_decoded = source_crp
+            .article_geometry(&geometry_before, &source_articles[1])
+            .unwrap();
+        assert_eq!(source_geometry_decoded.primitives[0].uvs.len(), 4);
+        assert_eq!(
+            source_geometry_decoded.primitives[0].uv_indices,
+            [0, 1, 2, 2, 3, 3]
+        );
+        let staged_crp = Crp::parse(&staged_contents[&geometry_path]).unwrap();
+        let staged_articles = staged_crp
+            .articles(&staged_contents[&geometry_path])
+            .unwrap();
+        let private_geometry = staged_crp
+            .article_geometry(
+                &staged_contents[&geometry_path],
+                staged_articles.last().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(private_geometry.primitives.len(), 1);
+        let private_primitive = &private_geometry.primitives[0];
+        assert_eq!(private_primitive.uvs.len(), 5);
+        let changed_index = private_primitive.uv_indices[4];
+        let shared_index = private_primitive.uv_indices[5];
+        assert_eq!(
+            private_primitive.uvs[usize::from(changed_index)],
+            [1.5, 0.25]
+        );
+        assert_eq!(private_primitive.uvs[usize::from(shared_index)], [1.0, 1.0]);
+        assert_ne!(
+            changed_index, shared_index,
+            "the edited corner must not reuse its shared index"
+        );
+
+        // Overlay the actual staged resources on a separate synthetic copy,
+        // retaining the stock discovery files that Stage track does not emit.
+        with_unchanged_sources(&[source.path()], || {
+            for (path, bytes) in &source_contents {
+                write_resource(isolated.path(), path, bytes);
+            }
+            for (path, bytes) in &staged_contents {
+                write_resource(isolated.path(), path, bytes);
+            }
+        });
+        let isolated_hashes = tree_fingerprint(isolated.path());
+        let isolated_contents = tree_contents(isolated.path());
+        for path in &untouched {
+            assert_eq!(isolated_hashes[path], source_hashes[path], "{path:?}");
+            assert_eq!(isolated_contents[path], source_contents[path], "{path:?}");
+        }
+        let reopened_track = source_unchanged!(
+            Installation::discover(isolated.path())
+                .expect("discover staged copy")
+                .load("coastal")
+                .expect("load staged copy")
+        );
+        let mut library_tags: Vec<u32> = reopened_track
+            .geometry
+            .library
+            .iter()
+            .map(|asset| asset.tag)
+            .collect();
+        library_tags.sort_unstable();
+        let mut expected_tags = vec![SURFACE_TAG, tag];
+        expected_tags.sort_unstable();
+        assert_eq!(library_tags, expected_tags);
+        assert_eq!(reopened_track.materials.len(), 2);
+        let textured: Vec<_> = reopened_track
+            .materials
+            .iter()
+            .map(|material| match material {
+                SurfaceMaterial::Textured(texture) => *texture,
+                _ => panic!("expected two textured materials"),
+            })
+            .collect();
+        assert_eq!(
+            textured
+                .iter()
+                .map(|texture| reopened_track.textures[texture.image].name.as_str())
+                .collect::<Vec<_>>(),
+            ["base", "othr"]
+        );
+        assert_eq!(textured[0].address, textured[1].address);
+        assert_eq!(textured[0].blend, textured[1].blend);
+        assert_ne!(textured[0].image, textured[1].image);
+
+        let mut reopened = load_document(reopened_track);
+        assert_eq!(reopened.revision(), 0);
+        assert_eq!(reopened.history_lengths(), (0, 0));
+        assert!(!reopened.has_unsaved_changes());
+        let placements: Vec<_> = reopened
+            .scene_objects()
+            .map(|object| (object.name.clone(), object.source))
+            .collect();
+        assert_eq!(placements.len(), 2);
+        assert!(placements[0].0.starts_with("Left"), "{}", placements[0].0);
+        assert_eq!(placements[0].1, MeshKey::Scn(tag));
+        assert!(placements[1].0.starts_with("Right"), "{}", placements[1].0);
+        assert_eq!(placements[1].1, MeshKey::Scn(SURFACE_TAG));
+        let reopened_target = reopened.inspect_mesh(0).unwrap();
+        assert_eq!(reopened_target.asset_tag, tag);
+        assert_eq!(reopened_target.meshes[0].tag, tag);
+        assert_eq!(reopened_target.meshes[0].polygons[1].uvs.unwrap(), corner);
+        assert!(
+            reopened_target.meshes[0]
+                .materials
+                .values()
+                .all(|name| name.as_deref() == Some("othr"))
+        );
+        assert_eq!(texture_names(&reopened, 0), ["othr"]);
+        let reopened_sibling = reopened.inspect_mesh(1).unwrap();
+        assert_eq!(reopened_sibling.asset_tag, SURFACE_TAG);
+        assert_same_surface(&reopened_sibling, &sibling_before);
+        assert_eq!(texture_names(&reopened, 1), sibling_textures_before);
+        assert_eq!(
+            reopened.scene_bytes().unwrap(),
+            staged_contents[&scene_path]
+        );
+        assert_eq!(
+            reopened.gameplay_geometry_bytes().unwrap(),
+            staged_contents[&geometry_path]
+        );
+        assert_eq!(
+            reopened.texture_bytes(false).unwrap(),
+            staged_contents[&fsh_path]
+        );
+
+        // A reopened document edits the target through another private tag and
+        // restores the exact staged bytes on undo, writing to neither tree.
+        let loaded_scene = reopened.scene_bytes().unwrap();
+        let loaded_geometry = reopened.gameplay_geometry_bytes().unwrap();
+        let second = with_unchanged_sources(&[source.path(), isolated.path()], || {
+            reopened
+                .edit_uv(
+                    0,
+                    0,
+                    &[UvEdit {
+                        polygon_id: 0,
+                        corner: 0,
+                        uv: [0.25, 0.75],
+                    }],
+                )
+                .unwrap()
+        });
+        let second_tag = second.asset.as_ref().unwrap().tag;
+        assert_ne!(second_tag, tag);
+        assert_eq!(reopened.object(0).unwrap().source, MeshKey::Scn(second_tag));
+        assert_eq!(reopened.revision(), 1);
+        assert!(reopened.has_unsaved_changes());
+        let second_scene = reopened.scene_bytes().unwrap();
+        let second_geometry = reopened.gameplay_geometry_bytes().unwrap();
+        assert_ne!(second_scene, loaded_scene);
+        assert_ne!(second_geometry, loaded_geometry);
+        with_unchanged_sources(&[source.path(), isolated.path()], || reopened.undo());
+        assert_eq!(reopened.revision(), 2);
+        assert_eq!(reopened.history_lengths(), (0, 1));
+        assert!(!reopened.has_unsaved_changes());
+        assert_eq!(reopened.object(0).unwrap().source, MeshKey::Scn(tag));
+        assert_eq!(reopened.scene_bytes().unwrap(), loaded_scene);
+        assert_eq!(reopened.gameplay_geometry_bytes().unwrap(), loaded_geometry);
+        with_unchanged_sources(&[source.path(), isolated.path()], || reopened.redo());
+        assert_eq!(reopened.object(0).unwrap().source, MeshKey::Scn(second_tag));
+        assert_eq!(reopened.scene_bytes().unwrap(), second_scene);
+        assert_eq!(reopened.gameplay_geometry_bytes().unwrap(), second_geometry);
+        with_unchanged_sources(&[source.path(), isolated.path()], || reopened.undo());
+        assert!(!reopened.has_unsaved_changes());
+        assert_eq!(reopened.scene_bytes().unwrap(), loaded_scene);
+        assert_eq!(reopened.gameplay_geometry_bytes().unwrap(), loaded_geometry);
+        assert_eq!(tree_contents(isolated.path()), isolated_contents);
+
+        // Undo the camera, UV and assignment edits on the original document:
+        // the exact source scene and geometry return, Save has nothing to
+        // publish, and a fresh stage reproduces the source resources.
+        source_unchanged!(document.undo());
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        source_unchanged!(document.undo());
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        assert_eq!(
+            document.gameplay_geometry_bytes().unwrap(),
+            assignment_geometry
+        );
+        source_unchanged!(document.undo());
+        assert_eq!(document.revision(), 6);
+        assert_eq!(document.history_lengths(), (0, 3));
+        assert!(!document.has_unsaved_changes());
+        assert!(document.mesh_assets.is_empty());
+        assert_eq!(
+            document.object(0).unwrap().source,
+            MeshKey::Scn(SURFACE_TAG)
+        );
+        assert_eq!(
+            document.object(1).unwrap().source,
+            MeshKey::Scn(SURFACE_TAG)
+        );
+        assert_eq!(document.scene_bytes().unwrap(), source_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), source_geometry);
+        assert_eq!(document.texture_bytes(false).unwrap(), fsh_before);
+        assert_eq!(document.camera_positions().next(), Some([1.0, 2.0, 3.0]));
+        assert_eq!(
+            document.texture_preview("othr").unwrap().rgba,
+            preview_before
+        );
+        assert_eq!(scene_before, source_scene);
+        assert_eq!(geometry_before, source_geometry);
+        let report = source_unchanged!(document.save_changes());
+        assert!(report.saved.is_empty() && report.failed.is_empty());
+        let restored = source_unchanged!(document.stage_track(restaging.path()).unwrap());
+        let restored_contents = tree_contents(&restored);
+        assert_eq!(restored_contents[&scene_path], source_contents[&scene_path]);
+        assert_eq!(
+            restored_contents[&geometry_path],
+            source_contents[&geometry_path]
+        );
+        assert_eq!(restored_contents[&fsh_path], source_contents[&fsh_path]);
+        assert_eq!(tree_contents(&staged), staged_contents);
+
+        // Redo all three edits: staging reproduces the first edited snapshot,
+        // and the source tree still matches its initial hashes and bytes.
+        source_unchanged!(document.redo());
+        source_unchanged!(document.redo());
+        source_unchanged!(document.redo());
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.revision(), 9);
+        assert_eq!(document.history_lengths(), (3, 0));
+        assert_eq!(document.scene_bytes().unwrap(), edited_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), edited_geometry);
+        assert_eq!(document.camera_positions().next(), Some([25.0, 4.0, 5.0]));
+        let redone = source_unchanged!(document.stage_track(restaging.path()).unwrap());
+        let redone_contents = tree_contents(&redone);
+        assert_eq!(redone_contents[&scene_path], staged_contents[&scene_path]);
+        assert_eq!(
+            redone_contents[&geometry_path],
+            staged_contents[&geometry_path]
+        );
+        assert_eq!(redone_contents[&fsh_path], staged_contents[&fsh_path]);
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+        assert_eq!(tree_contents(source.path()), source_contents);
+    }
+
+    #[test]
     fn scaled_clone_stages_and_reopens_on_raised_collision_without_saving_source() {
         use crate::import::{Installation, SurfaceMaterial, Track};
         use std::hash::{DefaultHasher, Hash, Hasher};
