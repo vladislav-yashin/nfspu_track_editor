@@ -419,6 +419,7 @@ struct PreparedSave {
 }
 
 struct StagedTrack {
+    collision: Option<crate::runoff::Stats>,
     snapshot: tempfile::TempDir,
     report: crate::validation::ValidationReport,
 }
@@ -2868,6 +2869,7 @@ impl Document {
         targets: &[crate::circuit_registration::Target],
         racer_count: usize,
         distributable: bool,
+        collision: Option<&crate::runoff::Options>,
     ) -> Result<StagedTrack> {
         use crate::circuit_registration as registration;
         ensure!(
@@ -3086,6 +3088,14 @@ impl Document {
             collision: None,
             visual: None,
         };
+        let collision = collision
+            .map(|options| {
+                let route = circuit
+                    .as_deref()
+                    .context("Runoff export requires a generated circuit")?;
+                crate::runoff::stage(snapshot.path(), route, options)
+            })
+            .transpose()?;
         let mut report = if distributable {
             crate::validation::validate_distributable(snapshot.path(), &self.files.id)
         } else {
@@ -3093,7 +3103,11 @@ impl Document {
         };
         self.add_blend_warning(&mut report);
         crate::validation::write_report(snapshot.path(), &report)?;
-        Ok(StagedTrack { snapshot, report })
+        Ok(StagedTrack {
+            snapshot,
+            report,
+            collision,
+        })
     }
 
     fn add_blend_warning(&self, report: &mut crate::validation::ValidationReport) {
@@ -3176,7 +3190,11 @@ impl Document {
         }
         let mut report = crate::validation::validate_distributable(snapshot.path(), &self.files.id);
         self.add_blend_warning(&mut report);
-        Ok(StagedTrack { snapshot, report })
+        Ok(StagedTrack {
+            snapshot,
+            report,
+            collision: None,
+        })
     }
 
     pub fn stage_track_for(
@@ -3189,6 +3207,7 @@ impl Document {
             targets,
             crate::validation::DEFAULT_RACER_COUNT,
             false,
+            None,
         )?;
         if !staged.report.publishable {
             let package = staged.snapshot.keep();
@@ -3209,6 +3228,19 @@ impl Document {
         parent: &Path,
         metadata: &crate::enhanced_export::Metadata,
     ) -> Result<crate::enhanced_export::Export> {
+        Ok(self.export_with_collision(parent, metadata, None)?.0)
+    }
+
+    pub(crate) fn export_with_collision(
+        &self,
+        parent: &Path,
+        metadata: &crate::enhanced_export::Metadata,
+        collision: Option<&crate::runoff::Options>,
+    ) -> Result<(crate::enhanced_export::Export, Option<crate::runoff::Stats>)> {
+        ensure!(
+            collision.is_none() || self.is_generated_circuit(),
+            "Runoff export requires a generated circuit"
+        );
         ensure!(
             self.can_export_track_loader_package(),
             "Track Loader package export requires a generated circuit or an installed CustomTracks package"
@@ -3223,6 +3255,7 @@ impl Document {
         let StagedTrack {
             snapshot,
             mut report,
+            collision,
         } = match &installed {
             Some(package) if !self.is_generated_circuit() => {
                 self.prepare_installed_export(package, parent)?
@@ -3232,6 +3265,7 @@ impl Document {
                 &[],
                 crate::validation::DEFAULT_RACER_COUNT,
                 true,
+                collision,
             )?,
         };
         if installed.is_none()
@@ -3251,7 +3285,7 @@ impl Document {
             let package = snapshot.keep();
             return Err(crate::validation::ValidationFailed::new(report, package).into());
         }
-        match installed {
+        let archive = match installed {
             Some(package) => crate::enhanced_export::export_installed(
                 snapshot.path(),
                 package.manifest,
@@ -3266,7 +3300,8 @@ impl Document {
                 parent,
                 report,
             ),
-        }
+        }?;
+        Ok((archive, collision))
     }
 
     /// Validate the active document's staged output without publishing it.
@@ -3276,7 +3311,7 @@ impl Document {
         targets: &[crate::circuit_registration::Target],
         racer_count: usize,
     ) -> Result<(crate::validation::ValidationReport, PathBuf)> {
-        let staged = self.prepare_track_snapshot(parent, targets, racer_count, false)?;
+        let staged = self.prepare_track_snapshot(parent, targets, racer_count, false, None)?;
         let package = staged.snapshot.keep();
         Ok((staged.report, package))
     }

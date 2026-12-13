@@ -1381,6 +1381,10 @@ struct ExportEnhancedRequest {
     /// Optional accelerated-rendering preference. Omit to keep the loader's enabled default.
     #[serde(default)]
     accelerate_rendering: Option<bool>,
+    /// Generated circuits only: replace the snapshot's EDG and build drivable
+    /// shoulders from a local collision sidecar. Omit to preserve current walls.
+    #[serde(default)]
+    collision: Option<crate::runoff::Options>,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -3363,9 +3367,13 @@ impl EditorTools {
                 track_type: request.track_type,
                 accelerate_rendering: request.accelerate_rendering,
             };
-            let exported = doc.export_enhanced_package(&request.staging_directory, &metadata)?;
+            let (exported, collision) = doc.export_with_collision(
+                &request.staging_directory,
+                &metadata,
+                request.collision.as_ref(),
+            )?;
             let package_path = format!("CustomTracks/{}/", exported.track_id);
-            Ok(json!({
+            let mut answer = json!({
                 "code": "exported",
                 "archive": exported.archive,
                 "track_id": exported.track_id,
@@ -3373,7 +3381,11 @@ impl EditorTools {
                 "manifest": exported.manifest,
                 "loader_required": crate::enhanced_export::LOADER,
                 "validation": exported.validation.summary(),
-            }))
+            });
+            if let Some(stats) = collision {
+                answer["collision"] = json!(stats);
+            }
+            Ok(answer)
         })
         .await
         .context("Enhanced package export stopped")
@@ -14238,8 +14250,38 @@ mod tests {
         use crate::circuit;
         use std::{fs, path::PathBuf};
         let var = |key| PathBuf::from(std::env::var_os(key).unwrap());
-        let source = var("TRACK_EDITOR_CIRCUIT_FIXTURE");
         let parent = var("TRACK_EDITOR_IMPORT_STAGE");
+        let source = if let Some(path) = std::env::var_os("TRACK_EDITOR_TEST_NEW_ROUTE") {
+            let route = Circuit::read(&PathBuf::from(path)).unwrap();
+            let active = Arc::new(Mutex::new(None));
+            let endpoint = Endpoint::start(active, Default::default(), None).unwrap();
+            let call = connect_with_timeout(&endpoint, Duration::from_secs(120));
+            let response = call(
+                2,
+                "tools/call",
+                json!({"name":"create_circuit","arguments":{
+                    "source_installation":var("TRACK_EDITOR_TEST_INSTALLATION"),"template_track_id":"alps",
+                    "staging_directory":parent,"circuit":route
+                }}),
+            );
+            let created = &response["result"]["structuredContent"];
+            // A generated road awaiting its imported visuals is intentionally
+            // non-publishable until the placement below.
+            if response["result"]["isError"] == true {
+                assert!(route.use_imported_road, "{response}");
+                assert_eq!(created["code"], "validation_failed", "{response}");
+                assert_eq!(created["error_count"], 1, "{response}");
+                assert_eq!(
+                    created["diagnostics"][0]["code"], "visual_road_missing",
+                    "{response}"
+                );
+            }
+            let path = PathBuf::from(created["package"].as_str().unwrap());
+            println!("Created circuit {} at {}", route.id, path.display());
+            path
+        } else {
+            var("TRACK_EDITOR_CIRCUIT_FIXTURE")
+        };
         let (installation, id) = circuit::open_package(&source).unwrap();
         let track = installation.load(&id).unwrap();
         let mut document =
@@ -14339,14 +14381,22 @@ mod tests {
                 );
             }
         }
-        let result = tool(
-            1000,
-            "export_enhanced_package",
-            json!({
-                "document_id":current["document_id"],"expected_revision":revision,
-                "staging_directory":parent,"name":id,"version":"spatial-test","track_type":"circuit",
-            }),
-        );
+        let mut args = json!({
+            "document_id":current["document_id"],"expected_revision":revision,
+            "staging_directory":parent,"name":id,"version":"spatial-test","track_type":"circuit",
+        });
+        if let Ok(opts) = std::env::var("TRACK_EDITOR_TEST_COLLISION") {
+            args["collision"] = serde_json::from_str(&opts).unwrap();
+        }
+        let result = tool(1000, "export_enhanced_package", args.clone());
+        if args.get("collision").is_some() {
+            println!("Collision: {}", result["collision"]);
+            assert!(result["collision"]["wall_segments"].as_u64().unwrap() > 0);
+            assert_eq!(
+                tool(1001, "get_editor_context", json!({}))["revision"],
+                revision
+            );
+        }
         assert_eq!(result["code"], "exported", "{result}");
         assert_eq!(result["validation"]["publishable"], true);
         assert_eq!(
@@ -14360,6 +14410,66 @@ mod tests {
         let archive = PathBuf::from(result["archive"].as_str().unwrap());
         assert!(fs::metadata(&archive).unwrap().len() > 0);
         println!("Staged {}", archive.display());
+    }
+
+    #[test]
+    #[ignore = "requires a single unpacked isolated Enhanced package and expected probe queries"]
+    fn probe_exported_collision_over_http() {
+        use crate::{
+            document::Document,
+            import::{Installation, LoadPolicy},
+        };
+        use nfs_formats::crp::Crp;
+        let root = PathBuf::from(std::env::var_os("TRACK_EDITOR_TEST_VERIFIED").unwrap());
+        let installation = Installation::discover(&root).unwrap();
+        assert_eq!(installation.tracks.len(), 1);
+        let track = installation
+            .load_with(&installation.tracks[0].id, LoadPolicy::new(false))
+            .unwrap();
+        let crp = Crp::parse(&track.track_geometry).unwrap();
+        let materials = crp.materials(&track.track_geometry).unwrap();
+        let grid = track
+            .geometry
+            .collision_grid(20., &|index| materials[index as usize].flags);
+        crate::runoff::tests::audit(
+            &grid,
+            track.edges.as_ref().unwrap().iter().map(|(_, edge)| edge),
+        );
+        println!("Read {} collision triangles", grid.triangle_count());
+        let mut doc =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        doc.load_objects(track.objects, track.object_scene, track.track_geometry);
+        doc.edges = track.edges;
+        doc.load_assets(track.assets);
+        doc.load_textures(track.texture_catalog);
+        let active = Arc::new(Mutex::new(Some(doc)));
+        let endpoint = Endpoint::start(active, Default::default(), None).unwrap();
+        let call = connect_with_timeout(&endpoint, Duration::from_secs(300));
+        let queries: Vec<serde_json::Value> =
+            serde_json::from_str(&std::env::var("TRACK_EDITOR_TEST_QUERIES").unwrap()).unwrap();
+        assert!(!queries.is_empty());
+        for (i, spec) in queries.into_iter().enumerate() {
+            let response = call(
+                2 + i as u32,
+                "tools/call",
+                json!({"name":"probe_collision","arguments":spec["arguments"]}),
+            );
+            let body = &response["result"]["structuredContent"];
+            assert_eq!(body["revision"], 0, "{response}");
+            let probes = body["probes"].as_array().unwrap();
+            println!(
+                "Probe {i}: {:?}",
+                probes.iter().map(|p| &p["reason"]).collect::<Vec<_>>()
+            );
+            let hit = probes
+                .iter()
+                .find(|p| p["reason"] == spec["reason"])
+                .unwrap_or_else(|| panic!("{body}"));
+            println!("Selected {i}: {hit}");
+            if let Some(kind) = spec.get("surface") {
+                assert_eq!(&hit["patch"]["surface_type"], kind);
+            }
+        }
     }
 
     #[test]

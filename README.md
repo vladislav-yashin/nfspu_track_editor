@@ -1373,6 +1373,29 @@ The desktop always supplies its acceleration selection, so an export stores the 
 
 Through MCP, call `export_enhanced_package` with `document_id`, `expected_revision`, `staging_directory`, `name` and optional `version`, `author`, `track_type` and `accelerate_rendering`. Omitting `track_type` omits the field from the manifest and the loader defaults to sprint. Omitting `accelerate_rendering` omits the field and the loader defaults to accelerated rendering. The response returns `archive`, `track_id`, `package_path`, `manifest`, the external `loader_required` file name, and the validation summary. Invalid metadata or a failed resource check returns an error and writes no archive.
 
+### Optional shoulder physics for generated circuits
+
+When the source includes physical surfaces and barriers, add a `collision` object to the existing `export_enhanced_package` arguments:
+
+```json
+{
+  "collision": {
+    "sidecar_path": "D:/track/track_collision.json",
+    "reflect_x": false,
+    "yaw_degrees": 0,
+    "translation": [0, 0, 0]
+  }
+}
+```
+
+The file must be a local `track_export.collision` version 1 JSON sidecar in metres (up to 64 MiB). Use the placement that maps **the coordinates already in the sidecar** to the active circuit. Reflection of X, positive rotation about Y and translation are applied in that order. All three are optional; the default is identity. Do not apply a conversion twice when the sidecar has already been oriented with the model.
+
+The exporter replaces EDG in its temporary snapshot only. It samples collision-enabled HATTarget meshes out from the authored lane, fits hidden road, gravel and grass patches and joins each reachable barrier to the same contact boundary. It ignores timing, pit and corner triggers, decorative non-colliders, and non-rendered world-height containment curtains; ordinary local collider proxies can still be used. The result is a sampled corridor, not a reconstruction of every off-track object or a decoder for a raw HAT file. It cannot resolve openings smaller than its sampling interval or search beyond 36 m from a lane edge. Gaps without a reachable wall are not closed by a fabricated EDG segment.
+
+The returned `collision` summary distinguishes surveyed side points from the final number of segments, hidden triangles, articles and extra positions. `max_shoulder_grade` is rise per horizontal metre, not degrees. Fewer than 90% supported lane-side samples, no reachable physical boundaries, a grade above 1.75, bad geometry, or a work or output budget overflow stop the export. The lane, racing lines, starts, visual geometry and active revision are unchanged. Reopen the unpacked package for `probe_collision`: the document you exported from still has its original physics. Omitting `collision` preserves the usual export and any authored EDG.
+
+For local verification, the ignored HTTP test `spatial_track_import_and_export_over_http` accepts this collision object as JSON in `TRACK_EDITOR_TEST_COLLISION`. To start with a new route instead of a staged fixture, set `TRACK_EDITOR_TEST_NEW_ROUTE` and `TRACK_EDITOR_TEST_INSTALLATION` (an Alps template). Inspect the results separately from an actual drive.
+
 ## Validate a track package
 
 The editor validates a prepared package before publishing it. Validation collects every finding instead of stopping at the first error, writes the report to `validation/report.json` in the scratch package, and blocks publication while any error remains. Warnings are published with the package and remain visible in the report. The check is static: it never launches OpenUnleashed and never writes to the source installation.
