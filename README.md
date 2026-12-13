@@ -832,7 +832,7 @@ Errors are structured. `code` identifies the failure and the remaining fields id
 | `invalid_reference` | A height names a mesh, vertex or placement outside the inspected selection. `reason` names the field. |
 | `unselected_target` | A height targets an object that is not in `object_ids`. |
 | `unsupported_target` | The tile is a native layout, a retired object or a missing mesh. |
-| `unsupported_transform` | The placement is singular, reflected, tilted, non-uniformly scaled or non-finite. |
+| `unsupported_transform` | The placement is singular, reflected, tilted, sheared, non-uniformly scaled or non-finite. |
 | `unsupported_layout` | The article is animated, has multiple LODs, a non-triangle primitive, a degenerate or non-manifold boundary, or an unpackable UV layout. |
 | `ambiguous_adjacency` | A selected boundary has more than one possible counterpart, so no seam set can be trusted. |
 | `protected_target` | The target is protected, for example by a read-only neighbor, or is a CRP world or physics article. `reason` names it: `protected_neighbor`, `world_article` or `physics_article`. |
