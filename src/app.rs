@@ -8,6 +8,7 @@ use crate::{
         AssetPreviewCommand, BoundAssetPreview, BoundViewport, Endpoint, OpenTrackCommand,
         OpenTrackTarget, SharedDocument, UiCommand, UiCommandKind, UiFailure, ViewportRequest,
     },
+    mesh_edit::PrivateMeshAsset,
     object_import::{self, Asset},
     objects::{MeshKey, Transform},
     settings::Settings,
@@ -287,6 +288,7 @@ impl RenderTrack {
         imports: &[Arc<Asset>],
         candidate: Option<&Asset>,
         road: Option<&crate::document::circuit_update::CircuitRoad>,
+        private_assets: &[Arc<PrivateMeshAsset>],
     ) -> Result<Preview> {
         let mut materials = self.materials.clone();
         if let Some(road) = road {
@@ -346,6 +348,9 @@ impl RenderTrack {
                 }));
             }
             articles.push(asset.article(|slot| slots[&slot]));
+        }
+        if candidate.is_none() {
+            articles.extend(private_assets.iter().map(|asset| asset.article()));
         }
         let get_texture = |index| {
             self.textures
@@ -602,7 +607,7 @@ impl Editor {
     ) -> Result<serde_json::Value> {
         let gl = gl.context("OpenGL is required for the track viewport")?;
         ensure_open_not_cancelled(cancelled)?;
-        let preview = Arc::new(prepared.render_track.preview(gl, &[], None, None)?);
+        let preview = Arc::new(prepared.render_track.preview(gl, &[], None, None, &[])?);
         self.commit_prepared_preview(prepared, preview, Some(gl), target, cancelled, locked)
     }
 
@@ -2438,7 +2443,8 @@ impl Editor {
             if !route_changed && document.import_generation() == self.rendered_import_generation {
                 return;
             }
-            match track.preview(gl, document.imports(), None, road) {
+            let private_assets: Vec<_> = document.mesh_assets().cloned().collect();
+            match track.preview(gl, document.imports(), None, road, &private_assets) {
                 Ok(preview) => {
                     if let Some(previous) = self.preview.replace(Arc::new(preview)) {
                         previous.destroy(gl);

@@ -20,6 +20,7 @@ use crate::{
     mesh_edit::{self, MeshOperation, PrivateMeshAsset},
     object_import::{self, Asset, Bindings, Prepared},
     objects::{LibraryAsset, MeshKey, Object, ObjectScale, ObjectTransform, ScaleError, Transform},
+    terrain_edit,
     textures::{Replacements, TextureCatalog, TexturePixels, TexturePreview, TextureState},
     track_geometry,
     track_loader::InstalledPackage,
@@ -680,6 +681,14 @@ impl Document {
         self.import_generation
     }
 
+    /// Active private visual assets for a viewport draw-cache rebuild.
+    ///
+    /// Tags are unique per track and match the SCN sources of the placements
+    /// they belong to.
+    pub(crate) fn mesh_assets(&self) -> impl Iterator<Item = &Arc<PrivateMeshAsset>> {
+        self.mesh_assets.values()
+    }
+
     pub fn can_import_objects(&self) -> bool {
         self.object_scene.is_some() && self.files.object_scene.is_some() && self.textures.is_some()
     }
@@ -1102,6 +1111,123 @@ impl Document {
         })
     }
 
+    /// Applies one bounded terrain height batch as one undoable edit.
+    ///
+    /// The plan is built from the same effective geometry an inspection reads,
+    /// and each edited placement is isolated into its own private library
+    /// article exactly like a mesh edit. Every working copy, private asset and
+    /// article-table growth is validated before the compound edit is committed,
+    /// so a rejected height leaves the revision, history, assets and bytes
+    /// unchanged. A changed edit bumps the shared visual generation, which is
+    /// the viewport's existing refresh path for geometry edits.
+    pub fn edit_terrain(
+        &mut self,
+        request: &terrain_edit::TerrainHeightRequest,
+    ) -> Result<terrain_edit::TerrainEditResult> {
+        ensure!(
+            self.files.object_scene.is_some() && self.object_scene.is_some(),
+            "This track has no editable forward scene"
+        );
+        let bytes = self.gameplay_geometry_bytes()?;
+        let crp = Crp::parse(&bytes).context("Cannot parse the effective track geometry")?;
+        let plan = terrain_edit::plan_terrain_heights(&crp, &bytes, &self.objects, request)?;
+        let object_ids: Vec<usize> = plan.meshes.iter().map(|edit| edit.object_id).collect();
+        if !plan.changed {
+            return Ok(terrain_edit::TerrainEditResult {
+                revision: self.revision,
+                changed: false,
+                moved_vertices: 0,
+                object_ids,
+                applied: plan.applied,
+                assets: Vec::new(),
+            });
+        }
+
+        let article_count = crp.articles(&bytes)?.len();
+        let mut reserved = BTreeSet::new();
+        let mut new_articles = 0usize;
+        let mut edits = Vec::with_capacity(plan.meshes.len());
+        let mut assets = Vec::with_capacity(plan.meshes.len());
+        for mesh in &plan.meshes {
+            let object = self
+                .objects
+                .get(mesh.object_id)
+                .context("Terrain edit target disappeared before commit")?;
+            ensure!(
+                !object.deleted,
+                "Terrain edit target {} was deleted before commit",
+                mesh.object_id
+            );
+            let source = object.source;
+            let tag = match source {
+                MeshKey::Scn(tag)
+                    if self.mesh_assets.contains_key(&tag)
+                        && !self.mesh_tag_shared_by_other_placement(tag, mesh.object_id) =>
+                {
+                    tag
+                }
+                _ => {
+                    new_articles += 1;
+                    self.allocate_private_mesh_tag_reserving(&crp, &bytes, &mut reserved)?
+                }
+            };
+            let asset = Arc::new(PrivateMeshAsset::from_edit(
+                &mesh.edited,
+                tag,
+                &crp,
+                &bytes,
+            )?);
+            let before_asset = self.mesh_assets.get(&tag).cloned();
+            if matches!(source, MeshKey::Scn(source_tag) if source_tag == tag) {
+                ensure!(
+                    before_asset.is_some(),
+                    "The active private terrain asset disappeared"
+                );
+            } else {
+                ensure!(
+                    before_asset.is_none(),
+                    "The allocated private terrain tag is already active"
+                );
+            }
+            assets.push(mesh_edit::MeshAssetSummary {
+                tag,
+                name: asset.name().to_owned(),
+                vertices: asset.vertices(),
+                polygons: asset.polygons(),
+                primitives: asset.primitives(),
+            });
+            edits.push(Edit::Mesh {
+                object_id: mesh.object_id,
+                before: MeshBinding {
+                    source,
+                    asset: before_asset,
+                },
+                after: MeshBinding {
+                    source: MeshKey::Scn(tag),
+                    asset: Some(asset),
+                },
+            });
+        }
+        ensure!(
+            article_count + new_articles <= usize::from(u16::MAX),
+            "Track CRP has no room for another private article"
+        );
+        let edit = if edits.len() == 1 {
+            edits.pop().expect("One pending terrain edit")
+        } else {
+            Edit::Compound(edits)
+        };
+        self.commit(edit);
+        Ok(terrain_edit::TerrainEditResult {
+            revision: self.revision,
+            changed: true,
+            moved_vertices: plan.moved_vertices,
+            object_ids,
+            applied: plan.applied,
+            assets,
+        })
+    }
+
     /// Whether another placement record names `tag`.
     ///
     /// Deleted records count: a clone undone by history keeps its SCN source so
@@ -1117,6 +1243,16 @@ impl Document {
     /// unused by every article, library asset, import, private version and
     /// placement in the current document.
     fn allocate_private_mesh_tag(&self, crp: &Crp, bytes: &[u8]) -> Result<u32> {
+        self.allocate_private_mesh_tag_reserving(crp, bytes, &mut BTreeSet::new())
+    }
+
+    /// Allocates one tag and reserves it for a later asset in the same batch.
+    fn allocate_private_mesh_tag_reserving(
+        &self,
+        crp: &Crp,
+        bytes: &[u8],
+        reserved: &mut BTreeSet<u32>,
+    ) -> Result<u32> {
         let mut used = BTreeSet::new();
         for article in crp.articles(bytes)? {
             let Some(entry) = article.level(tags::BASE) else {
@@ -1127,6 +1263,7 @@ impl Document {
         used.extend(self.assets.iter().map(|asset| asset.tag));
         used.extend(self.imports.iter().map(|asset| asset.library.tag));
         used.extend(self.mesh_assets.keys().copied());
+        used.extend(reserved.iter().copied());
         used.extend(
             self.objects
                 .iter()
@@ -1137,7 +1274,9 @@ impl Document {
         );
         let tag =
             object_import::allocate_name(b'I', |name| used.contains(&u32::from_le_bytes(name)))?;
-        Ok(u32::from_le_bytes(tag))
+        let tag = u32::from_le_bytes(tag);
+        reserved.insert(tag);
+        Ok(tag)
     }
 
     fn mesh_assets_changed(&self) -> bool {
@@ -2056,6 +2195,11 @@ impl Document {
                 {
                     self.mesh_assets.remove(&asset.tag());
                 }
+                // A retarget or private asset version changes visual library
+                // content. Bumping the visual generation makes the viewport
+                // rebuild its draw cache on commit, undo and redo, sharing the
+                // refresh path an import already uses.
+                self.import_generation += 1;
             }
             Edit::Texture {
                 index,
@@ -3059,6 +3203,15 @@ impl Document {
     }
 }
 
+impl terrain_edit::TerrainEditDocument for Document {
+    fn edit_terrain(
+        &mut self,
+        request: &terrain_edit::TerrainHeightRequest,
+    ) -> Result<terrain_edit::TerrainEditResult> {
+        Document::edit_terrain(self, request)
+    }
+}
+
 impl WorkingState {
     pub(crate) fn move_camera(
         &mut self,
@@ -3612,6 +3765,216 @@ pub(crate) mod tests {
         shared_mesh_fixture_with(root, shared_mesh_geometry())
     }
 
+    const TERRAIN_TAG: u32 = u32::from_le_bytes(*b"I001");
+
+    /// A 2x2 cell grid with a shared interior position and four boundary sides.
+    fn terrain_grid_primitive() -> nfs_formats::crp::Primitive {
+        use nfs_formats::crp::{Primitive, prim_type};
+
+        let mut positions = Vec::<[f32; 3]>::new();
+        let mut uvs = Vec::<[f32; 2]>::new();
+        for z in 0..3 {
+            for x in 0..3 {
+                positions.push([x as f32 * 2.0, 0.0, z as f32 * 2.0]);
+                uvs.push([x as f32 / 2.0, z as f32 / 2.0]);
+            }
+        }
+        let mut indices = Vec::<u8>::new();
+        for z in 0..2 {
+            for x in 0..2 {
+                let a = z * 3 + x;
+                let b = a + 1;
+                let c = a + 3;
+                let d = c + 1;
+                indices.extend([a as u8, c as u8, b as u8, b as u8, c as u8, d as u8]);
+            }
+        }
+        Primitive {
+            lod: 0,
+            prim_type: prim_type::LIST,
+            flags: 0x0202,
+            material: 0,
+            key_hi: 0x8000,
+            sphere: [0.0; 4],
+            positions,
+            normals: Vec::new(),
+            uvs,
+            colors: vec![u32::MAX; 9],
+            uv_indices: indices.clone(),
+            vertex_indices: indices,
+            vt_first: 0,
+        }
+    }
+
+    fn terrain_geometry() -> Vec<u8> {
+        use crate::crp_export::{NewPart, floats, primitive_parts, sort_parts, write_circuit};
+        use nfs_formats::crp::{Primitive, prim_type, tags};
+
+        // A world article stays the road/physics stream and must survive a
+        // visual terrain edit. The library article is the imported grid tile.
+        let mut world_base = vec![0; 112];
+        world_base[68..72].copy_from_slice(b"WRLD");
+        let mut world = vec![
+            NewPart::level(tags::BASE, world_base),
+            NewPart::level(tags::NAME, b"Road\0".to_vec()),
+        ];
+        world.extend(
+            primitive_parts(&[Primitive {
+                lod: 0,
+                prim_type: prim_type::LIST,
+                flags: 0,
+                material: 0,
+                key_hi: 0,
+                sphere: [0.0; 4],
+                positions: vec![[-10.0, 0.0, -10.0], [10.0, 0.0, -10.0], [0.0, 0.0, 10.0]],
+                normals: Vec::new(),
+                uvs: Vec::new(),
+                colors: Vec::new(),
+                vertex_indices: vec![0, 1, 2],
+                uv_indices: Vec::new(),
+                vt_first: 0,
+            }])
+            .unwrap(),
+        );
+
+        let mut base = vec![0; 112];
+        base[..4].copy_from_slice(&0x8650_u32.to_le_bytes());
+        base[68..72].copy_from_slice(&TERRAIN_TAG.to_le_bytes());
+        let mut imported = vec![
+            NewPart::level(tags::BASE, base),
+            NewPart::level(tags::NAME, b"Terrain tile\0".to_vec()),
+            NewPart::part(tags::TR, 0, 1, floats(glam::Mat4::IDENTITY.to_cols_array())),
+        ];
+        imported.extend(primitive_parts(&[terrain_grid_primitive()]).unwrap());
+        sort_parts(&mut imported[2..]);
+
+        let mut material = vec![0; 76];
+        material[..4].copy_from_slice(&1u32.to_le_bytes());
+        material[4..8].copy_from_slice(&4u32.to_le_bytes());
+        material[16..22].copy_from_slice(b"Opaque");
+        material[40..44].copy_from_slice(b"tile");
+        write_circuit(
+            vec![world, imported],
+            vec![NewPart::part(tags::MT, 0, 1, material)],
+        )
+        .unwrap()
+    }
+
+    /// Three imported tiles in the positive 3-tile corner junction: tile 0 at
+    /// the origin, tile 1 to its right and tile 2 yaw-rotated by 90 degrees.
+    fn terrain_fixture(root: &Path) -> Document {
+        let mut document = document(root);
+        let scene = mesh_scene(&[
+            (TERRAIN_TAG, "Terrain tile 0"),
+            (TERRAIN_TAG, "Terrain tile 1"),
+            (TERRAIN_TAG, "Terrain tile 2"),
+        ]);
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        let placements = [
+            Transform::new([0.0; 3]),
+            Transform {
+                position: [4.0, 0.0, 0.0],
+                rotation_degrees: [0.0; 3],
+            },
+            Transform {
+                position: [0.0, 0.0, 8.0],
+                rotation_degrees: [0.0, 90.0, 0.0],
+            },
+        ];
+        for (object, transform) in objects.iter_mut().zip(placements) {
+            object.transform = transform;
+        }
+        document.load_objects(objects, Some(scene.into_bytes()), terrain_geometry());
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for x in [0.0f32, 1.0, 2.0] {
+            edg.extend(0x40000010u32.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.files.edg = Some(PathBuf::from("GameData/Track/coastal.edg"));
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        document.set_objects_mode(true);
+        document
+    }
+
+    /// Raw payloads of every non-library article, the road/physics stream that
+    /// a visual terrain edit must leave byte-identical.
+    fn non_visual_article_payloads(bytes: &[u8]) -> Vec<(u32, Vec<Vec<u8>>)> {
+        let crp = Crp::parse(bytes).unwrap();
+        let mut payloads = Vec::new();
+        for article in crp.articles(bytes).unwrap() {
+            let Some(entry) = article.level(tags::BASE) else {
+                continue;
+            };
+            let base =
+                Base::parse(crp.entry_data(bytes, entry).unwrap(), entry.data_offset()).unwrap();
+            if base.is_library() {
+                continue;
+            }
+            let mut parts = Vec::new();
+            for part in &article.parts {
+                parts.push(crp.entry_data(bytes, part).unwrap().to_vec());
+            }
+            payloads.push((base.tag_u32(), parts));
+        }
+        payloads
+    }
+
+    fn material_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let crp = Crp::parse(bytes).unwrap();
+        crp.material_entries
+            .iter()
+            .map(|entry| crp.entry_data(bytes, entry).unwrap().to_vec())
+            .collect()
+    }
+
+    fn terrain_height(
+        object_id: usize,
+        vertex_id: usize,
+        world_y: f32,
+    ) -> terrain_edit::TerrainHeightAssignment {
+        terrain_edit::TerrainHeightAssignment {
+            vertex: terrain_edit::TerrainVertexRef {
+                object_id,
+                mesh_id: 0,
+                vertex_id,
+            },
+            world_y,
+        }
+    }
+
+    fn terrain_matches(point: [f32; 3], expected: [f32; 3]) -> bool {
+        point.into_iter().zip(expected).all(|(left, right)| {
+            (left - right).abs()
+                <= terrain_edit::TERRAIN_WORLD_TOLERANCE_M
+                    + terrain_edit::TERRAIN_WORLD_RELATIVE_TOLERANCE * left.abs().max(right.abs())
+        })
+    }
+
+    fn encoded_terrain_geometry(
+        document: &Document,
+        object_id: usize,
+    ) -> nfs_formats::crp::ArticleGeometry {
+        let bytes = document.gameplay_geometry_bytes().unwrap();
+        let crp = Crp::parse(&bytes).unwrap();
+        let tag = match document.object(object_id).unwrap().source {
+            MeshKey::Scn(tag) => tag,
+            other => panic!("terrain object {object_id} has source {other:?}"),
+        };
+        let articles = crp.articles(&bytes).unwrap();
+        for article in &articles {
+            let Some(entry) = article.level(tags::BASE) else {
+                continue;
+            };
+            let base =
+                Base::parse(crp.entry_data(&bytes, entry).unwrap(), entry.data_offset()).unwrap();
+            if base.is_library() && base.tag_u32() == tag {
+                return crp.article_geometry(&bytes, article).unwrap();
+            }
+        }
+        panic!("no encoded article for terrain object {object_id}");
+    }
+
     fn shared_mesh_fixture_with(root: &Path, geometry: Vec<u8>) -> Document {
         let mut document = document(root);
         let scene = shared_mesh_scene();
@@ -4106,6 +4469,163 @@ pub(crate) mod tests {
             assert_eq!(document.scene_bytes().unwrap(), edited_scene);
             assert_eq!(document.gameplay_geometry_bytes().unwrap(), edited_geometry);
         }
+    }
+
+    #[test]
+    fn terrain_height_edit_updates_buffers_and_leaves_gameplay_bytes_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = terrain_fixture(root.path());
+        let before_geometry = document.gameplay_geometry_bytes().unwrap();
+        let before_edges = document.edges.as_ref().unwrap().serialize().unwrap();
+        let before_world = non_visual_article_payloads(&before_geometry);
+        let before_materials = material_payloads(&before_geometry);
+        let before_generation = document.import_generation();
+        assert!(!before_world.is_empty());
+        assert!(document.gameplay.route.is_none());
+
+        let request = terrain_edit::TerrainHeightRequest {
+            object_ids: vec![0, 1, 2],
+            heights: vec![terrain_height(0, 8, 1.25)],
+        };
+        let result = document.edit_terrain(&request).unwrap();
+        assert!(result.changed);
+        assert_eq!(result.revision, 1);
+        assert_eq!(result.moved_vertices, 3);
+        assert_eq!(result.object_ids, vec![0, 1, 2]);
+        assert_eq!(result.applied.len(), 1);
+        assert_eq!(result.applied[0].world_y, 1.25);
+        assert_eq!(result.applied[0].vertices.len(), 3);
+        assert_eq!(result.assets.len(), 3);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(3));
+        assert!(document.import_generation() > before_generation);
+        assert!(
+            result
+                .assets
+                .iter()
+                .all(|asset| document.mesh_assets.contains_key(&asset.tag))
+        );
+        for (object_id, asset) in result.object_ids.iter().zip(&result.assets) {
+            assert_eq!(
+                document.object(*object_id).unwrap().source,
+                MeshKey::Scn(asset.tag)
+            );
+            assert_ne!(asset.tag, TERRAIN_TAG);
+        }
+
+        // Each edited tile re-encodes the raised junction point, recomputed
+        // normals and a bounds sphere that contains the new geometry.
+        let joined = [4.0, 1.25, 4.0];
+        for object_id in 0..3 {
+            let geometry = encoded_terrain_geometry(&document, object_id);
+            assert!(geometry.primitives.iter().all(|primitive| {
+                primitive.normals.len() == primitive.positions.len()
+                    && primitive.sphere[1] > 0.0
+                    && primitive.positions.iter().all(|position| {
+                        let centre = glam::Vec3::new(
+                            primitive.sphere[0],
+                            primitive.sphere[1],
+                            primitive.sphere[2],
+                        );
+                        glam::Vec3::from_array(*position).distance(centre)
+                            <= primitive.sphere[3] + 1e-5
+                    })
+            }));
+            assert!(
+                geometry
+                    .primitives
+                    .iter()
+                    .any(|primitive| primitive.sphere[3] > 2.0),
+                "raised terrain must refresh its bounds"
+            );
+        }
+
+        // Re-inspecting the encoded geometry proves the seams survive the full
+        // edit cycle: both junction seams still carry the raised world point.
+        let edited_bytes = document.gameplay_geometry_bytes().unwrap();
+        let edited_crp = Crp::parse(&edited_bytes).unwrap();
+        let inspection = terrain_edit::inspect_terrain(
+            &edited_crp,
+            &edited_bytes,
+            &document.objects,
+            &[0, 1, 2],
+        )
+        .unwrap();
+        assert!(inspection.require_unambiguous().is_ok());
+        assert_eq!(inspection.seams.len(), 4);
+        let raised_seams = inspection
+            .seams
+            .iter()
+            .filter(|seam| {
+                seam.world
+                    .iter()
+                    .any(|point| terrain_matches(*point, joined))
+            })
+            .count();
+        assert_eq!(raised_seams, 2);
+        for tile in &inspection.tiles {
+            assert!(tile.editable);
+            assert!(
+                tile.meshes[0]
+                    .vertices
+                    .iter()
+                    .any(|vertex| terrain_matches(vertex.world, joined))
+            );
+        }
+
+        // Terrain is visual-only: the world article, its materials and the
+        // collision/gameplay streams keep their exact payloads.
+        assert_eq!(non_visual_article_payloads(&edited_bytes), before_world);
+        assert_eq!(material_payloads(&edited_bytes), before_materials);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            before_edges
+        );
+        assert!(document.gameplay.route.is_none());
+
+        // One undo restores every tile; redo reapplies the shared height.
+        document.undo();
+        assert_eq!(document.revision(), 2);
+        assert_eq!(document.history_lengths(), (0, 1));
+        assert!(document.mesh_assets.is_empty());
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), before_geometry);
+        assert!(document.import_generation() > before_generation);
+        document.redo();
+        assert_eq!(document.revision(), 3);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.mesh_assets.len(), 3);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), edited_bytes);
+
+        // A later height reuses each tile's active private tag instead of
+        // allocating another article version namespace.
+        let raised_vertex = inspection.tiles[0].meshes[0]
+            .vertices
+            .iter()
+            .find(|vertex| terrain_matches(vertex.world, joined))
+            .unwrap()
+            .vertex_id;
+        let second = document
+            .edit_terrain(&terrain_edit::TerrainHeightRequest {
+                object_ids: vec![0, 1, 2],
+                heights: vec![terrain_height(0, raised_vertex, 1.5)],
+            })
+            .unwrap();
+        assert!(second.changed);
+        assert_eq!(second.revision, 4);
+        assert_eq!(
+            second
+                .assets
+                .iter()
+                .map(|asset| asset.tag)
+                .collect::<Vec<_>>(),
+            result
+                .assets
+                .iter()
+                .map(|asset| asset.tag)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(document.mesh_assets.len(), 3);
+        assert_eq!(document.history_lengths(), (2, 0));
     }
 
     #[test]

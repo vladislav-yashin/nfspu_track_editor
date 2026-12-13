@@ -74,6 +74,18 @@
 //! against the requested world points within the documented world tolerance.
 //! The returned [`TerrainHeightPlan`] therefore contains only heights that
 //! survive encoding; the caller decides whether and how to commit them.
+//!
+//! # Normals and bounds
+//!
+//! Height application goes through the shared mesh-editor batch, so vertex
+//! normals are recomputed from the edited triangles with CRP's clockwise
+//! winding and area weighting, and each packed primitive's bounding sphere is
+//! recomputed with the writer's min/max centre and farthest-position radius.
+//! Encoding verification decodes the private article again and checks every
+//! encoded normal against that winding convention and every encoded sphere
+//! against its packed positions. A height therefore cannot be planned with
+//! stale normals or bounds, and the viewport-facing buffers stay consistent
+//! with the geometry that is eventually committed.
 
 use crate::{
     crp_export::{self, NewPart, imported_asset_tags},
@@ -85,7 +97,7 @@ use crate::{
 };
 use anyhow::Result;
 use glam::{DMat4, DVec3, Vec3};
-use nfs_formats::crp::Crp;
+use nfs_formats::crp::{ArticleGeometry, Crp, Primitive};
 use serde::Serialize;
 use std::{
     cmp::Ordering,
@@ -396,6 +408,27 @@ pub struct TerrainHeightPlan {
     pub moved_vertices: usize,
     pub applied: Vec<TerrainAppliedHeight>,
     pub meshes: Vec<TerrainMeshEdit>,
+}
+
+/// Result of one undoable terrain height edit at the document layer.
+#[derive(Debug, Serialize)]
+pub struct TerrainEditResult {
+    pub revision: u64,
+    pub changed: bool,
+    pub moved_vertices: usize,
+    /// Every affected object, in stable object order.
+    pub object_ids: Vec<usize>,
+    /// The applied heights, including the seam-set copies each one moved.
+    pub applied: Vec<TerrainAppliedHeight>,
+    pub assets: Vec<mesh_edit::MeshAssetSummary>,
+}
+
+/// Shared document mutation used by the terrain tool and batch tooling.
+///
+/// The implementation validates and encodes the whole batch before it commits,
+/// and records exactly one undoable revision for every changed request.
+pub trait TerrainEditDocument {
+    fn edit_terrain(&mut self, request: &TerrainHeightRequest) -> Result<TerrainEditResult>;
 }
 
 /// Read-only result of selecting terrain tiles.
@@ -1107,7 +1140,8 @@ fn verification_error(
 }
 
 /// Packs one edited placement into a private article, decodes it again and
-/// verifies that every requested world point survives encoding.
+/// verifies that every requested world point survives encoding together with
+/// the recomputed normals and bounds.
 fn verify_encoded_heights(
     edited: &EditedPlacement,
     tile: &TerrainTile,
@@ -1123,7 +1157,7 @@ fn verify_encoded_heights(
                 format!("Encoded terrain edit could not be assembled: {error:#}"),
             )
         })?;
-    let mut points = encoded_world_points(&asset, tile, crp, data).map_err(|error| {
+    let (geometry, mut points) = encoded_geometry(&asset, tile, crp, data).map_err(|error| {
         verification_error(
             edited,
             "encode_failed",
@@ -1167,15 +1201,199 @@ fn verify_encoded_heights(
             .into());
         }
     }
+    verify_encoded_normals_and_bounds(edited, &geometry)?;
     Ok(())
 }
 
-fn encoded_world_points(
+/// Checks the encoded primitives against the normal and bound conventions the
+/// mesh writer and viewport use.
+fn verify_encoded_normals_and_bounds(
+    edited: &EditedPlacement,
+    geometry: &ArticleGeometry,
+) -> Result<()> {
+    let mut normals = BTreeMap::new();
+    for vertex in &edited.mesh.vertices {
+        if let Some(normal) = edited.normals.get(&vertex.vertex_id) {
+            normals.insert(vertex.position.to_array().map(f32::to_bits), *normal);
+        }
+    }
+    for (primitive_index, primitive) in geometry.primitives.iter().enumerate() {
+        let expected_sphere = expected_primitive_sphere(&primitive.positions);
+        for (axis, (actual, expected)) in primitive.sphere.iter().zip(expected_sphere).enumerate() {
+            if !close_enough(*actual, expected) {
+                return Err(verification_error(
+                    edited,
+                    "verification_failed",
+                    format!(
+                        "Encoded terrain edit for object {} mesh {} primitive {primitive_index} has sphere axis {axis} = {actual}, but the packed positions need {expected}",
+                        edited.object_id, edited.mesh.mesh_id
+                    ),
+                )
+                .into());
+            }
+        }
+        verify_primitive_normals(edited, primitive_index, primitive, &normals)?;
+    }
+    Ok(())
+}
+
+/// Verifies that an encoded primitive carries the recomputed, area-weighted
+/// unit normals for CRP's clockwise winding.
+fn verify_primitive_normals(
+    edited: &EditedPlacement,
+    primitive_index: usize,
+    primitive: &Primitive,
+    normals: &BTreeMap<[u32; 3], Vec3>,
+) -> Result<()> {
+    if primitive.positions.is_empty() {
+        return Ok(());
+    }
+    let corners: Vec<usize> = if primitive.vertex_indices.is_empty() {
+        (0..primitive.positions.len()).collect()
+    } else {
+        primitive
+            .vertex_indices
+            .iter()
+            .map(|&index| usize::from(index))
+            .collect()
+    };
+    if corners.len() < 3
+        || !corners.len().is_multiple_of(3)
+        || corners
+            .iter()
+            .any(|&index| index >= primitive.positions.len())
+    {
+        return Err(verification_error(
+            edited,
+            "verification_failed",
+            format!(
+                "Encoded terrain edit for object {} mesh {} primitive {primitive_index} has an invalid corner stream",
+                edited.object_id, edited.mesh.mesh_id
+            ),
+        )
+        .into());
+    }
+    let mut sums = vec![Vec3::ZERO; primitive.positions.len()];
+    for triangle in corners.as_chunks::<3>().0 {
+        let [a, b, c] = [triangle[0], triangle[1], triangle[2]]
+            .map(|index| Vec3::from_array(primitive.positions[index]));
+        let normal = (c - a).cross(b - a);
+        if !normal.is_finite() || normal.length_squared() == 0.0 {
+            continue;
+        }
+        for &index in triangle {
+            sums[index] += normal;
+        }
+    }
+    let expected: Vec<Option<Vec3>> = sums
+        .iter()
+        .map(|sum| {
+            let length = sum.length();
+            (length.is_finite() && length > 0.0).then(|| *sum / length)
+        })
+        .collect();
+    if primitive.normals.is_empty() {
+        let available = primitive
+            .positions
+            .iter()
+            .all(|position| normals.contains_key(&position.map(f32::to_bits)));
+        if available {
+            return Err(verification_error(
+                edited,
+                "verification_failed",
+                format!(
+                    "Encoded terrain edit for object {} mesh {} primitive {primitive_index} lost its recomputed normals",
+                    edited.object_id, edited.mesh.mesh_id
+                ),
+            )
+            .into());
+        }
+        return Ok(());
+    }
+    if primitive.normals.len() != primitive.positions.len() {
+        return Err(verification_error(
+            edited,
+            "verification_failed",
+            format!(
+                "Encoded terrain edit for object {} mesh {} primitive {primitive_index} has {} normals for {} positions",
+                edited.object_id,
+                edited.mesh.mesh_id,
+                primitive.normals.len(),
+                primitive.positions.len()
+            ),
+        )
+        .into());
+    }
+    for (index, encoded) in primitive.normals.iter().enumerate() {
+        let encoded = Vec3::from_array(*encoded);
+        let Some(recomputed) = expected[index] else {
+            return Err(verification_error(
+                edited,
+                "verification_failed",
+                format!(
+                    "Encoded terrain edit for object {} mesh {} primitive {primitive_index} stored a normal for cancelling position {index}",
+                    edited.object_id, edited.mesh.mesh_id
+                ),
+            )
+            .into());
+        };
+        if !encoded.is_finite()
+            || (encoded.length() - 1.0).abs() > 1e-4
+            || encoded.distance(recomputed) > 1e-5
+        {
+            return Err(verification_error(
+                edited,
+                "verification_failed",
+                format!(
+                    "Encoded terrain edit for object {} mesh {} primitive {primitive_index} position {index} has normal {encoded}, but the edited winding needs {recomputed}",
+                    edited.object_id, edited.mesh.mesh_id
+                ),
+            )
+            .into());
+        }
+        if let Some(expected) = normals.get(&primitive.positions[index].map(f32::to_bits))
+            && encoded.distance(*expected) > 1e-5
+        {
+            return Err(verification_error(
+                edited,
+                "verification_failed",
+                format!(
+                    "Encoded terrain edit for object {} mesh {} primitive {primitive_index} position {index} dropped the recomputed normal {expected}",
+                    edited.object_id, edited.mesh.mesh_id
+                ),
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// The writer's bounding sphere: min/max centre and farthest packed position.
+fn expected_primitive_sphere(positions: &[[f32; 3]]) -> [f32; 4] {
+    if positions.is_empty() {
+        return [0.0; 4];
+    }
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for position in positions {
+        let position = Vec3::from_array(*position);
+        min = min.min(position);
+        max = max.max(position);
+    }
+    let centre = (min + max) * 0.5;
+    [centre.x, centre.y, centre.z, max.distance(centre)]
+}
+
+fn close_enough(actual: f32, expected: f32) -> bool {
+    (actual - expected).abs() <= 1e-5 * actual.abs().max(expected.abs()).max(1.0)
+}
+
+fn encoded_geometry(
     asset: &PrivateMeshAsset,
     tile: &TerrainTile,
     crp: &Crp,
     data: &[u8],
-) -> Result<Vec<[f32; 3]>> {
+) -> Result<(ArticleGeometry, Vec<[f32; 3]>)> {
     let materials = crp
         .material_entries
         .iter()
@@ -1195,12 +1413,13 @@ fn encoded_world_points(
         .frame
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("The inspected tile has no placement frame"))?;
-    Ok(geometry
+    let points = geometry
         .primitives
         .iter()
         .flat_map(|primitive| primitive.positions.iter().copied())
         .map(|position| frame.world(Vec3::from_array(position)).to_array())
-        .collect())
+        .collect();
+    Ok((geometry, points))
 }
 
 /// Classifies and decodes the explicitly selected tiles without changing any
@@ -2343,6 +2562,16 @@ mod tests {
         object: &Object,
         bytes: &[u8],
     ) -> Vec<[f32; 3]> {
+        encoded_geometry_for(edited, object, bytes).1
+    }
+
+    /// The decoded private article and its world positions, so tests can check
+    /// the recomputed normals and bounds that a viewport would consume.
+    fn encoded_geometry_for(
+        edited: &EditedPlacement,
+        object: &Object,
+        bytes: &[u8],
+    ) -> (ArticleGeometry, Vec<[f32; 3]>) {
         let crp = Crp::parse(bytes).unwrap();
         let asset = PrivateMeshAsset::from_edit(edited, edited.asset_tag, &crp, bytes).unwrap();
         let materials = crp
@@ -2357,12 +2586,48 @@ mod tests {
             .article_geometry(&encoded_bytes, &articles[0])
             .unwrap();
         let frame = PlacementFrame::new(object).unwrap();
-        geometry
+        let world = geometry
             .primitives
             .iter()
             .flat_map(|primitive| primitive.positions.iter().copied())
             .map(|position| frame.world(Vec3::from_array(position)).to_array())
-            .collect()
+            .collect();
+        (geometry, world)
+    }
+
+    fn edited_world_pair(
+        plan: &TerrainHeightPlan,
+        object: &Object,
+        object_id: usize,
+        vertex_ids: [usize; 2],
+    ) -> [[f32; 3]; 2] {
+        vertex_ids
+            .map(|vertex_id| world_of(object, edited_vertex(plan, object_id, vertex_id).position))
+    }
+
+    fn assert_pairs_match(left: [[f32; 3]; 2], right: [[f32; 3]; 2]) {
+        assert!(
+            (world_points_match(left[0], right[0]) && world_points_match(left[1], right[1]))
+                || (world_points_match(left[0], right[1]) && world_points_match(left[1], right[0])),
+            "edited seam endpoints {left:?} and {right:?} no longer match"
+        );
+    }
+
+    fn assert_writer_sphere(positions: &[[f32; 3]], sphere: [f32; 4]) {
+        let expected = expected_primitive_sphere(positions);
+        for (actual, expected) in sphere.into_iter().zip(expected) {
+            assert!(
+                close_enough(actual, expected),
+                "encoded sphere {actual} does not match the recomputed bound {expected}"
+            );
+        }
+        let centre = Vec3::new(sphere[0], sphere[1], sphere[2]);
+        for position in positions {
+            assert!(
+                Vec3::from_array(*position).distance(centre) <= sphere[3] + 1e-5,
+                "encoded sphere {sphere:?} excludes {position:?}"
+            );
+        }
     }
 
     fn assert_encoded_point(points: &[[f32; 3]], expected: [f32; 3]) {
@@ -2833,6 +3098,175 @@ mod tests {
         assert!(unchanged.meshes.is_empty());
         assert_eq!(bytes, before_bytes);
         assert_eq!(format!("{objects:?}"), before_objects);
+    }
+
+    #[test]
+    fn rotated_tile_seams_stay_sealed_through_heights_normals_and_bounds() {
+        let tag = b"I001";
+        let bytes = crp(vec![imported_grid_article(tag)], &[*b"tile"]);
+        // The second tile is yaw-rotated by 90 degrees and sits above tile 0,
+        // so its local right edge joins tile 0's top edge.
+        let objects = vec![
+            tile_object(0, tag, [0.0; 3], [0.0; 3]),
+            tile_object(1, tag, [0.0, 0.0, 8.0], [0.0, 90.0, 0.0]),
+        ];
+        let inspection = inspect(&bytes, &objects, &[0, 1]).unwrap();
+        assert!(inspection.require_unambiguous().is_ok());
+        assert_eq!(inspection.seams.len(), 2);
+        let rotated = &inspection.tiles[1];
+        assert_eq!(boundary(rotated, [2, 5]).status, BoundaryStatus::Seam);
+        assert_eq!(boundary(rotated, [5, 8]).status, BoundaryStatus::Seam);
+
+        let seam_request = request(&[0, 1], vec![height(0, 0, 7, 1.0)]);
+        let seam_plan = plan(&bytes, &objects, &seam_request).unwrap();
+        assert!(seam_plan.changed);
+        assert_eq!(seam_plan.moved_vertices, 2);
+        assert_eq!(
+            seam_plan.applied[0].vertices,
+            vec![
+                TerrainVertexRef {
+                    object_id: 0,
+                    mesh_id: 0,
+                    vertex_id: 7,
+                },
+                TerrainVertexRef {
+                    object_id: 1,
+                    mesh_id: 0,
+                    vertex_id: 5,
+                },
+            ]
+        );
+
+        let joined = [2.0, 1.0, 4.0];
+        let unchanged_corner = [4.0, 0.0, 4.0];
+        for (object_id, vertex_id) in [(0, 7), (1, 5)] {
+            let object = &objects[object_id];
+            let edited = edited_vertex(&seam_plan, object_id, vertex_id);
+            assert!(world_points_match(
+                joined,
+                world_of(object, edited.position)
+            ));
+            let edit = seam_plan
+                .meshes
+                .iter()
+                .find(|edit| edit.object_id == object_id)
+                .unwrap();
+            let normal = edit.edited.normals[&vertex_id];
+            assert!((normal.length() - 1.0).abs() < 1e-5);
+            assert!(
+                normal.y < 0.999,
+                "a raised corner must tilt its vertex normal: {normal}"
+            );
+            let (geometry, points) = encoded_geometry_for(&edit.edited, object, &bytes);
+            assert_encoded_point(&points, joined);
+            assert_encoded_point(&points, unchanged_corner);
+            for primitive in &geometry.primitives {
+                assert_eq!(primitive.normals.len(), primitive.positions.len());
+                assert_writer_sphere(&primitive.positions, primitive.sphere);
+            }
+            assert!(
+                geometry
+                    .primitives
+                    .iter()
+                    .any(|primitive| primitive.sphere[1] > 0.0 && primitive.sphere[3] > 2.0),
+                "the raised tile must carry updated bounds"
+            );
+        }
+
+        // Both decoded private articles still reproduce the seam endpoints, so
+        // the rotated join survives the full edit cycle.
+        let left = edited_world_pair(&seam_plan, &objects[0], 0, [7, 8]);
+        let right = edited_world_pair(&seam_plan, &objects[1], 1, [5, 8]);
+        assert_pairs_match(left, right);
+    }
+
+    #[test]
+    fn three_tile_corner_junction_moves_every_copy_and_keeps_seams_sealed() {
+        let tag = b"I001";
+        let bytes = crp(vec![imported_grid_article(tag)], &[*b"tile"]);
+        // Tile 2 is rotated by 90 degrees and sits above tile 0. Its local
+        // right edge meets tile 0's top edge, while tile 1's left edge meets
+        // tile 0's right edge, so tile 0 vertex 8, tile 1 vertex 6 and tile 2
+        // vertex 8 are three copies of the same world-position corner joined
+        // by two non-overlapping seam edges.
+        let objects = vec![
+            tile_object(0, tag, [0.0; 3], [0.0; 3]),
+            tile_object(1, tag, [4.0, 0.0, 0.0], [0.0; 3]),
+            tile_object(2, tag, [0.0, 0.0, 8.0], [0.0, 90.0, 0.0]),
+        ];
+        let inspection = inspect(&bytes, &objects, &[0, 1, 2]).unwrap();
+        assert!(inspection.require_unambiguous().is_ok());
+        assert_eq!(inspection.seams.len(), 4);
+        assert_eq!(
+            boundary(&inspection.tiles[0], [7, 8]).status,
+            BoundaryStatus::Seam
+        );
+        assert_eq!(
+            boundary(&inspection.tiles[0], [5, 8]).status,
+            BoundaryStatus::Seam
+        );
+        assert_eq!(
+            boundary(&inspection.tiles[1], [3, 6]).status,
+            BoundaryStatus::Seam
+        );
+        assert_eq!(
+            boundary(&inspection.tiles[2], [5, 8]).status,
+            BoundaryStatus::Seam
+        );
+
+        let junction_request = request(&[0, 1, 2], vec![height(0, 0, 8, 1.25)]);
+        let junction_plan = plan(&bytes, &objects, &junction_request).unwrap();
+        assert!(junction_plan.changed);
+        assert_eq!(junction_plan.moved_vertices, 3);
+        assert_eq!(junction_plan.applied.len(), 1);
+        assert_eq!(
+            junction_plan.applied[0].vertices,
+            vec![
+                TerrainVertexRef {
+                    object_id: 0,
+                    mesh_id: 0,
+                    vertex_id: 8,
+                },
+                TerrainVertexRef {
+                    object_id: 1,
+                    mesh_id: 0,
+                    vertex_id: 6,
+                },
+                TerrainVertexRef {
+                    object_id: 2,
+                    mesh_id: 0,
+                    vertex_id: 8,
+                },
+            ]
+        );
+
+        let expected = [4.0, 1.25, 4.0];
+        for (object_id, vertex_id) in [(0, 8), (1, 6), (2, 8)] {
+            let object = &objects[object_id];
+            let edited = edited_vertex(&junction_plan, object_id, vertex_id);
+            assert!(world_points_match(
+                expected,
+                world_of(object, edited.position)
+            ));
+            let edit = junction_plan
+                .meshes
+                .iter()
+                .find(|edit| edit.object_id == object_id)
+                .unwrap();
+            let points = encoded_world_points_for(&edit.edited, object, &bytes);
+            assert_encoded_point(&points, expected);
+        }
+
+        // The two seam edges meeting at the junction still pair their raised
+        // endpoints on every tile.
+        assert_pairs_match(
+            edited_world_pair(&junction_plan, &objects[0], 0, [7, 8]),
+            edited_world_pair(&junction_plan, &objects[2], 2, [5, 8]),
+        );
+        assert_pairs_match(
+            edited_world_pair(&junction_plan, &objects[0], 0, [5, 8]),
+            edited_world_pair(&junction_plan, &objects[1], 1, [3, 6]),
+        );
     }
 
     #[test]

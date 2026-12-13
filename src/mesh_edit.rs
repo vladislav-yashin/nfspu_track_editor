@@ -46,6 +46,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
+use nfs_assets::{mesh::article_parts, track::ArticleMeshes};
 use nfs_formats::crp::{ArticleGeometry, Base, Crp, Material, Primitive, prim_type, tags};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -755,6 +756,23 @@ impl PrivateMeshAsset {
 
     pub(crate) fn parts(&self) -> Result<Vec<NewPart>> {
         crp_export::private_article_parts(self.tag, &self.name, &self.geometry)
+    }
+
+    /// Decoded drawable article for the viewport.
+    ///
+    /// The private asset keeps the source CRP material slots, so the caller
+    /// must pass the same material table the effective geometry was assembled
+    /// with. The geometry was round-trip verified when the asset was built.
+    pub fn article(&self) -> ArticleMeshes {
+        ArticleMeshes {
+            name: self.name.clone(),
+            lods: vec![(0, article_parts(&self.geometry, 0, &mut 0))],
+            transform: Mat4::IDENTITY,
+            tag: self.tag,
+            animation: None,
+            index: 0,
+            collides: false,
+        }
     }
 
     fn validate_roundtrip(&self, materials: &[NewPart]) -> Result<()> {
