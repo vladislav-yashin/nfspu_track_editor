@@ -8,7 +8,7 @@
 
 ## 2. Editor integration
 
-- [ ] 2.1 After group 1 and `add-mcp-edit-history`, register `edit_terrain` and document requests in README. Exercise discovery and examples over streamable HTTP including stale contexts, no-ops, undo, redo and rollback.
+- [x] 2.1 After group 1 and `add-mcp-edit-history`, register `edit_terrain` and document requests in README. Exercise discovery and examples over streamable HTTP including stale contexts, no-ops, undo, redo and rollback.
 - [ ] 2.2 After 2.1, stage and reopen a pair of tiles meeting at the requested world height. Verify dirty state, rejection of partial saves and unchanged source files.
 
 ## 3. Regression

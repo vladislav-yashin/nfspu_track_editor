@@ -1111,6 +1111,17 @@ impl Document {
         })
     }
 
+    /// Reads the effective terrain selection without mutating the document.
+    ///
+    /// The inspection is built from the same working geometry a height plan
+    /// uses, so its revision-scoped IDs, seam states and eligibility match the
+    /// later write request at this revision.
+    pub fn inspect_terrain(&self, object_ids: &[usize]) -> Result<terrain_edit::TerrainInspection> {
+        let bytes = self.gameplay_geometry_bytes()?;
+        let crp = Crp::parse(&bytes).context("Cannot parse the effective track geometry")?;
+        terrain_edit::inspect_terrain(&crp, &bytes, &self.objects, object_ids)
+    }
+
     /// Applies one bounded terrain height batch as one undoable edit.
     ///
     /// The plan is built from the same effective geometry an inspection reads,
@@ -3816,12 +3827,12 @@ pub(crate) mod tests {
         }
     }
 
-    fn terrain_geometry() -> Vec<u8> {
+    fn terrain_geometry_with_libraries(libraries: &[(u32, u32, &[u8])]) -> Vec<u8> {
         use crate::crp_export::{NewPart, floats, primitive_parts, sort_parts, write_circuit};
         use nfs_formats::crp::{Primitive, prim_type, tags};
 
         // A world article stays the road/physics stream and must survive a
-        // visual terrain edit. The library article is the imported grid tile.
+        // visual terrain edit. Each library article is one selected tile.
         let mut world_base = vec![0; 112];
         world_base[68..72].copy_from_slice(b"WRLD");
         let mut world = vec![
@@ -3847,32 +3858,36 @@ pub(crate) mod tests {
             .unwrap(),
         );
 
-        let mut base = vec![0; 112];
-        base[..4].copy_from_slice(&0x8650_u32.to_le_bytes());
-        base[68..72].copy_from_slice(&TERRAIN_TAG.to_le_bytes());
-        let mut imported = vec![
-            NewPart::level(tags::BASE, base),
-            NewPart::level(tags::NAME, b"Terrain tile\0".to_vec()),
-            NewPart::part(tags::TR, 0, 1, floats(glam::Mat4::IDENTITY.to_cols_array())),
-        ];
-        imported.extend(primitive_parts(&[terrain_grid_primitive()]).unwrap());
-        sort_parts(&mut imported[2..]);
+        let mut articles = vec![world];
+        for &(flags, tag, name) in libraries {
+            let mut base = vec![0; 112];
+            base[..4].copy_from_slice(&flags.to_le_bytes());
+            base[68..72].copy_from_slice(&tag.to_le_bytes());
+            let mut library = vec![
+                NewPart::level(tags::BASE, base),
+                NewPart::level(tags::NAME, name.to_vec()),
+                NewPart::part(tags::TR, 0, 1, floats(glam::Mat4::IDENTITY.to_cols_array())),
+            ];
+            library.extend(primitive_parts(&[terrain_grid_primitive()]).unwrap());
+            sort_parts(&mut library[2..]);
+            articles.push(library);
+        }
 
         let mut material = vec![0; 76];
         material[..4].copy_from_slice(&1u32.to_le_bytes());
         material[4..8].copy_from_slice(&4u32.to_le_bytes());
         material[16..22].copy_from_slice(b"Opaque");
         material[40..44].copy_from_slice(b"tile");
-        write_circuit(
-            vec![world, imported],
-            vec![NewPart::part(tags::MT, 0, 1, material)],
-        )
-        .unwrap()
+        write_circuit(articles, vec![NewPart::part(tags::MT, 0, 1, material)]).unwrap()
+    }
+
+    fn terrain_geometry() -> Vec<u8> {
+        terrain_geometry_with_libraries(&[(0x8650, TERRAIN_TAG, b"Terrain tile\0")])
     }
 
     /// Three imported tiles in the positive 3-tile corner junction: tile 0 at
     /// the origin, tile 1 to its right and tile 2 yaw-rotated by 90 degrees.
-    fn terrain_fixture(root: &Path) -> Document {
+    pub(crate) fn terrain_fixture(root: &Path) -> Document {
         let mut document = document(root);
         let scene = mesh_scene(&[
             (TERRAIN_TAG, "Terrain tile 0"),
@@ -3903,6 +3918,80 @@ pub(crate) mod tests {
         }
         document.files.edg = Some(PathBuf::from("GameData/Track/coastal.edg"));
         document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        document.set_objects_mode(true);
+        document
+    }
+
+    const NATIVE_TERRAIN_TAG: u32 = u32::from_le_bytes(*b"NATV");
+
+    /// One imported tile at the origin beside a native layout that stays
+    /// read-only, so the shared edge is a protected boundary.
+    pub(crate) fn terrain_protected_fixture(root: &Path) -> Document {
+        let mut document = document(root);
+        let scene = mesh_scene(&[
+            (TERRAIN_TAG, "Terrain tile"),
+            (NATIVE_TERRAIN_TAG, "Native tile"),
+        ]);
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        objects[0].transform = Transform::new([0.0; 3]);
+        objects[1].transform = Transform {
+            position: [4.0, 0.0, 0.0],
+            rotation_degrees: [0.0; 3],
+        };
+        document.load_objects(
+            objects,
+            Some(scene.into_bytes()),
+            terrain_geometry_with_libraries(&[
+                (0x8650, TERRAIN_TAG, b"Terrain tile\0"),
+                (0x8000, NATIVE_TERRAIN_TAG, b"Native tile\0"),
+            ]),
+        );
+        document.set_objects_mode(true);
+        document
+    }
+
+    /// Three imported tiles whose boundaries overlap within the world
+    /// tolerance, so the shared edges are ambiguous and reject any height.
+    pub(crate) fn terrain_ambiguous_fixture(root: &Path) -> Document {
+        let mut document = document(root);
+        let scene = mesh_scene(&[
+            (TERRAIN_TAG, "Terrain tile 0"),
+            (TERRAIN_TAG, "Terrain tile 1"),
+            (TERRAIN_TAG, "Terrain tile 2"),
+        ]);
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        let placements = [
+            Transform::new([0.0; 3]),
+            Transform {
+                position: [4.0005, 0.0, 0.0],
+                rotation_degrees: [0.0; 3],
+            },
+            Transform {
+                position: [4.0015, 0.0, 0.0],
+                rotation_degrees: [0.0; 3],
+            },
+        ];
+        for (object, transform) in objects.iter_mut().zip(placements) {
+            object.transform = transform;
+        }
+        document.load_objects(objects, Some(scene.into_bytes()), terrain_geometry());
+        document.set_objects_mode(true);
+        document
+    }
+
+    /// One singular and one tilted imported placement, both read-only.
+    pub(crate) fn terrain_unsupported_transform_fixture(root: &Path) -> Document {
+        let mut document = document(root);
+        let tag = TERRAIN_TAG;
+        let scene = format!(
+            "GEOM_ELEMENT 5\r\n0 0 0\r\n0 0 0 0 0 0 0 0 0\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\nSingular terrain\r\n\r\nGEOM_ELEMENT 5\r\n4 0 0\r\n1 0 0 0 1 0 0 0 1\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\nTilted terrain\r\n"
+        );
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        objects[1].transform.rotation_degrees = [20.0, 0.0, 0.0];
+        document.load_objects(objects, Some(scene.into_bytes()), terrain_geometry());
         document.set_objects_mode(true);
         document
     }

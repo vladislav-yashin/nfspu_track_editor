@@ -21,6 +21,11 @@ use crate::{
     },
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     objects::ScaleError,
+    terrain_edit::{
+        self, BoundaryStatus, MAX_TERRAIN_HEIGHTS, MAX_TERRAIN_TILES, TerrainError,
+        TerrainHeightAssignment, TerrainHeightRequest, TerrainInspection, TerrainTile,
+        TerrainVertexRef,
+    },
     textures::MAX_PNG_BYTES,
     track_geometry::{self, SliceAvailability, SliceSource, TrackSnapshot},
     viewport::{
@@ -52,6 +57,7 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     net::{Ipv4Addr, TcpListener},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -1064,6 +1070,129 @@ fn mesh_request_error(code: &'static str, message: impl Into<String>) -> anyhow:
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+struct EditTerrainRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// Explicit terrain tile selection from list_objects. Every tile and
+    /// vertex reference in the request is scoped to these object IDs.
+    object_ids: Vec<usize>,
+    /// Inspect mode: one of `tiles`, `meshes`, `vertices`, `boundaries` or
+    /// `seams`. Omit together with offset and limit for write mode.
+    section: Option<String>,
+    /// Inspect mode: zero-based entry index across the whole selection.
+    offset: Option<u64>,
+    /// Inspect mode: number of entries to return, from 1 to 256.
+    limit: Option<u64>,
+    /// Write mode: bounded absolute world-Y assignments by inspected vertex ID.
+    heights: Option<Vec<EditTerrainHeightRequest>>,
+}
+
+/// One typed absolute world height in a write-mode batch.
+///
+/// `world_y` stays a raw JSON value until the handler validates it, so a
+/// non-number or non-finite input becomes a structured `invalid_height`
+/// instead of a protocol-level parameter error.
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct EditTerrainHeightRequest {
+    object_id: usize,
+    mesh_id: usize,
+    vertex_id: usize,
+    /// Absolute world-space Y in metres.
+    #[schemars(with = "f64")]
+    world_y: Value,
+}
+
+impl EditTerrainHeightRequest {
+    fn assignment(&self) -> Result<TerrainHeightAssignment> {
+        let vertex = TerrainVertexRef {
+            object_id: self.object_id,
+            mesh_id: self.mesh_id,
+            vertex_id: self.vertex_id,
+        };
+        let Some(world_y) = self.world_y.as_f64() else {
+            return Err(invalid_terrain_height(
+                &vertex,
+                "non_finite",
+                format!(
+                    "Vertex {} of mesh {} in object {} was assigned a non-finite world height",
+                    self.vertex_id, self.mesh_id, self.object_id
+                ),
+            ));
+        };
+        if !world_y.is_finite() {
+            return Err(invalid_terrain_height(
+                &vertex,
+                "non_finite",
+                format!(
+                    "Vertex {} of mesh {} in object {} was assigned a non-finite world height",
+                    self.vertex_id, self.mesh_id, self.object_id
+                ),
+            ));
+        }
+        if world_y.abs() > f64::from(MAX_MESH_COORDINATE) {
+            return Err(invalid_terrain_height(
+                &vertex,
+                "out_of_bounds",
+                format!(
+                    "World height {world_y} for vertex {} of mesh {} in object {} is outside the ±{MAX_MESH_COORDINATE} metre terrain envelope",
+                    self.vertex_id, self.mesh_id, self.object_id
+                ),
+            ));
+        }
+        Ok(TerrainHeightAssignment {
+            vertex,
+            world_y: world_y as f32,
+        })
+    }
+}
+
+fn invalid_terrain_height(
+    vertex: &TerrainVertexRef,
+    reason: &'static str,
+    message: String,
+) -> anyhow::Error {
+    TerrainError {
+        code: "invalid_height",
+        message,
+        object_id: Some(vertex.object_id),
+        mesh_id: Some(vertex.mesh_id),
+        edge_id: None,
+        vertex_id: Some(vertex.vertex_id),
+        reason: Some(reason),
+        limit: None,
+        max: None,
+        found: None,
+    }
+    .into()
+}
+
+/// A terrain request-shape failure kept separate from inspection and height
+/// failures so it can be returned with its own structured code.
+#[derive(Debug)]
+struct TerrainRequestError {
+    code: &'static str,
+    message: String,
+}
+
+impl std::fmt::Display for TerrainRequestError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TerrainRequestError {}
+
+fn terrain_request_error(code: &'static str, message: impl Into<String>) -> anyhow::Error {
+    TerrainRequestError {
+        code,
+        message: message.into(),
+    }
+    .into()
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct StageCircuitRequest {
     document_id: String,
     expected_revision: u64,
@@ -2010,6 +2139,443 @@ fn mesh_error(error: anyhow::Error, fallback: &'static str) -> CallToolResult {
         "code": fallback,
         "message": format!("{error:#}"),
     }))
+}
+
+fn terrain_error(error: anyhow::Error, fallback: &'static str) -> CallToolResult {
+    if error.is::<EditConflict>() {
+        return CallToolResult::structured_error(json!({
+            "code": "conflict",
+            "message": format!("{error:#}"),
+        }));
+    }
+    if let Some(request) = error.downcast_ref::<TerrainRequestError>() {
+        return CallToolResult::structured_error(json!({
+            "code": request.code,
+            "message": request.message,
+        }));
+    }
+    if let Some(terrain) = error.downcast_ref::<TerrainError>() {
+        return CallToolResult::structured_error(json!(terrain));
+    }
+    CallToolResult::structured_error(json!({
+        "code": fallback,
+        "message": format!("{error:#}"),
+    }))
+}
+
+const MAX_TERRAIN_PAGE_ENTRIES: u64 = 256;
+const MAX_TERRAIN_PAGE_BYTES: usize = 256 * 1024;
+const TERRAIN_PAGE_METADATA_RESERVE: usize = 4 * 1024;
+
+fn terrain_limits() -> Value {
+    json!({
+        "max_tiles": MAX_TERRAIN_TILES,
+        "max_heights": MAX_TERRAIN_HEIGHTS,
+        "max_moves_per_mesh": MAX_MESH_OPERATIONS,
+        "max_vertices_per_asset": MAX_MESH_VERTICES,
+        "max_polygons_per_asset": MAX_MESH_POLYGONS,
+        "max_primitives_per_asset": MAX_MESH_PRIMITIVES,
+        "max_coordinate": MAX_MESH_COORDINATE,
+        "max_page_entries": MAX_TERRAIN_PAGE_ENTRIES,
+        "max_page_bytes": MAX_TERRAIN_PAGE_BYTES,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TerrainInspectionSection {
+    Tiles,
+    Meshes,
+    Vertices,
+    Boundaries,
+    Seams,
+}
+
+impl TerrainInspectionSection {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "tiles" => Some(Self::Tiles),
+            "meshes" => Some(Self::Meshes),
+            "vertices" => Some(Self::Vertices),
+            "boundaries" => Some(Self::Boundaries),
+            "seams" => Some(Self::Seams),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Tiles => "tiles",
+            Self::Meshes => "meshes",
+            Self::Vertices => "vertices",
+            Self::Boundaries => "boundaries",
+            Self::Seams => "seams",
+        }
+    }
+
+    fn total(self, inspection: &TerrainInspection) -> usize {
+        match self {
+            Self::Tiles => inspection.tiles.len(),
+            Self::Seams => inspection.seams.len(),
+            Self::Meshes => inspection.tiles.iter().map(|tile| tile.meshes.len()).sum(),
+            Self::Vertices => inspection
+                .tiles
+                .iter()
+                .flat_map(|tile| &tile.meshes)
+                .map(|mesh| mesh.vertices.len())
+                .sum(),
+            Self::Boundaries => inspection
+                .tiles
+                .iter()
+                .flat_map(|tile| &tile.meshes)
+                .map(|mesh| mesh.boundaries.len())
+                .sum(),
+        }
+    }
+}
+
+fn locate_terrain_entry(
+    inspection: &TerrainInspection,
+    section: TerrainInspectionSection,
+    mut index: usize,
+) -> Option<(&TerrainTile, &terrain_edit::TerrainMesh, usize)> {
+    for tile in &inspection.tiles {
+        for mesh in &tile.meshes {
+            let count = match section {
+                TerrainInspectionSection::Meshes => 1,
+                TerrainInspectionSection::Vertices => mesh.vertices.len(),
+                TerrainInspectionSection::Boundaries => mesh.boundaries.len(),
+                TerrainInspectionSection::Tiles | TerrainInspectionSection::Seams => return None,
+            };
+            if index < count {
+                return Some((tile, mesh, index));
+            }
+            index -= count;
+        }
+    }
+    None
+}
+
+fn terrain_tile_entry(tile: &TerrainTile) -> Value {
+    let vertex_count: usize = tile.meshes.iter().map(|mesh| mesh.vertices.len()).sum();
+    let boundary_count: usize = tile.meshes.iter().map(|mesh| mesh.boundaries.len()).sum();
+    let mut entry = json!({
+        "object_id": tile.object_id,
+        "editable": tile.editable,
+        "meshes": tile.meshes.len(),
+        "vertices": vertex_count,
+        "boundaries": boundary_count,
+    });
+    if let Some(tag) = tile.asset_tag {
+        entry["asset_tag"] = json!(tag);
+    }
+    if let Some(code) = tile.code {
+        entry["code"] = json!(code);
+    }
+    if let Some(reason) = tile.reason {
+        entry["reason"] = json!(reason);
+    }
+    if let Some(message) = &tile.message {
+        entry["message"] = json!(message);
+    }
+    entry
+}
+
+fn terrain_boundary_reason(status: BoundaryStatus) -> Option<&'static str> {
+    match status {
+        BoundaryStatus::Open => Some("open_boundary"),
+        BoundaryStatus::Seam => None,
+        BoundaryStatus::Protected => Some("protected_neighbor"),
+        BoundaryStatus::Ambiguous => Some("ambiguous_adjacency"),
+    }
+}
+
+fn terrain_seam_membership(
+    inspection: &TerrainInspection,
+) -> BTreeMap<TerrainVertexRef, Vec<usize>> {
+    let mut membership = BTreeMap::<TerrainVertexRef, Vec<usize>>::new();
+    for (seam_id, seam) in inspection.seams.iter().enumerate() {
+        for edge in &seam.edges {
+            let Some(tile) = inspection.tile(edge.object_id) else {
+                continue;
+            };
+            let Some(mesh) = tile.meshes.iter().find(|mesh| mesh.mesh_id == edge.mesh_id) else {
+                continue;
+            };
+            let Some(boundary) = mesh
+                .boundaries
+                .iter()
+                .find(|boundary| boundary.edge_id == edge.edge_id)
+            else {
+                continue;
+            };
+            for &vertex_id in &boundary.vertex_ids {
+                let entry = membership
+                    .entry(TerrainVertexRef {
+                        object_id: edge.object_id,
+                        mesh_id: edge.mesh_id,
+                        vertex_id,
+                    })
+                    .or_default();
+                if entry.last() != Some(&seam_id) {
+                    entry.push(seam_id);
+                }
+            }
+        }
+    }
+    membership
+}
+
+fn terrain_inspection_entry(
+    inspection: &TerrainInspection,
+    section: TerrainInspectionSection,
+    index: usize,
+    membership: &BTreeMap<TerrainVertexRef, Vec<usize>>,
+) -> Value {
+    match section {
+        TerrainInspectionSection::Tiles => terrain_tile_entry(&inspection.tiles[index]),
+        TerrainInspectionSection::Seams => {
+            let seam = &inspection.seams[index];
+            json!({
+                "seam_id": index,
+                "edges": seam.edges,
+                "world": seam.world,
+                "length": seam.length,
+            })
+        }
+        TerrainInspectionSection::Meshes => {
+            let (tile, mesh, _) = locate_terrain_entry(inspection, section, index)
+                .expect("terrain page index within mesh total");
+            let mut entry = json!({
+                "object_id": tile.object_id,
+                "mesh_id": mesh.mesh_id,
+                "article_index": mesh.article_index,
+                "vertex_count": mesh.vertices.len(),
+                "boundary_count": mesh.boundaries.len(),
+            });
+            if let Some(tag) = tile.asset_tag {
+                entry["asset_tag"] = json!(tag);
+            }
+            entry
+        }
+        TerrainInspectionSection::Vertices => {
+            let (tile, mesh, local) = locate_terrain_entry(inspection, section, index)
+                .expect("terrain page index within vertex total");
+            let vertex = &mesh.vertices[local];
+            let mut entry = json!({
+                "object_id": tile.object_id,
+                "mesh_id": mesh.mesh_id,
+                "vertex_id": vertex.vertex_id,
+                "local": vertex.local,
+                "world": vertex.world,
+                "boundary": vertex.boundary,
+                "editable": vertex.editable,
+            });
+            if let Some(tag) = tile.asset_tag {
+                entry["asset_tag"] = json!(tag);
+            }
+            if let Some(protection) = vertex.protection {
+                entry["protection"] = json!(protection);
+            }
+            let seam_ids = membership
+                .get(&TerrainVertexRef {
+                    object_id: tile.object_id,
+                    mesh_id: mesh.mesh_id,
+                    vertex_id: vertex.vertex_id,
+                })
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !seam_ids.is_empty() {
+                entry["seam_ids"] = json!(seam_ids);
+            }
+            entry
+        }
+        TerrainInspectionSection::Boundaries => {
+            let (tile, mesh, local) = locate_terrain_entry(inspection, section, index)
+                .expect("terrain page index within boundary total");
+            let boundary = &mesh.boundaries[local];
+            let mut entry = json!({
+                "object_id": tile.object_id,
+                "mesh_id": mesh.mesh_id,
+                "edge_id": boundary.edge_id,
+                "vertex_ids": boundary.vertex_ids,
+                "world": boundary.world,
+                "status": boundary.status,
+                "neighbors": boundary.neighbors,
+            });
+            if let Some(tag) = tile.asset_tag {
+                entry["asset_tag"] = json!(tag);
+            }
+            if let Some(reason) = terrain_boundary_reason(boundary.status) {
+                entry["reason"] = json!(reason);
+            }
+            entry
+        }
+    }
+}
+
+fn terrain_selection_summary(inspection: &TerrainInspection) -> Value {
+    let editable_tiles = inspection.tiles.iter().filter(|tile| tile.editable).count();
+    let mut protected_boundaries = 0usize;
+    let mut ambiguous_boundaries = 0usize;
+    let mut open_boundaries = 0usize;
+    for boundary in inspection
+        .tiles
+        .iter()
+        .flat_map(|tile| &tile.meshes)
+        .flat_map(|mesh| &mesh.boundaries)
+    {
+        match boundary.status {
+            BoundaryStatus::Seam => {}
+            BoundaryStatus::Open => open_boundaries += 1,
+            BoundaryStatus::Protected => protected_boundaries += 1,
+            BoundaryStatus::Ambiguous => ambiguous_boundaries += 1,
+        }
+    }
+    json!({
+        "editable_tiles": editable_tiles,
+        "read_only_tiles": inspection.tiles.len() - editable_tiles,
+        "open_boundaries": open_boundaries,
+        "protected_boundaries": protected_boundaries,
+        "ambiguous_boundaries": ambiguous_boundaries,
+    })
+}
+
+fn terrain_capabilities(selection: &Value) -> Value {
+    let ambiguous = selection["ambiguous_boundaries"].as_u64().unwrap_or(0) > 0;
+    let editable = selection["editable_tiles"].as_u64().unwrap_or(0) > 0;
+    let write = editable && !ambiguous;
+    let mut capabilities = json!({
+        "write": write,
+        "operations": ["set_world_height"],
+    });
+    if !write {
+        capabilities["reason"] = json!(if ambiguous {
+            "ambiguous_adjacency"
+        } else {
+            "read_only"
+        });
+    }
+    capabilities
+}
+
+fn terrain_inspection_page(
+    document_id: &str,
+    track_id: &str,
+    revision: u64,
+    inspection: &TerrainInspection,
+    section: TerrainInspectionSection,
+    offset: u64,
+    limit: u64,
+) -> Result<Value> {
+    if limit == 0 {
+        return Err(terrain_request_error(
+            "invalid_bounds",
+            "limit must be at least 1",
+        ));
+    }
+    if limit > MAX_TERRAIN_PAGE_ENTRIES {
+        return Err(TerrainError {
+            code: "limit_exceeded",
+            message: format!("limit must not exceed {MAX_TERRAIN_PAGE_ENTRIES} entries per page"),
+            object_id: None,
+            mesh_id: None,
+            edge_id: None,
+            vertex_id: None,
+            reason: None,
+            limit: Some("page_entries"),
+            max: Some(MAX_TERRAIN_PAGE_ENTRIES),
+            found: Some(limit),
+        }
+        .into());
+    }
+    let total_entries = section.total(inspection);
+    let total = u64::try_from(total_entries).context("Terrain page total is not addressable")?;
+    if offset > total {
+        return Err(terrain_request_error(
+            "invalid_bounds",
+            format!(
+                "offset {offset} is outside the {total} entries in {}",
+                section.name()
+            ),
+        ));
+    }
+    let offset_index = usize::try_from(offset).context("Terrain page offset is not addressable")?;
+    let limit_index = usize::try_from(limit).context("Terrain page limit is not addressable")?;
+    let end = total_entries.min(offset_index.saturating_add(limit_index));
+    let membership = terrain_seam_membership(inspection);
+    let mut entries = Vec::new();
+    let mut entry_bytes = 0usize;
+    for index in offset_index..end {
+        let entry = terrain_inspection_entry(inspection, section, index, &membership);
+        let size = serde_json::to_vec(&entry)
+            .context("Cannot size a terrain inspection entry")?
+            .len();
+        if !entries.is_empty()
+            && entry_bytes.saturating_add(size)
+                > MAX_TERRAIN_PAGE_BYTES - TERRAIN_PAGE_METADATA_RESERVE
+        {
+            break;
+        }
+        entry_bytes = entry_bytes.saturating_add(size);
+        entries.push(entry);
+    }
+    let selection = terrain_selection_summary(inspection);
+    let capabilities = terrain_capabilities(&selection);
+    let totals = json!({
+        "tiles": inspection.tiles.len(),
+        "meshes": TerrainInspectionSection::Meshes.total(inspection),
+        "vertices": TerrainInspectionSection::Vertices.total(inspection),
+        "boundaries": TerrainInspectionSection::Boundaries.total(inspection),
+        "seams": inspection.seams.len(),
+    });
+    loop {
+        let next = offset_index
+            .checked_add(entries.len())
+            .context("Terrain page offset overflows")?;
+        let next_offset = if next < total_entries {
+            Some(u64::try_from(next).context("Terrain page offset is not addressable")?)
+        } else {
+            None
+        };
+        let payload = json!({
+            "document_id": document_id,
+            "track_id": track_id,
+            "revision": revision,
+            "mode": "inspect",
+            "object_ids": inspection.tiles.iter().map(|tile| tile.object_id).collect::<Vec<_>>(),
+            "coordinate_space": inspection.coordinate_space,
+            "tolerance_m": inspection.tolerance_m,
+            "relative_tolerance": inspection.relative_tolerance,
+            "section": section.name(),
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "entries": &entries,
+            "next_offset": next_offset,
+            "max_limit": MAX_TERRAIN_PAGE_ENTRIES,
+            "max_bytes": MAX_TERRAIN_PAGE_BYTES,
+            "selection": &selection,
+            "totals": &totals,
+            "limits": terrain_limits(),
+            "capabilities": &capabilities,
+        });
+        let size = serde_json::to_vec(&payload)
+            .context("Cannot size a terrain inspection page")?
+            .len();
+        if size <= MAX_TERRAIN_PAGE_BYTES {
+            return Ok(payload);
+        }
+        if entries.len() <= 1 {
+            return Err(terrain_request_error(
+                "page_too_large",
+                format!(
+                    "A single {} entry at offset {offset} exceeds the {MAX_TERRAIN_PAGE_BYTES}-byte page limit and cannot be returned",
+                    section.name()
+                ),
+            ));
+        }
+        entries.pop();
+    }
 }
 
 fn inspection(document: &Document, prepared: &Prepared, bindings: &Bindings) -> serde_json::Value {
@@ -3058,6 +3624,117 @@ impl EditorTools {
                 CallToolResult::structured(payload)
             }
             Err(error) => mesh_error(error, "invalid_mesh_edit"),
+        }
+    }
+
+    #[tool(
+        description = "Inspect or edit explicitly selected imported static visual terrain through revision-scoped object, mesh, vertex and boundary IDs. Inspect mode takes object_ids, section, offset and limit and leaves editor state unchanged; write mode takes object_ids and a bounded list of absolute world-Y heights, preserving XZ and topology and committing one undoable revision per effective batch. Coordinates are world metres. Native, physics and ambiguous layouts stay read-only."
+    )]
+    fn edit_terrain(&self, Parameters(request): Parameters<EditTerrainRequest>) -> CallToolResult {
+        let mut active = self.document.lock().expect("editor state");
+        let result: Result<serde_json::Value> = (|| {
+            let document = active.as_mut().ok_or(EditConflict)?;
+            document.check_revision(&request.document_id, request.expected_revision)?;
+            let inspects =
+                request.section.is_some() || request.offset.is_some() || request.limit.is_some();
+            let writes = request.heights.is_some();
+            if inspects && writes {
+                return Err(terrain_request_error(
+                    "invalid_request",
+                    "Inspect mode does not accept heights; use exactly one mode per request",
+                ));
+            }
+            if !inspects && !writes {
+                return Err(terrain_request_error(
+                    "invalid_request",
+                    "Supply section, offset and limit to inspect, or heights to write",
+                ));
+            }
+            let context = Document::context(Some(document));
+            let document_id = context.document_id.clone().context("Open a track first")?;
+            let track_id = context.track_id.unwrap_or_default().to_owned();
+            let revision = document.revision();
+            if inspects {
+                let (Some(section), Some(offset), Some(limit)) =
+                    (request.section.as_deref(), request.offset, request.limit)
+                else {
+                    return Err(terrain_request_error(
+                        "invalid_request",
+                        "Inspect mode requires section, offset and limit",
+                    ));
+                };
+                let section = TerrainInspectionSection::parse(section).ok_or_else(|| {
+                    terrain_request_error(
+                        "invalid_section",
+                        "Use one of: tiles, meshes, vertices, boundaries, seams",
+                    )
+                })?;
+                let inspection = document.inspect_terrain(&request.object_ids)?;
+                return terrain_inspection_page(
+                    &document_id,
+                    &track_id,
+                    revision,
+                    &inspection,
+                    section,
+                    offset,
+                    limit,
+                );
+            }
+            let heights = request
+                .heights
+                .as_ref()
+                .expect("write mode supplies heights");
+            if heights.is_empty() {
+                return Err(terrain_request_error(
+                    "invalid_request",
+                    "Assign at least one absolute world height",
+                ));
+            }
+            if heights.len() > MAX_TERRAIN_HEIGHTS {
+                return Err(TerrainError {
+                    code: "limit_exceeded",
+                    message: format!(
+                        "heights count {} exceeds the {MAX_TERRAIN_HEIGHTS} limit for this terrain request",
+                        heights.len()
+                    ),
+                    object_id: None,
+                    mesh_id: None,
+                    edge_id: None,
+                    vertex_id: None,
+                    reason: None,
+                    limit: Some("heights"),
+                    max: Some(MAX_TERRAIN_HEIGHTS as u64),
+                    found: Some(heights.len() as u64),
+                }
+                .into());
+            }
+            let heights = heights
+                .iter()
+                .map(EditTerrainHeightRequest::assignment)
+                .collect::<Result<Vec<_>>>()?;
+            let edit = document.edit_terrain(&TerrainHeightRequest {
+                object_ids: request.object_ids,
+                heights,
+            })?;
+            let mut payload =
+                serde_json::to_value(&edit).context("Cannot serialize the terrain edit result")?;
+            let fields = payload
+                .as_object_mut()
+                .expect("Terrain edit results are JSON objects");
+            fields.insert("document_id".into(), json!(document_id));
+            fields.insert("track_id".into(), json!(track_id));
+            fields.insert("mode".into(), json!("write"));
+            fields.insert("coordinate_space".into(), json!("world_metres"));
+            Ok(payload)
+        })();
+        match result {
+            Ok(payload) => {
+                if payload["changed"].as_bool() == Some(true) {
+                    self.ui.request_repaint();
+                }
+                CallToolResult::structured(payload)
+            }
+            Err(error) => terrain_error(error, "invalid_terrain_edit"),
         }
     }
 
@@ -11347,6 +12024,639 @@ mod tests {
             std::fs::read(package.join("GameData/Track/test_circuit_cameras.scn")).unwrap(),
             std::fs::read(staged.join("GameData/Track/test_circuit_cameras.scn")).unwrap()
         );
+    }
+
+    #[test]
+    fn readme_terrain_edit_examples_replay_over_http() {
+        let source = tempfile::tempdir().unwrap();
+        let mut fixture = crate::document::tests::terrain_fixture(source.path());
+        fixture.selected_object_id = Some(1);
+        let document_id = Document::context(Some(&fixture)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(fixture)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 2);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let structured = |id, name, arguments| {
+            let response = tool(id, name, arguments);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let error = |id, arguments| {
+            let response = tool(id, "edit_terrain", arguments);
+            assert_eq!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let inspect = |revision: u64, section: &str, offset: u64, limit: u64| {
+            json!({
+                "document_id": document_id,
+                "expected_revision": revision,
+                "object_ids": [0, 1, 2],
+                "section": section,
+                "offset": offset,
+                "limit": limit,
+            })
+        };
+        let write = |revision: u64, heights: serde_json::Value| {
+            json!({
+                "document_id": document_id,
+                "expected_revision": revision,
+                "object_ids": [0, 1, 2],
+                "heights": heights,
+            })
+        };
+        let height = |object_id: usize, mesh_id: usize, vertex_id: usize, world_y: f64| {
+            json!({
+                "object_id": object_id,
+                "mesh_id": mesh_id,
+                "vertex_id": vertex_id,
+                "world_y": world_y,
+            })
+        };
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_lengths(),
+                document.selected_object_id,
+                document.has_unsaved_changes(),
+                document.import_generation(),
+                document.geometry_read_snapshot().unwrap().0,
+                document.scene_bytes_for_test().unwrap(),
+                document
+                    .objects()
+                    .map(|object| (object.id, object.source))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let stable = snapshot();
+
+        // Discovery advertises the shared contract, both modes and typed
+        // height entries without requiring serde to carry semantics.
+        let tools = call(2, "tools/list", json!({}));
+        let terrain_tool = tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "edit_terrain")
+            .unwrap_or_else(|| panic!("edit_terrain is not discoverable: {tools:#}"));
+        let schema = &terrain_tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "{schema:#}");
+        let required = schema["required"].as_array().unwrap();
+        for field in ["document_id", "expected_revision", "object_ids"] {
+            assert!(
+                required.iter().any(|required| required == field),
+                "edit_terrain does not require {field}: {schema:#}"
+            );
+            assert!(
+                schema["properties"][field].is_object(),
+                "edit_terrain has no {field}: {schema:#}"
+            );
+        }
+        for field in ["section", "offset", "limit", "heights"] {
+            assert!(
+                schema["properties"][field].is_object(),
+                "edit_terrain has no {field}: {schema:#}"
+            );
+        }
+        let heights_schema = &schema["properties"]["heights"]["items"];
+        let height_schema = match heights_schema["$ref"].as_str() {
+            Some(reference) => {
+                let name = reference.rsplit('/').next().unwrap();
+                &schema["$defs"][name]
+            }
+            None => heights_schema,
+        };
+        for field in ["object_id", "mesh_id", "vertex_id", "world_y"] {
+            assert!(
+                height_schema["properties"][field].is_object(),
+                "height entry has no {field}: {schema:#}"
+            );
+        }
+        assert_eq!(height_schema["properties"]["world_y"]["type"], "number");
+
+        // Inspect the README example exactly: revision-scoped world vertices
+        // with seam membership, without changing editor state.
+        let inspected = structured(3, "edit_terrain", inspect(0, "vertices", 8, 1));
+        let expected_inspect = json!({
+            "document_id": document_id,
+            "track_id": "coastal",
+            "revision": 0,
+            "mode": "inspect",
+            "object_ids": [0, 1, 2],
+            "coordinate_space": "world_metres",
+            "tolerance_m": 0.0010000000474974513,
+            "relative_tolerance": 9.999999974752427e-7,
+            "section": "vertices",
+            "offset": 8,
+            "limit": 1,
+            "total": 27,
+            "entries": [{
+                "object_id": 0,
+                "asset_tag": 825241673,
+                "mesh_id": 0,
+                "vertex_id": 8,
+                "local": [4.0, 0.0, 4.0],
+                "world": [4.0, 0.0, 4.0],
+                "boundary": true,
+                "editable": true,
+                "seam_ids": [1, 3]
+            }],
+            "next_offset": 9,
+            "max_limit": 256,
+            "max_bytes": 262144,
+            "selection": {
+                "editable_tiles": 3,
+                "read_only_tiles": 0,
+                "open_boundaries": 16,
+                "protected_boundaries": 0,
+                "ambiguous_boundaries": 0
+            },
+            "totals": {"tiles": 3, "meshes": 3, "vertices": 27, "boundaries": 24, "seams": 4},
+            "limits": {
+                "max_tiles": 256,
+                "max_heights": 1024,
+                "max_moves_per_mesh": 4096,
+                "max_vertices_per_asset": 262144,
+                "max_polygons_per_asset": 262144,
+                "max_primitives_per_asset": 4096,
+                "max_coordinate": 100000.0,
+                "max_page_entries": 256,
+                "max_page_bytes": 262144
+            },
+            "capabilities": {"write": true, "operations": ["set_world_height"]},
+        });
+        assert_eq!(inspected, expected_inspect, "{inspected:#}");
+        assert_eq!(snapshot(), stable);
+
+        // Requesting the current height is a true no-op: same revision, no
+        // history entry and no dirty or asset change.
+        let noop = structured(4, "edit_terrain", write(0, json!([height(0, 0, 8, 0.0)])));
+        assert_eq!(noop["revision"], 0);
+        assert_eq!(noop["changed"], false);
+        assert_eq!(noop["moved_vertices"], 0);
+        assert_eq!(noop["object_ids"], json!([]));
+        assert_eq!(noop["assets"], json!([]));
+        assert_eq!(noop["applied"][0]["world_y"], 0.0);
+        assert_eq!(noop["applied"][0]["vertices"].as_array().unwrap().len(), 3);
+        assert_eq!(snapshot(), stable);
+
+        // Shape violations and invalid targets leave revision, history,
+        // selection, dirty state, assets and bytes untouched.
+        let rollback = snapshot();
+        let mut mixed = inspect(0, "vertices", 0, 1);
+        mixed["heights"] = json!([height(0, 0, 8, 1.0)]);
+        assert_eq!(error(5, mixed)["code"], "invalid_request");
+        assert_eq!(
+            error(
+                6,
+                json!({
+                    "document_id": document_id, "expected_revision": 0,
+                    "object_ids": [0, 1, 2]
+                })
+            )["code"],
+            "invalid_request"
+        );
+        assert_eq!(
+            error(
+                7,
+                json!({
+                    "document_id": document_id, "expected_revision": 0,
+                    "object_ids": [0, 1, 2], "section": "vertices", "limit": 1
+                })
+            )["code"],
+            "invalid_request"
+        );
+        assert_eq!(
+            error(8, inspect(0, "faces", 0, 1))["code"],
+            "invalid_section"
+        );
+        assert_eq!(
+            error(9, inspect(0, "vertices", 0, 0))["code"],
+            "invalid_bounds"
+        );
+        assert_eq!(
+            error(10, inspect(0, "vertices", 0, 257))["code"],
+            "limit_exceeded"
+        );
+        assert_eq!(error(11, inspect(99, "vertices", 0, 1))["code"], "conflict");
+        let mut stale_document = inspect(0, "vertices", 0, 1);
+        stale_document["document_id"] = json!(uuid::Uuid::new_v4().to_string());
+        assert_eq!(error(12, stale_document)["code"], "conflict");
+        assert_eq!(
+            error(13, inspect(0, "vertices", 99, 1))["code"],
+            "invalid_bounds"
+        );
+
+        let string_height = error(
+            14,
+            json!({
+                "document_id": document_id, "expected_revision": 0, "object_ids": [0, 1, 2],
+                "heights": [{"object_id": 0, "mesh_id": 0, "vertex_id": 8, "world_y": "NaN"}]
+            }),
+        );
+        assert_eq!(string_height["code"], "invalid_height");
+        assert_eq!(string_height["reason"], "non_finite");
+        assert_eq!(string_height["vertex_id"], 8);
+        let null_height = error(
+            15,
+            json!({
+                "document_id": document_id, "expected_revision": 0, "object_ids": [0, 1, 2],
+                "heights": [{"object_id": 0, "mesh_id": 0, "vertex_id": 8, "world_y": null}]
+            }),
+        );
+        assert_eq!(null_height["code"], "invalid_height");
+        assert_eq!(null_height["reason"], "non_finite");
+        let out_of_envelope = error(16, write(0, json!([height(0, 0, 8, 100_001.0)])));
+        assert_eq!(out_of_envelope["code"], "invalid_height");
+        assert_eq!(out_of_envelope["reason"], "out_of_bounds");
+        assert_eq!(out_of_envelope["vertex_id"], 8);
+        let incomplete = error(17, write(0, json!([height(0, 0, 0, 1.0)])));
+        assert_eq!(incomplete["code"], "incomplete_neighbor");
+        assert_eq!(incomplete["object_id"], 0);
+        assert_eq!(incomplete["vertex_id"], 0);
+        let conflict = error(
+            18,
+            write(0, json!([height(0, 0, 8, 1.0), height(1, 0, 6, 2.0)])),
+        );
+        assert_eq!(conflict["code"], "conflicting_height");
+        assert_eq!(conflict["object_id"], 1);
+        assert_eq!(conflict["vertex_id"], 6);
+        let unknown_vertex = error(19, write(0, json!([height(0, 0, 999, 1.0)])));
+        assert_eq!(unknown_vertex["code"], "invalid_reference");
+        assert_eq!(unknown_vertex["reason"], "vertex_id");
+        assert_eq!(unknown_vertex["vertex_id"], 999);
+        let mut unselected = write(0, json!([height(2, 0, 0, 1.0)]));
+        unselected["object_ids"] = json!([0]);
+        let unselected = error(20, unselected);
+        assert_eq!(unselected["code"], "unselected_target");
+        assert_eq!(unselected["object_id"], 2);
+        assert_eq!(unselected["vertex_id"], 0);
+        let mut duplicate_selection = inspect(0, "tiles", 0, 1);
+        duplicate_selection["object_ids"] = json!([0, 0]);
+        let duplicate_selection = error(21, duplicate_selection);
+        assert_eq!(duplicate_selection["code"], "duplicate_target");
+        assert_eq!(duplicate_selection["object_id"], 0);
+        let empty_heights = error(22, write(0, json!([])));
+        assert_eq!(empty_heights["code"], "invalid_request");
+        let cap = (0..=terrain_edit::MAX_TERRAIN_HEIGHTS)
+            .map(|_| height(0, 0, 8, 1.0))
+            .collect::<Vec<_>>();
+        let cap = error(23, write(0, json!(cap)));
+        assert_eq!(cap["code"], "limit_exceeded");
+        assert_eq!(cap["limit"], "heights");
+        assert_eq!(cap["max"], terrain_edit::MAX_TERRAIN_HEIGHTS as u64);
+        assert_eq!(cap["found"], terrain_edit::MAX_TERRAIN_HEIGHTS as u64 + 1);
+        assert_eq!(snapshot(), rollback);
+
+        // The README write example moves every copy of the seam set and
+        // publishes one private asset per affected tile.
+        let written = structured(24, "edit_terrain", write(0, json!([height(0, 0, 8, 1.25)])));
+        let expected_write = json!({
+            "document_id": document_id,
+            "track_id": "coastal",
+            "revision": 1,
+            "mode": "write",
+            "coordinate_space": "world_metres",
+            "changed": true,
+            "moved_vertices": 3,
+            "object_ids": [0, 1, 2],
+            "applied": [{
+                "world_y": 1.25,
+                "vertices": [
+                    {"object_id": 0, "mesh_id": 0, "vertex_id": 8},
+                    {"object_id": 1, "mesh_id": 0, "vertex_id": 6},
+                    {"object_id": 2, "mesh_id": 0, "vertex_id": 8}
+                ]
+            }],
+            "assets": [
+                {"tag": 808464457, "name": "Terrain tile", "vertices": 9, "polygons": 8, "primitives": 1},
+                {"tag": 842018889, "name": "Terrain tile", "vertices": 9, "polygons": 8, "primitives": 1},
+                {"tag": 858796105, "name": "Terrain tile", "vertices": 9, "polygons": 8, "primitives": 1}
+            ]
+        });
+        assert_eq!(written, expected_write, "{written:#}");
+        let edited = snapshot();
+        assert_eq!(edited.0, 1);
+        assert_eq!(edited.1, (1, 0));
+        assert!(edited.2 == Some(1));
+        assert!(edited.3);
+        assert!(edited.4 > stable.4);
+        assert_ne!(edited.5, stable.5);
+        assert_ne!(edited.6, stable.6);
+        assert_eq!(
+            shared
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .last_undo_compound_len(),
+            Some(3)
+        );
+        assert_eq!(error(25, inspect(0, "vertices", 0, 1))["code"], "conflict");
+        assert_eq!(snapshot(), edited);
+
+        // One undo restores all three tiles byte-exactly; one redo restores
+        // the edited scene and geometry.
+        let undone = structured(
+            26,
+            "undo",
+            json!({"document_id": document_id, "expected_revision": 1}),
+        );
+        assert_eq!(undone["revision"], 2);
+        let restored = snapshot();
+        assert_eq!(restored.0, 2);
+        assert_eq!(restored.1, (0, 1));
+        assert_eq!(restored.2, stable.2);
+        assert_eq!(restored.3, stable.3);
+        assert_eq!(restored.5, stable.5);
+        assert_eq!(restored.6, stable.6);
+        assert_eq!(restored.7, stable.7);
+        let redone = structured(
+            27,
+            "redo",
+            json!({"document_id": document_id, "expected_revision": 2}),
+        );
+        assert_eq!(redone["revision"], 3);
+        let reapplied = snapshot();
+        assert_eq!(reapplied.1, (1, 0));
+        assert!(reapplied.3);
+        assert_eq!(reapplied.5, edited.5);
+        assert_eq!(reapplied.6, edited.6);
+        assert_eq!(reapplied.7, edited.7);
+
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn terrain_edit_rejects_ambiguous_and_protected_neighbors_over_http() {
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::terrain_ambiguous_fixture(source.path());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let structured = |id, name, arguments| {
+            let response = tool(id, name, arguments);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let error = |id, arguments| {
+            let response = tool(id, "edit_terrain", arguments);
+            assert_eq!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let inspected = structured(
+            2,
+            "edit_terrain",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_ids": [0, 1, 2],
+                "section": "boundaries",
+                "offset": 0,
+                "limit": 256,
+            }),
+        );
+        assert_eq!(inspected["capabilities"]["write"], false);
+        assert_eq!(inspected["capabilities"]["reason"], "ambiguous_adjacency");
+        let ambiguous = inspected["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["status"] == "ambiguous")
+            .unwrap_or_else(|| panic!("no ambiguous boundary: {inspected:#}"));
+        assert_eq!(ambiguous["reason"], "ambiguous_adjacency");
+        let before = {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_lengths(),
+                document.has_unsaved_changes(),
+                document.geometry_read_snapshot().unwrap().0,
+                document.scene_bytes_for_test().unwrap(),
+            )
+        };
+        let rejected = error(
+            3,
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_ids": [0, 1, 2],
+                "heights": [{
+                    "object_id": ambiguous["object_id"],
+                    "mesh_id": ambiguous["mesh_id"],
+                    "vertex_id": ambiguous["vertex_ids"][0],
+                    "world_y": 1.0
+                }],
+            }),
+        );
+        assert_eq!(rejected["code"], "ambiguous_adjacency");
+        assert_eq!(rejected["reason"], "ambiguous_adjacency");
+        assert_eq!(rejected["edge_id"], ambiguous["edge_id"]);
+        let after = {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_lengths(),
+                document.has_unsaved_changes(),
+                document.geometry_read_snapshot().unwrap().0,
+                document.scene_bytes_for_test().unwrap(),
+            )
+        };
+        assert_eq!(after, before);
+
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::terrain_protected_fixture(source.path());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let structured = |id, name, arguments| {
+            let response = tool(id, name, arguments);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let error = |id, arguments| {
+            let response = tool(id, "edit_terrain", arguments);
+            assert_eq!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_lengths(),
+                document.has_unsaved_changes(),
+                document.geometry_read_snapshot().unwrap().0,
+                document.scene_bytes_for_test().unwrap(),
+            )
+        };
+        let tiles = structured(
+            2,
+            "edit_terrain",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_ids": [0, 1],
+                "section": "tiles",
+                "offset": 0,
+                "limit": 2,
+            }),
+        );
+        assert_eq!(tiles["entries"][0]["editable"], true);
+        assert_eq!(tiles["entries"][1]["editable"], false);
+        assert_eq!(tiles["entries"][1]["code"], "unsupported_target");
+        assert_eq!(tiles["entries"][1]["reason"], "native_layout");
+        assert_eq!(tiles["selection"]["protected_boundaries"], 4);
+        let vertices = structured(
+            3,
+            "edit_terrain",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_ids": [0, 1],
+                "section": "vertices",
+                "offset": 0,
+                "limit": 256,
+            }),
+        );
+        let protected = vertices["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["protection"] == "protected_neighbor")
+            .unwrap_or_else(|| panic!("no protected vertex: {vertices:#}"));
+        let before = snapshot();
+        let rejected = error(
+            4,
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_ids": [0, 1],
+                "heights": [{
+                    "object_id": protected["object_id"],
+                    "mesh_id": protected["mesh_id"],
+                    "vertex_id": protected["vertex_id"],
+                    "world_y": 1.0
+                }],
+            }),
+        );
+        assert_eq!(rejected["code"], "protected_target");
+        assert_eq!(rejected["reason"], "protected_neighbor");
+        assert_eq!(rejected["vertex_id"], protected["vertex_id"]);
+        let rejected = error(
+            5,
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_ids": [0, 1],
+                "heights": [{"object_id": 1, "mesh_id": 0, "vertex_id": 0, "world_y": 1.0}],
+            }),
+        );
+        assert_eq!(rejected["code"], "unsupported_target");
+        assert_eq!(rejected["reason"], "native_layout");
+        assert_eq!(rejected["object_id"], 1);
+        assert_eq!(snapshot(), before);
+    }
+
+    #[test]
+    fn terrain_edit_rejects_unsupported_transforms_over_http() {
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::terrain_unsupported_transform_fixture(source.path());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let structured = |id, name, arguments| {
+            let response = tool(id, name, arguments);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let error = |id, arguments| {
+            let response = tool(id, "edit_terrain", arguments);
+            assert_eq!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_lengths(),
+                document.has_unsaved_changes(),
+                document.geometry_read_snapshot().unwrap().0,
+            )
+        };
+        let inspected = structured(
+            2,
+            "edit_terrain",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_ids": [0, 1],
+                "section": "tiles",
+                "offset": 0,
+                "limit": 2,
+            }),
+        );
+        assert_eq!(inspected["entries"][0]["code"], "unsupported_transform");
+        assert_eq!(inspected["entries"][0]["reason"], "singular");
+        assert_eq!(inspected["entries"][1]["code"], "unsupported_transform");
+        assert_eq!(inspected["entries"][1]["reason"], "tilted");
+        assert_eq!(inspected["capabilities"]["write"], false);
+        assert_eq!(inspected["capabilities"]["reason"], "read_only");
+        let before = snapshot();
+        for (object_id, reason) in [(0, "singular"), (1, "tilted")] {
+            let rejected = error(
+                3,
+                json!({
+                    "document_id": document_id,
+                    "expected_revision": 0,
+                    "object_ids": [0, 1],
+                    "heights": [{"object_id": object_id, "mesh_id": 0, "vertex_id": 0, "world_y": 1.0}],
+                }),
+            );
+            assert_eq!(rejected["code"], "unsupported_transform");
+            assert_eq!(rejected["reason"], reason);
+            assert_eq!(rejected["object_id"], object_id);
+        }
+        assert_eq!(snapshot(), before);
     }
 
     #[test]
