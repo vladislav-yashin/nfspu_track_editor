@@ -699,6 +699,11 @@ impl<W: Write> ZipWriter<W> {
             let size = self.entries[index].size;
             let offset = self.entries[index].offset;
             let name_len = u16::try_from(self.entries[index].name.len())?;
+            // Fixed central header plus the UTF-8 name; no extra field or comment.
+            self.offset = self
+                .offset
+                .checked_add(46 + u32::from(name_len))
+                .context("The package archive exceeds the ZIP size limit")?;
             self.write_u32(0x0201_4b50)?;
             self.write_u16(20)?;
             self.write_u16(20)?;
@@ -718,9 +723,10 @@ impl<W: Write> ZipWriter<W> {
             self.write_u32(offset)?;
             self.writer.write_all(&self.entries[index].name)?;
         }
-        let size = self
-            .offset
-            .checked_sub(start)
+        let size = self.offset - start;
+        // The 22-byte end record counts toward the ZIP32 limit, not the directory.
+        self.offset
+            .checked_add(22)
             .context("The package archive exceeds the ZIP size limit")?;
         let count = u16::try_from(self.entries.len()).context("Too many package files")?;
         self.write_u32(0x0605_4b50)?;
@@ -848,7 +854,11 @@ pub(crate) mod tests {
         let end = bytes.len() - 22;
         assert_eq!(&bytes[end..end + 4], b"PK\x05\x06");
         let count = u16::from_le_bytes(bytes[end + 10..end + 12].try_into().unwrap()) as usize;
+        let directory_size =
+            u32::from_le_bytes(bytes[end + 12..end + 16].try_into().unwrap()) as usize;
         let start = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
+        assert!(count > 0);
+        assert_eq!(start.checked_add(directory_size), Some(end));
         let mut at = start;
         let mut entries = Vec::new();
         for _ in 0..count {
@@ -868,17 +878,35 @@ pub(crate) mod tests {
                 u16::from_le_bytes(bytes[local + 26..local + 28].try_into().unwrap()) as usize;
             let local_extra =
                 u16::from_le_bytes(bytes[local + 28..local + 30].try_into().unwrap()) as usize;
+            assert_eq!(&bytes[local + 30..local + 30 + local_name], name.as_bytes());
+            assert_eq!(&bytes[local + 14..local + 18], &crc.to_le_bytes());
             let data = local + 30 + local_name + local_extra;
             assert_eq!(crc32(&bytes[data..data + size]), crc, "{name}");
             entries.push((name, bytes[data..data + size].to_vec()));
             at += 46 + name_len + extra + comment;
         }
+        assert_eq!(at, end);
         entries
     }
 
     #[test]
     fn crc32_matches_the_reference_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn zip32_limit_includes_the_directory_and_end_record() {
+        // Simulate the end of a large payload without allocating it.
+        let finish = |start| {
+            let mut zip = ZipWriter::new(Vec::new());
+            zip.add("a", b"").unwrap();
+            zip.offset = start;
+            zip.finish()
+        };
+        let last_start = u32::MAX - (46 + 1 + 22);
+        finish(last_start).unwrap();
+        assert!(finish(last_start + 1).is_err());
+        assert!(finish(u32::MAX - 46).is_err());
     }
 
     #[test]
@@ -926,25 +954,39 @@ pub(crate) mod tests {
         );
 
         let entries = unzip(&fs::read(&export.archive).unwrap());
-        let names = entries
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect::<Vec<_>>();
-        assert!(names.contains(&"CustomTracks/test_oval/README.txt"));
-        assert!(!names.contains(&"README.txt"));
-        assert!(names.contains(&"CustomTracks/test_oval/manifest.json"));
-        assert!(names.contains(&"CustomTracks/test_oval/test_oval.crp"));
-        assert!(names.contains(&"CustomTracks/test_oval/test_oval_cameras.scn"));
-        assert!(names.contains(&"CustomTracks/test_oval/test_oval0.lsp"));
-        assert!(names.contains(&"CustomTracks/test_oval/test_oval1.lsp"));
-        assert!(names.contains(&"CustomTracks/test_oval/test_oval_sky.fsh"));
-        assert!(names.contains(&"CustomTracks/test_oval/test_oval_sky.bin"));
-        assert!(names.contains(&"CustomTracks/test_oval/test_oval_sky.txt"));
-        assert!(
-            names
-                .iter()
-                .all(|name| !name.to_ascii_lowercase().ends_with(".asi"))
-        );
+        let expected = [
+            "README.txt",
+            "manifest.json",
+            "test_oval.crp",
+            "test_oval.fsh",
+            "test_oval.edg",
+            "test_oval.env",
+            "test_oval.map",
+            "test_oval_cameras.scn",
+            "test_oval_fstart.scn",
+            "test_oval_bstart.scn",
+            "test_oval0.lsp",
+            "test_oval1.lsp",
+            "test_oval_sky.fsh",
+            "test_oval_sky.bin",
+            "test_oval_sky.txt",
+        ]
+        .map(|name| format!("CustomTracks/test_oval/{name}"));
+        assert_eq!(entries.len(), expected.len());
+        let names: BTreeSet<_> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, expected.iter().map(String::as_str).collect());
+        for (native, name) in manifest("test_oval", &metadata("Test Oval"), staged.path())
+            .unwrap()
+            .files()
+        {
+            let path = format!("CustomTracks/test_oval/{name}");
+            let (_, bytes) = entries.iter().find(|(entry, _)| *entry == path).unwrap();
+            assert_eq!(
+                *bytes,
+                fs::read(staged.path().join(native)).unwrap(),
+                "{path}"
+            );
+        }
         assert!(
             entries
                 .iter()
