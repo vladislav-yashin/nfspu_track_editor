@@ -10,9 +10,16 @@
 
 use anyhow::{Context, Result, anyhow};
 use nfs_formats::crp::{
-    Article, Base, Crp, Material, NO_SLOT, PrimitiveRecord, RenderMethod, stream_kind, tags,
+    Article, Base, Crp, Material, NO_SLOT, Primitive, PrimitiveRecord, RenderMethod, stream_kind,
+    tags,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The diagnostic reason for a method whose native primitives never use it.
+const NO_NATIVE_EVIDENCE: &str = "no native primitive in this track uses this render method";
+
+/// The render method this exporter's generated road articles always use.
+const OPAQUE_METHOD: &str = "Opaque";
 
 /// The stream kinds a primitive descriptor can name.
 const STREAM_KINDS: [u16; 4] = [
@@ -61,7 +68,9 @@ impl StreamBindings {
     /// Derives every render method's binding from the native primitives of
     /// `crp`. A method without consistent in-range native evidence, or without
     /// both a VT and a UV binding, has no usable binding and is reported by
-    /// [`Self::slots`].
+    /// [`Self::slots`]. Generated road articles may only confirm `Opaque`: a
+    /// circuit stored without native scenery would otherwise have no evidence
+    /// at all for its own road material.
     pub(crate) fn resolve(crp: &Crp, source: &[u8]) -> Result<Self> {
         let mut methods = Vec::new();
         for method in crp.render_methods(source)? {
@@ -78,9 +87,14 @@ impl StreamBindings {
             .map(|method| (method.name.as_str(), MethodEvidence::default()))
             .collect::<BTreeMap<_, _>>();
         for (article, geometry) in crp.articles(source)?.iter().enumerate() {
-            if !is_native_article(crp, source, geometry)? {
-                continue;
-            }
+            let native = is_native_article(crp, source, geometry)?;
+            // A generated circuit stores no native scenery, so its only
+            // descriptors are the ones this exporter wrote into its road
+            // articles. Those always use the `Opaque` template (the generator
+            // requires that material), and the fixed `Opaque` layout was
+            // correct for it, so they may confirm `Opaque` alone; imported and
+            // generated visual articles stay out of the evidence.
+            let generated_road = !native && is_generated_road_article(crp, source, geometry)?;
             for (primitive, entry) in geometry
                 .parts
                 .iter()
@@ -101,12 +115,15 @@ impl StreamBindings {
                             materials.len()
                         )
                     })?;
-                let Some(native) = evidence.get_mut(material.render_method.as_str()) else {
+                if !native && !(generated_road && material.render_method == OPAQUE_METHOD) {
+                    continue;
+                }
+                let Some(observed) = evidence.get_mut(material.render_method.as_str()) else {
                     continue;
                 };
                 for stream in &record.streams {
                     if stream.slot != NO_SLOT && STREAM_KINDS.contains(&stream.kind) {
-                        native.observe(stream.kind, stream.slot, article, primitive);
+                        observed.observe(stream.kind, stream.slot, article, primitive);
                     }
                 }
             }
@@ -146,6 +163,12 @@ impl StreamBindings {
                 .filter(|kind| !native.slots.contains_key(kind))
                 .map(stream_kind_name)
                 .collect::<Vec<_>>();
+            if native.slots.is_empty() {
+                bindings
+                    .unusable
+                    .insert(method.name.clone(), NO_NATIVE_EVIDENCE.to_owned());
+                continue;
+            }
             if !missing.is_empty() {
                 bindings.unusable.insert(
                     method.name.clone(),
@@ -208,6 +231,128 @@ impl StreamBindings {
     }
 }
 
+/// The resolved bindings of one CRP together with the material table packed
+/// primitives are written against.
+///
+/// Callers append the rows the export adds after the source table, so a cloned
+/// material resolves through the same method as its template.
+pub(crate) struct SourceBindings {
+    bindings: StreamBindings,
+    materials: Vec<Material>,
+}
+
+impl SourceBindings {
+    /// Resolves every render method's binding in `crp` and reads the material
+    /// table of `source`.
+    pub(crate) fn resolve(crp: &Crp, source: &[u8]) -> Result<Self> {
+        Ok(Self::from_materials(
+            StreamBindings::resolve(crp, source)?,
+            crp.materials(source)?,
+        ))
+    }
+
+    /// Pairs pre-resolved bindings with the material table the packed article
+    /// is written against.
+    pub(crate) fn from_materials(bindings: StreamBindings, materials: Vec<Material>) -> Self {
+        Self {
+            bindings,
+            materials,
+        }
+    }
+
+    /// Records a material row the export writes after the source table.
+    pub(crate) fn push(&mut self, material: Material) {
+        self.materials.push(material);
+    }
+
+    /// The binding of each material in the table the packed article decodes
+    /// against.
+    pub(crate) fn table(&self) -> PrimitiveBindings<'_> {
+        PrimitiveBindings {
+            bindings: &self.bindings,
+            materials: &self.materials,
+        }
+    }
+}
+
+/// Resolves the material index stored in a primitive to the material table the
+/// primitive is written into, then to that material's render-method binding.
+pub(crate) struct PrimitiveBindings<'a> {
+    bindings: &'a StreamBindings,
+    materials: &'a [Material],
+}
+
+impl<'a> PrimitiveBindings<'a> {
+    /// The binding of one primitive, or a diagnostic naming the primitive, its
+    /// material and the reason the material has no usable binding.
+    pub(crate) fn resolve(
+        &self,
+        primitive: &Primitive,
+        primitive_index: usize,
+    ) -> Result<PrimitiveStreams<'a>> {
+        let index = usize::from(primitive.material);
+        let material = self.materials.get(index).with_context(|| {
+            format!(
+                "Primitive {primitive_index} references material {index}, but the material table it is packed into has {} rows",
+                self.materials.len()
+            )
+        })?;
+        let slots = self.bindings.slots(&material.render_method).map_err(|error| {
+            anyhow!(
+                "Primitive {primitive_index} uses material {index} (texture \"{}\", render method \"{}\"), which has no stream binding: {error}",
+                material.texture_name(),
+                material.render_method
+            )
+        })?;
+        Ok(PrimitiveStreams {
+            primitive: primitive_index,
+            material_index: index,
+            material,
+            slots,
+            bindings: self.bindings,
+        })
+    }
+}
+
+/// One primitive's material and the stream slots its render method owns.
+pub(crate) struct PrimitiveStreams<'a> {
+    primitive: usize,
+    material_index: usize,
+    material: &'a Material,
+    slots: &'a StreamSlots,
+    bindings: &'a StreamBindings,
+}
+
+impl PrimitiveStreams<'_> {
+    /// Whether the material's render method binds `kind`.
+    pub(crate) fn bound(&self, kind: u16) -> bool {
+        self.slots.slot(kind).is_some()
+    }
+
+    /// The slot `kind` is written to, `None` when the stream may be omitted,
+    /// or the fail-closed diagnostic when the method cannot bind the kind but
+    /// the material's built options consume it.
+    pub(crate) fn stream_slot(&self, kind: u16) -> Result<Option<u32>> {
+        if let Some(slot) = self.slots.slot(kind) {
+            return Ok(Some(slot));
+        }
+        if !self.bindings.consumes_kind(self.slots, self.material, kind) {
+            return Ok(None);
+        }
+        Err(anyhow!(
+            "Primitive {} carries a {} stream, but its material {} (texture \"{}\", render method \"{}\") has no {} stream slot: no native primitive binds that stream for the method's {}-key table, and the material's built options consume its {} op, so the stream cannot be omitted",
+            self.primitive,
+            stream_kind_name(kind),
+            self.material_index,
+            self.material.texture_name(),
+            self.material.render_method,
+            stream_kind_name(kind),
+            self.slots.key_count(),
+            stream_kind_name(kind),
+        ))
+    }
+}
+
 /// The method's key table as the native lookup enumerates it: every op key,
 /// sorted and de-duplicated.
 fn key_table(method: &RenderMethod) -> Vec<u32> {
@@ -218,8 +363,9 @@ fn key_table(method: &RenderMethod) -> Vec<u32> {
 }
 
 /// Whether the article is shipped content rather than an article this editor
-/// wrote. Imported, private-mesh and generated articles carry slots from the
-/// exporter that produced them, so they cannot be binding evidence.
+/// wrote. Imported, private-mesh and generated visual articles carry slots from
+/// the exporter that produced them, so they cannot be binding evidence; a
+/// generated road is handled separately in [`StreamBindings::resolve`].
 fn is_native_article(crp: &Crp, source: &[u8], article: &Article) -> Result<bool> {
     let Some(entry) = article.level(tags::BASE) else {
         return Ok(true);
@@ -231,6 +377,20 @@ fn is_native_article(crp: &Crp, source: &[u8], article: &Article) -> Result<bool
     };
     Ok(!crate::crp_export::is_decorative(&base, &name)
         && !crate::circuit::is_generated_road(&name, base.tag_u32()))
+}
+
+/// Whether the article is one of the generated road articles this exporter
+/// writes. Its descriptors are evidence only for [`OPAQUE_METHOD`].
+fn is_generated_road_article(crp: &Crp, source: &[u8], article: &Article) -> Result<bool> {
+    let Some(entry) = article.level(tags::BASE) else {
+        return Ok(false);
+    };
+    let base = Base::parse(crp.entry_data(source, entry)?, entry.data_offset())?;
+    let name = match article.level(tags::NAME) {
+        Some(entry) => crp.entry_string(source, entry)?,
+        None => String::new(),
+    };
+    Ok(crate::circuit::is_generated_road(&name, base.tag_u32()))
 }
 
 fn stream_kind_name(kind: u16) -> &'static str {
@@ -294,14 +454,15 @@ impl MethodEvidence {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod fixtures {
+    //! Track fixtures that carry the measured render-method evidence.
     use super::*;
-    use crate::crp_export::{NewPart, write_circuit};
+    use crate::crp_export::{NewPart, primitive_parts, write_circuit};
     use nfs_formats::crp::{layer_class, prim_type};
 
     /// Twelve distinct op keys; the measured `Opaque` table binds NM, DF, UV
     /// and VT at slots 8, 9, 10 and 11.
-    const OPAQUE_KEYS: [u32; 12] = [
+    pub(crate) const OPAQUE_KEYS: [u32; 12] = [
         0x0001_0001,
         0x0002_0001,
         0x0003_0001,
@@ -315,13 +476,13 @@ mod tests {
         0x000B_0001,
         0x000C_0001,
     ];
-    const OPAQUE_NM_KEY: u32 = OPAQUE_KEYS[8];
-    const OPAQUE_DF_KEY: u32 = OPAQUE_KEYS[9];
-    const OPAQUE_UV_KEY: u32 = OPAQUE_KEYS[10];
-    const OPAQUE_VT_KEY: u32 = OPAQUE_KEYS[11];
+    pub(crate) const OPAQUE_NM_KEY: u32 = OPAQUE_KEYS[8];
+    pub(crate) const OPAQUE_DF_KEY: u32 = OPAQUE_KEYS[9];
+    pub(crate) const OPAQUE_UV_KEY: u32 = OPAQUE_KEYS[10];
+    pub(crate) const OPAQUE_VT_KEY: u32 = OPAQUE_KEYS[11];
     /// The `Opaque` ops in file order, with one key repeated: the table is the
     /// sorted, de-duplicated `OPAQUE_KEYS`.
-    const OPAQUE_OPS: [(u32, u32); 13] = [
+    pub(crate) const OPAQUE_OPS: [(u32, u32); 13] = [
         (OPAQUE_KEYS[11], 0),
         (OPAQUE_KEYS[3], 0),
         (OPAQUE_KEYS[9], 0),
@@ -338,7 +499,7 @@ mod tests {
     ];
     /// Ten distinct op keys without the `Opaque` DF key: UV and VT sit at slots
     /// 8 and 9, NM at 7, and no slot names DF.
-    const FULL_AMBIENT_KEYS: [u32; 10] = [
+    pub(crate) const FULL_AMBIENT_KEYS: [u32; 10] = [
         0x0001_0001,
         0x0002_0001,
         0x0003_0001,
@@ -352,7 +513,7 @@ mod tests {
     ];
     /// Ten keys that carry the `Opaque` UV and VT keys at slots 8 and 9 and the
     /// DF key at slot 7 without binding it to a stream.
-    const CUTOUT_KEYS: [u32; 10] = [
+    pub(crate) const CUTOUT_KEYS: [u32; 10] = [
         0x0001_0001,
         0x0002_0001,
         0x0003_0001,
@@ -365,12 +526,26 @@ mod tests {
         OPAQUE_VT_KEY,
     ];
 
-    fn write_u32(data: &mut [u8], offset: usize, value: u32) {
+    /// The measured `Opaque` descriptors of one native primitive.
+    pub(crate) const OPAQUE_STREAMS: [(u16, u32); 4] = [
+        (stream_kind::DF, 9),
+        (stream_kind::UV, 10),
+        (stream_kind::VT, 11),
+        (stream_kind::NM, 8),
+    ];
+    /// The measured `FullAmbient` cutout descriptors of one native primitive.
+    pub(crate) const FULL_AMBIENT_STREAMS: [(u16, u32); 3] = [
+        (stream_kind::UV, 8),
+        (stream_kind::VT, 9),
+        (stream_kind::NM, 7),
+    ];
+
+    pub(crate) fn write_u32(data: &mut [u8], offset: usize, value: u32) {
         data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
     }
 
     /// One `RMth` record: a single pass over every op, no blocks.
-    fn method(name: &str, ops: &[(u32, u32)]) -> NewPart {
+    pub(crate) fn method(name: &str, ops: &[(u32, u32)]) -> NewPart {
         let mut data = vec![0; 0x1C + 16 + ops.len() * 16];
         data[..name.len()].copy_from_slice(name.as_bytes());
         write_u32(&mut data, 0x10, 1);
@@ -388,21 +563,35 @@ mod tests {
         NewPart::level(tags::RMTH, data)
     }
 
-    fn plain_ops(keys: &[u32]) -> Vec<(u32, u32)> {
+    pub(crate) fn plain_ops(keys: &[u32]) -> Vec<(u32, u32)> {
         keys.iter().map(|&key| (key, 0)).collect()
     }
 
-    fn material(index: u16, method: &str, op_mask: u32) -> NewPart {
+    pub(crate) fn material_data(method: &str, op_mask: u32, texture: &[u8; 4]) -> Vec<u8> {
         let mut data = vec![0; 76];
         write_u32(&mut data, 0, 1);
         write_u32(&mut data, 4, 4);
         write_u32(&mut data, 12, op_mask);
         data[16..16 + method.len()].copy_from_slice(method.as_bytes());
-        data[40..44].copy_from_slice(b"test");
-        NewPart::part(tags::MT, index, 1, data)
+        data[40..44].copy_from_slice(texture);
+        data
     }
 
-    fn base_part(flags: u32, tag: &[u8; 4]) -> NewPart {
+    pub(crate) fn material(index: u16, method: &str, op_mask: u32) -> NewPart {
+        NewPart::part(tags::MT, index, 1, material_data(method, op_mask, b"test"))
+    }
+
+    /// One material record with a chosen texture name and op mask.
+    pub(crate) fn textured_material(
+        index: u16,
+        method: &str,
+        op_mask: u32,
+        texture: &[u8; 4],
+    ) -> NewPart {
+        NewPart::part(tags::MT, index, 1, material_data(method, op_mask, texture))
+    }
+
+    pub(crate) fn base_part(flags: u32, tag: &[u8; 4]) -> NewPart {
         let mut data = vec![0; 112];
         write_u32(&mut data, 0, flags);
         data[68..72].copy_from_slice(tag);
@@ -411,7 +600,7 @@ mod tests {
 
     /// A native `pr` record that only carries the stream descriptors the binding
     /// resolution reads.
-    fn native_primitive(material: u16, streams: &[(u16, u32)]) -> NewPart {
+    pub(crate) fn native_primitive(material: u16, streams: &[(u16, u32)]) -> NewPart {
         let mut data = vec![0; 48];
         data[..2].copy_from_slice(&prim_type::LIST.to_le_bytes());
         data[2..4].copy_from_slice(&0x0202u16.to_le_bytes());
@@ -429,7 +618,7 @@ mod tests {
         NewPart::part(tags::PR, 0, 0, data)
     }
 
-    fn circuit(
+    pub(crate) fn circuit(
         methods: Vec<NewPart>,
         materials: Vec<NewPart>,
         articles: Vec<Vec<NewPart>>,
@@ -438,6 +627,71 @@ mod tests {
         level.extend(materials);
         write_circuit(articles, level).unwrap()
     }
+
+    /// One packed primitive that carries all four streams and references
+    /// `material`.
+    pub(crate) fn opaque_primitive(material: u16) -> Primitive {
+        Primitive {
+            lod: 0,
+            prim_type: prim_type::LIST,
+            flags: 0x0202,
+            material,
+            key_hi: 0x8000,
+            sphere: [0.5, 0.0, 0.5, 1.0],
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            normals: vec![[0.0, 1.0, 0.0]; 3],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            colors: vec![0xffff_ffff; 3],
+            vertex_indices: vec![0, 1, 2],
+            uv_indices: vec![0, 1, 2],
+            vt_first: 0,
+        }
+    }
+
+    /// The `Opaque` binding of a CRP whose material table has one row.
+    pub(crate) fn opaque_bindings() -> SourceBindings {
+        let bytes = circuit(
+            vec![method("Opaque", &OPAQUE_OPS)],
+            vec![material(0, "Opaque", 0)],
+            vec![vec![native_primitive(0, &OPAQUE_STREAMS)]],
+        );
+        let crp = Crp::parse(&bytes).unwrap();
+        SourceBindings::resolve(&crp, &bytes).unwrap()
+    }
+
+    /// Packs `primitives` with every material index bound to `Opaque`, for test
+    /// fixtures that only exercise geometry.
+    pub(crate) fn opaque_parts(primitives: &[Primitive]) -> Result<Vec<NewPart>> {
+        let mut bindings = opaque_bindings();
+        let count = primitives
+            .iter()
+            .map(|primitive| usize::from(primitive.material) + 1)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        for _ in 1..count {
+            bindings.push(Material::parse(&material_data("Opaque", 0, b"test"), 0).unwrap());
+        }
+        primitive_parts(primitives, &bindings.table())
+    }
+
+    /// A native article that proves the `Opaque` binding through a decodable
+    /// triangle list.
+    pub(crate) fn native_opaque_article(name: &str) -> Vec<NewPart> {
+        let mut parts = vec![
+            base_part(0x8000, b"nats"),
+            NewPart::level(tags::NAME, format!("{name}\0").into_bytes()),
+        ];
+        parts.extend(opaque_parts(&[opaque_primitive(0)]).unwrap());
+        parts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+    use crate::crp_export::{NewPart, write_circuit};
 
     fn bindings(bytes: &[u8]) -> StreamBindings {
         let crp = Crp::parse(bytes).unwrap();
@@ -658,5 +912,64 @@ mod tests {
         // The mask-0 op with the `Opaque` DF key is built here, but no method in
         // this CRP binds DF, so its key value is unknown and never consumed.
         assert!(!bindings.consumes_kind(plain, &materials[0], stream_kind::DF));
+    }
+
+    #[test]
+    fn a_method_no_native_primitive_uses_says_so() {
+        let bytes = circuit(
+            vec![method("Unused", &plain_ops(&FULL_AMBIENT_KEYS))],
+            vec![material(0, "Unused", 0)],
+            vec![Vec::new()],
+        );
+        let bindings = bindings(&bytes);
+        let error = bindings.slots("Unused").unwrap_err().to_string();
+        assert!(
+            error.contains("no native primitive in this track uses this render method"),
+            "{error}"
+        );
+        assert!(!error.contains("bind no"), "{error}");
+    }
+
+    #[test]
+    fn a_pre_fix_reexport_with_only_editor_articles_has_no_binding() {
+        let prefixed = [
+            (stream_kind::DF, 9),
+            (stream_kind::UV, 10),
+            (stream_kind::VT, 11),
+            (stream_kind::NM, 8),
+        ];
+        let bytes = circuit(
+            vec![method("FullAmbient", &plain_ops(&FULL_AMBIENT_KEYS))],
+            vec![material(0, "FullAmbient", 0)],
+            vec![
+                vec![base_part(0x8650, b"I001"), native_primitive(0, &prefixed)],
+                vec![base_part(0x8650, b"I002"), native_primitive(0, &prefixed)],
+            ],
+        );
+        let bindings = bindings(&bytes);
+        let error = bindings.slots("FullAmbient").unwrap_err().to_string();
+        assert!(
+            error.contains("no native primitive in this track uses this render method"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn generated_road_descriptors_prove_the_opaque_binding() {
+        let bytes = circuit(
+            vec![method("Opaque", &OPAQUE_OPS)],
+            vec![material(0, "Opaque", 0)],
+            vec![vec![
+                base_part(0x10610, &[0; 4]),
+                NewPart::level(tags::NAME, b"Road 0\0".to_vec()),
+                native_primitive(0, &OPAQUE_STREAMS),
+            ]],
+        );
+        let bindings = bindings(&bytes);
+        let opaque = bindings.slots("Opaque").unwrap();
+        assert_eq!(opaque.slot(stream_kind::UV), Some(10));
+        assert_eq!(opaque.slot(stream_kind::VT), Some(11));
+        assert_eq!(opaque.slot(stream_kind::DF), Some(9));
+        assert_eq!(opaque.slot(stream_kind::NM), Some(8));
     }
 }

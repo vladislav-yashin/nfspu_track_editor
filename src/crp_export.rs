@@ -1,10 +1,13 @@
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
 use nfs_formats::{
-    crp::{ArticleGeometry, Base, Crp, CrpEntry, Material, Primitive, prim_type, tags},
+    crp::{
+        ArticleGeometry, Base, Crp, CrpEntry, Material, Primitive, prim_type, stream_kind, tags,
+    },
     refpack::maybe_decompress,
 };
 
+use crate::stream_binding::{PrimitiveBindings, SourceBindings, StreamBindings};
 use crate::{circuit::Slice, circuit_gameplay::GameplayError};
 use crate::{
     object_import::{AlphaMode, Asset},
@@ -233,11 +236,14 @@ pub(crate) fn copy_parts<'a>(
 
 pub fn static_circuit(
     original: &[u8],
+    binding_source: &[u8],
     id: &str,
     objects: &[Object],
     imported_road: bool,
 ) -> Result<(Vec<u8>, BTreeSet<u32>)> {
     let source = maybe_decompress(original)?;
+    let bindings_source = maybe_decompress(binding_source)?;
+    let bindings_crp = Crp::parse(&bindings_source)?;
     let crp = Crp::parse(&source)?;
     let imported = imported_asset_tags(&crp, &source)?;
     let mut placements = BTreeMap::<u32, Vec<Mat4>>::new();
@@ -252,6 +258,20 @@ pub fn static_circuit(
     let mut visuals = Vec::new();
     let mut road_display_material = None;
     let materials = crp.materials(&source)?;
+    // The display material of a generated road is a clone of the opaque
+    // template appended after the source table, so reserve its row when the
+    // table exists. A track without an opaque material only fails later if a
+    // road actually needs the display material.
+    let mut packed_materials = SourceBindings::from_materials(
+        StreamBindings::resolve(&bindings_crp, &bindings_source)?,
+        materials.clone(),
+    );
+    if let Ok(template) = opaque_material_index(&materials) {
+        let mut display = materials[template].clone();
+        display.flags = materials[template].flags & !0xf;
+        packed_materials.push(display);
+    }
+    let table = packed_materials.table();
     let mut baked_visual = false;
     let mut road_found = false;
     for article in crp.articles(&source)? {
@@ -270,6 +290,7 @@ pub fn static_circuit(
                     &format!("{STATIC_VISUAL_NAME}{}", geometry.name),
                     &geometry.primitives,
                     transform,
+                    &table,
                     &mut visuals,
                 )?;
             }
@@ -331,6 +352,7 @@ pub fn static_circuit(
                 &format!("{GENERATED_VISUAL_NAME}{}", geometry.name),
                 &display,
                 Mat4::IDENTITY,
+                &table,
                 &mut visuals,
             )?;
         }
@@ -363,7 +385,7 @@ pub fn static_circuit(
             for primitive in &mut road_primitives {
                 primitive.flags &= !crate::circuit::ROAD_DRAW_FLAGS;
             }
-            parts.extend(primitive_parts(&road_primitives)?);
+            parts.extend(primitive_parts(&road_primitives, &table)?);
             sort_parts(&mut parts[2..]);
         }
         runs.push(parts);
@@ -432,21 +454,25 @@ pub fn static_circuit(
                 && decoded
                     .base
                     .is_some_and(|base| base.flags == crate::circuit::VISUAL_FLAGS)
-                && decoded.primitives.len() == expected.len()
-                && decoded
-                    .primitives
-                    .iter()
-                    .zip(expected)
-                    .all(|(actual, expected)| {
-                        actual.material == expected.material
-                            && actual.positions == expected.positions
-                            && actual.uvs == expected.uvs
-                            && actual.colors == expected.colors
-                            && actual.vertex_indices == expected.vertex_indices
-                            && actual.uv_indices == expected.uv_indices
-                    }),
+                && decoded.primitives.len() == expected.len(),
             "Static circuit geometry or material bindings did not round-trip"
         );
+        for (index, (actual, expected)) in decoded.primitives.iter().zip(&expected).enumerate() {
+            let streams = table.resolve(expected, index)?;
+            ensure!(
+                actual.material == expected.material
+                    && actual.positions == expected.positions
+                    && actual.uvs == expected.uvs
+                    && if streams.bound(nfs_formats::crp::stream_kind::DF) {
+                        actual.colors == expected.colors
+                    } else {
+                        actual.colors.is_empty()
+                    }
+                    && actual.vertex_indices == expected.vertex_indices
+                    && actual.uv_indices == expected.uv_indices,
+                "Static circuit geometry or material bindings did not round-trip"
+            );
+        }
     }
     Ok((output, placements.into_keys().collect()))
 }
@@ -456,6 +482,7 @@ fn static_runs(
     asset_name: &str,
     primitives: &[Primitive],
     transform: Mat4,
+    bindings: &PrimitiveBindings<'_>,
     runs: &mut Vec<(Vec<NewPart>, Vec<Primitive>)>,
 ) -> Result<()> {
     let mut base = source_base.to_vec();
@@ -522,7 +549,7 @@ fn static_runs(
             NewPart::level(tags::BASE, base.clone()),
             NewPart::level(tags::NAME, format!("{asset_name}\0").into_bytes()),
         ];
-        parts.extend(primitive_parts(group)?);
+        parts.extend(primitive_parts(group, bindings)?);
         sort_parts(&mut parts[2..]);
         runs.push((parts, group.to_vec()));
     }
@@ -1149,27 +1176,42 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
         .filter(|entry| entry.is_part(tags::MT))
         .collect();
 
-    let mut new_parts = Vec::new();
+    // The staged material rows continue the source table; each one keeps the
+    // render method of the template it was cloned from, so its stream binding
+    // resolves through that template's method.
+    let mut packed_materials = SourceBindings::resolve(&crp, &source)?;
     let mut new_materials = Vec::new();
+    let mut indices = Vec::with_capacity(assets.len());
     for asset in assets.iter().map(AsRef::as_ref) {
         let offset = materials.len() + new_materials.len();
-        let mut indices = std::collections::BTreeMap::new();
+        let mut assigned = std::collections::BTreeMap::new();
         for (&slot, material) in &asset.materials {
             let index =
-                u16::try_from(offset + indices.len()).context("Track material table is full")?;
-            indices.insert(slot, index);
+                u16::try_from(offset + assigned.len()).context("Track material table is full")?;
+            assigned.insert(slot, index);
             let template_index = templates[&material.alpha_mode];
+            let template = &materials[template_index];
             let material_entry = material_entries[template_index];
             let mut data = crp.entry_data(&source, material_entry)?.to_vec();
-            write_u32(&mut data, 0, materials[template_index].flags & !0xF);
+            write_u32(&mut data, 0, template.flags & !0xF);
             data[40..44].copy_from_slice(&material.texture);
             write_u32(&mut data, 68, material.address[0]);
             write_u32(&mut data, 72, material.address[1]);
             let mut entry = NewPart::part(tags::MT, index, material_entry.b(), data);
             entry.kind = material_entry.kind_byte();
             new_materials.push(entry);
+            let mut staged = template.clone();
+            staged.flags = template.flags & !0xF;
+            staged.texture = material.texture;
+            staged.address = material.address;
+            packed_materials.push(staged);
         }
-        new_parts.push(build_parts(asset, |slot| indices[&slot])?);
+        indices.push(assigned);
+    }
+    let table = packed_materials.table();
+    let mut new_parts = Vec::with_capacity(assets.len());
+    for (asset, indices) in assets.iter().map(AsRef::as_ref).zip(&indices) {
+        new_parts.push(build_parts(asset, |slot| indices[&slot], &table)?);
     }
 
     let level_end = 16 + crp.level.len() * 16;
@@ -1271,6 +1313,7 @@ pub(crate) fn private_article_parts(
     tag: u32,
     name: &str,
     geometry: &ArticleGeometry,
+    bindings: &PrimitiveBindings<'_>,
 ) -> Result<Vec<NewPart>> {
     ensure!(
         !geometry.primitives.is_empty(),
@@ -1310,7 +1353,7 @@ pub(crate) fn private_article_parts(
         NewPart::level(tags::NAME, name),
         NewPart::part(tags::TR, 0, 1, floats(Mat4::IDENTITY.to_cols_array())),
     ];
-    parts.extend(primitive_parts(&geometry.primitives)?);
+    parts.extend(primitive_parts(&geometry.primitives, bindings)?);
     sort_parts(&mut parts[2..]);
     Ok(parts)
 }
@@ -1419,7 +1462,11 @@ pub(crate) fn append_articles_and_materials(
     Ok(output)
 }
 
-fn build_parts(asset: &Asset, material_index: impl Fn(usize) -> u16) -> Result<Vec<NewPart>> {
+fn build_parts(
+    asset: &Asset,
+    material_index: impl Fn(usize) -> u16,
+    bindings: &PrimitiveBindings<'_>,
+) -> Result<Vec<NewPart>> {
     let geometry = asset.geometry(material_index);
     let min = Vec3::from(asset.bounds.min);
     let max = Vec3::from(asset.bounds.max);
@@ -1449,7 +1496,7 @@ fn build_parts(asset: &Asset, material_index: impl Fn(usize) -> u16) -> Result<V
         1,
         floats(Mat4::IDENTITY.to_cols_array()),
     ));
-    parts.extend(primitive_parts(&geometry.primitives)?);
+    parts.extend(primitive_parts(&geometry.primitives, bindings)?);
     sort_parts(&mut parts[2..]);
     Ok(parts)
 }
@@ -1468,38 +1515,73 @@ pub(crate) fn sort_parts(parts: &mut [NewPart]) {
     });
 }
 
-pub(crate) fn primitive_parts(primitives: &[Primitive]) -> Result<Vec<NewPart>> {
+pub(crate) fn primitive_parts(
+    primitives: &[Primitive],
+    bindings: &PrimitiveBindings<'_>,
+) -> Result<Vec<NewPart>> {
     let mut parts = Vec::new();
     let mut positions = Vec::new();
     let mut normals = Vec::new();
     let mut uvs = Vec::new();
     let mut colors = Vec::new();
     for (index, primitive) in primitives.iter().enumerate() {
+        let streams = bindings.resolve(primitive, index)?;
         let offsets = [colors.len(), uvs.len(), positions.len(), normals.len()];
-        colors.extend(primitive.colors.iter().flat_map(|v| v.to_le_bytes()));
-        uvs.extend(
-            primitive
-                .uvs
-                .iter()
-                .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())),
-        );
-        positions.extend(
-            primitive
-                .positions
-                .iter()
-                .flat_map(|v| v.iter().copied().chain([1.0]).flat_map(f32::to_le_bytes)),
-        );
-        normals.extend(
-            primitive
-                .normals
-                .iter()
-                .flat_map(|v| v.iter().copied().chain([0.0]).flat_map(f32::to_le_bytes)),
-        );
+        let mut slots = [None; 4];
+        for (at, kind) in [
+            stream_kind::DF,
+            stream_kind::UV,
+            stream_kind::VT,
+            stream_kind::NM,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let has_data = match kind {
+                stream_kind::DF => !primitive.colors.is_empty(),
+                stream_kind::UV => !primitive.uvs.is_empty(),
+                stream_kind::VT => !primitive.positions.is_empty(),
+                _ => !primitive.normals.is_empty(),
+            };
+            if has_data {
+                slots[at] = streams.stream_slot(kind)?;
+            }
+        }
+        // A stream the method does not bind is omitted from the shared buffer
+        // too, so the next primitive's windows stay aligned with the parts that
+        // are actually written.
+        if slots[0].is_some() {
+            colors.extend(primitive.colors.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        if slots[1].is_some() {
+            uvs.extend(
+                primitive
+                    .uvs
+                    .iter()
+                    .flat_map(|v| v.iter().flat_map(|f| f.to_le_bytes())),
+            );
+        }
+        if slots[2].is_some() {
+            positions.extend(
+                primitive
+                    .positions
+                    .iter()
+                    .flat_map(|v| v.iter().copied().chain([1.0]).flat_map(f32::to_le_bytes)),
+            );
+        }
+        if slots[3].is_some() {
+            normals.extend(
+                primitive
+                    .normals
+                    .iter()
+                    .flat_map(|v| v.iter().copied().chain([0.0]).flat_map(f32::to_le_bytes)),
+            );
+        }
         parts.push(NewPart::part(
             tags::PR,
             u16::try_from(index)?,
             primitive.vertex_indices.len() as u32,
-            primitive_bytes(primitive, offsets)?,
+            primitive_bytes(primitive, offsets, slots)?,
         ));
     }
     for (tag, bytes, stride) in [
@@ -1515,7 +1597,13 @@ pub(crate) fn primitive_parts(primitives: &[Primitive]) -> Result<Vec<NewPart>> 
     Ok(parts)
 }
 
-fn primitive_bytes(primitive: &Primitive, offsets: [usize; 4]) -> Result<Vec<u8>> {
+/// One packed `pr` record. `offsets` and `slots` index the streams in
+/// descriptor order: DF, UV, VT, NM.
+fn primitive_bytes(
+    primitive: &Primitive,
+    offsets: [usize; 4],
+    slots: [Option<u32>; 4],
+) -> Result<Vec<u8>> {
     let mut data = vec![0; 48];
     data[..2].copy_from_slice(&primitive.prim_type.to_le_bytes());
     data[2..4].copy_from_slice(&primitive.flags.to_le_bytes());
@@ -1524,21 +1612,45 @@ fn primitive_bytes(primitive: &Primitive, offsets: [usize; 4]) -> Result<Vec<u8>
     write_floats(&mut data, 8, primitive.sphere)?;
     let streams = [
         (
-            9u32,
+            slots[0],
             offsets[0],
             primitive.colors.len() * 4,
-            3u16,
+            stream_kind::DF,
             0xffffu16,
         ),
-        (10, offsets[1], primitive.uvs.len() * 8, 2, 1),
-        (11, offsets[2], primitive.positions.len() * 16, 0, 0),
-        (8, offsets[3], primitive.normals.len() * 16, 1, 0),
+        (
+            slots[1],
+            offsets[1],
+            primitive.uvs.len() * 8,
+            stream_kind::UV,
+            1,
+        ),
+        (
+            slots[2],
+            offsets[2],
+            primitive.positions.len() * 16,
+            stream_kind::VT,
+            0,
+        ),
+        (
+            slots[3],
+            offsets[3],
+            primitive.normals.len() * 16,
+            stream_kind::NM,
+            0,
+        ),
     ];
-    let stream_count = streams.iter().filter(|stream| stream.2 != 0).count() as u32;
+    let stream_count = streams
+        .iter()
+        .filter(|(slot, _, size, ..)| slot.is_some() && *size != 0)
+        .count() as u32;
     write_u32(&mut data, 40, stream_count);
     write_u32(&mut data, 44, 2);
-    for (slot, offset, size, kind, format) in streams.into_iter().filter(|stream| stream.2 != 0) {
-        data.extend(slot.to_le_bytes());
+    for (slot, offset, size, kind, format) in streams
+        .into_iter()
+        .filter(|(slot, _, size, ..)| slot.is_some() && *size != 0)
+    {
+        data.extend(slot.expect("filtered to bound streams").to_le_bytes());
         data.extend(u32::try_from(offset)?.to_le_bytes());
         data.extend(u16::try_from(size)?.to_le_bytes());
         data.extend(kind.to_le_bytes());
@@ -1556,6 +1668,8 @@ fn primitive_bytes(primitive: &Primitive, offsets: [usize; 4]) -> Result<Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream_binding::{SourceBindings, fixtures};
+    use nfs_formats::crp::{PrimitiveRecord, layer_class};
 
     fn private_article(tag: &[u8; 4]) -> Vec<NewPart> {
         let geometry = ArticleGeometry {
@@ -1579,7 +1693,14 @@ mod tests {
                 vt_first: 0,
             }],
         };
-        private_article_parts(u32::from_le_bytes(*tag), &geometry.name, &geometry).unwrap()
+        let bindings = crate::stream_binding::fixtures::opaque_bindings();
+        private_article_parts(
+            u32::from_le_bytes(*tag),
+            &geometry.name,
+            &geometry,
+            &bindings.table(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -1607,5 +1728,389 @@ mod tests {
         let mut tampered = fixture;
         tampered[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(Crp::parse(&tampered).is_err());
+    }
+
+    /// The `pr` bytes the exporter wrote before the binding change: fixed
+    /// `Opaque` slots for a first primitive with all four streams at offset 0.
+    fn opaque_expected_primitive_bytes(primitive: &Primitive) -> Vec<u8> {
+        let mut data = vec![0; 48];
+        data[..2].copy_from_slice(&primitive.prim_type.to_le_bytes());
+        data[2..4].copy_from_slice(&primitive.flags.to_le_bytes());
+        data[4..6].copy_from_slice(&primitive.material.to_le_bytes());
+        data[6..8].copy_from_slice(&primitive.key_hi.to_le_bytes());
+        for (index, value) in primitive.sphere.into_iter().enumerate() {
+            data[8 + index * 4..12 + index * 4].copy_from_slice(&value.to_le_bytes());
+        }
+        write_u32(&mut data, 40, 4);
+        write_u32(&mut data, 44, 2);
+        for (slot, offset, size, kind, format) in [
+            (9u32, 0u32, 12u16, 3u16, 0xffffu16),
+            (10, 0, 24, 2, 1),
+            (11, 0, 48, 0, 0),
+            (8, 0, 48, 1, 0),
+        ] {
+            data.extend(slot.to_le_bytes());
+            data.extend(offset.to_le_bytes());
+            data.extend(size.to_le_bytes());
+            data.extend(kind.to_le_bytes());
+            data.extend(0u16.to_le_bytes());
+            data.extend(format.to_le_bytes());
+        }
+        data.extend(b"\x01\x00vI\0\0\0\0");
+        data.extend(b"\x01\x00uI");
+        data.extend(
+            u32::try_from(primitive.vertex_indices.len())
+                .unwrap()
+                .to_le_bytes(),
+        );
+        data.extend_from_slice(&primitive.vertex_indices);
+        data.extend_from_slice(&primitive.uv_indices);
+        data
+    }
+
+    fn streams(record: &PrimitiveRecord) -> Vec<(u16, u32, u32)> {
+        record
+            .streams
+            .iter()
+            .map(|stream| (stream.kind, stream.slot, stream.byte_offset))
+            .collect()
+    }
+
+    fn packed_streams(part: &NewPart) -> Vec<(u16, u32, u32)> {
+        streams(&PrimitiveRecord::parse(&part.data, 0).unwrap())
+    }
+
+    #[test]
+    fn opaque_articles_keep_the_previous_fixed_layout() {
+        let primitive = fixtures::opaque_primitive(0);
+        let bindings = fixtures::opaque_bindings();
+        let parts = primitive_parts(std::slice::from_ref(&primitive), &bindings.table()).unwrap();
+        assert_eq!(parts.len(), 5);
+        assert_eq!(parts[0].tag, [0, 0, b'r', b'p']);
+        assert_eq!(parts[0].data, opaque_expected_primitive_bytes(&primitive));
+        assert_eq!(
+            packed_streams(&parts[0]),
+            [
+                (stream_kind::DF, 9, 0),
+                (stream_kind::UV, 10, 0),
+                (stream_kind::VT, 11, 0),
+                (stream_kind::NM, 8, 0),
+            ]
+        );
+        assert_eq!(parts[1].tag, [0, 0, b't', b'v']);
+        assert_eq!(parts[1].count, 3);
+        assert_eq!(
+            parts[1].data,
+            floats(
+                primitive
+                    .positions
+                    .iter()
+                    .flat_map(|v| v.iter().copied().chain([1.0]))
+            )
+        );
+        assert_eq!(parts[2].tag, [0, 0, b'm', b'n']);
+        assert_eq!(parts[2].count, 3);
+        assert_eq!(
+            parts[2].data,
+            floats(
+                primitive
+                    .normals
+                    .iter()
+                    .flat_map(|v| v.iter().copied().chain([0.0]))
+            )
+        );
+        assert_eq!(parts[3].tag, [0, 0, b'v', b'u']);
+        assert_eq!(parts[3].count, 3);
+        assert_eq!(
+            parts[3].data,
+            floats(primitive.uvs.iter().flat_map(|v| v.iter().copied()))
+        );
+        assert_eq!(parts[4].tag, [0, 0, b'f', b'd']);
+        assert_eq!(parts[4].count, 3);
+        assert_eq!(
+            parts[4].data,
+            primitive
+                .colors
+                .iter()
+                .flat_map(|color| color.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    fn full_ambient_method() -> NewPart {
+        fixtures::method(
+            "FullAmbient",
+            &fixtures::plain_ops(&fixtures::FULL_AMBIENT_KEYS),
+        )
+    }
+
+    /// A method with the cutout key table, a `STATE` data block for every op
+    /// and the `Opaque` DF-key op built only with `df_mask`.
+    fn cutout_method(name: &str, keys: &[u32], df_mask: u32) -> NewPart {
+        let count = keys.len();
+        let ops_at = 0x1C + 16;
+        let blocks_at = ops_at + count * 16;
+        let data_at = blocks_at + count * 16;
+        let mut data = vec![0; data_at + count * 24];
+        data[..name.len()].copy_from_slice(name.as_bytes());
+        fixtures::write_u32(&mut data, 0x10, 1);
+        fixtures::write_u32(&mut data, 0x14, u32::try_from(count).unwrap());
+        fixtures::write_u32(&mut data, 0x18, u32::try_from(count).unwrap());
+        fixtures::write_u32(&mut data, 0x1C, 0);
+        fixtures::write_u32(&mut data, 0x20, u32::try_from(count).unwrap());
+        for (index, &key) in keys.iter().enumerate() {
+            let at = ops_at + index * 16;
+            let mask = if key == fixtures::OPAQUE_DF_KEY {
+                df_mask
+            } else if key == fixtures::OPAQUE_NM_KEY {
+                0x200
+            } else {
+                0
+            };
+            fixtures::write_u32(&mut data, at, key);
+            fixtures::write_u32(&mut data, at + 4, layer_class::STATE);
+            fixtures::write_u32(&mut data, at + 8, 0);
+            fixtures::write_u32(&mut data, at + 12, mask);
+            let block = blocks_at + index * 16;
+            fixtures::write_u32(&mut data, block, key);
+            fixtures::write_u32(&mut data, block + 4, u32::try_from(index * 24).unwrap());
+            fixtures::write_u32(&mut data, block + 8, 24);
+            fixtures::write_u32(&mut data, block + 12, 0);
+            for (value_index, value) in [1i32, 2, 0, 1, 0, -1].into_iter().enumerate() {
+                fixtures::write_u32(
+                    &mut data,
+                    data_at + index * 24 + value_index * 4,
+                    value as u32,
+                );
+            }
+        }
+        NewPart::level(tags::RMTH, data)
+    }
+
+    /// A track whose mask template is `method` and whose native primitives bind
+    /// it, next to the `Opaque` evidence that teaches the DF key.
+    fn cutout_track(method: &str, template_op_mask: u32) -> Vec<u8> {
+        let method_part = if method == "FullAmbient" {
+            cutout_method("FullAmbient", &fixtures::FULL_AMBIENT_KEYS, 0)
+        } else {
+            cutout_method(method, &fixtures::CUTOUT_KEYS, 0x100)
+        };
+        let native = if method == "FullAmbient" {
+            fixtures::FULL_AMBIENT_STREAMS.to_vec()
+        } else {
+            vec![(stream_kind::UV, 8), (stream_kind::VT, 9)]
+        };
+        fixtures::circuit(
+            vec![
+                fixtures::method("Opaque", &fixtures::OPAQUE_OPS),
+                method_part,
+            ],
+            vec![
+                fixtures::material(0, "Opaque", 0),
+                fixtures::textured_material(1, method, template_op_mask, b"cutx"),
+            ],
+            vec![
+                vec![fixtures::native_primitive(0, &fixtures::OPAQUE_STREAMS)],
+                vec![fixtures::native_primitive(1, &native)],
+            ],
+        )
+    }
+
+    /// A `MASK` GLB asset with positions, UVs, normals and vertex colours.
+    fn masked_asset() -> std::sync::Arc<crate::object_import::Asset> {
+        use crate::object_import::{
+            Bindings, Prepared,
+            tests::{fixture, with_texture},
+        };
+        use std::sync::Arc;
+
+        let bytes = fixture(|document, bin| {
+            with_texture(document, bin, 3, [10, 20, 30, 255]);
+            document["materials"][0]["alphaMode"] = serde_json::json!("MASK");
+            let start = bin.len();
+            for _ in 0..3 {
+                bin.extend([0.0f32, 1.0, 0.0].into_iter().flat_map(f32::to_le_bytes));
+            }
+            document["buffers"][0]["byteLength"] = serde_json::json!(bin.len());
+            let view = document["bufferViews"].as_array().unwrap().len();
+            document["bufferViews"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({"buffer":0,"byteOffset":start,"byteLength":36}));
+            let accessor = document["accessors"].as_array().unwrap().len();
+            document["accessors"].as_array_mut().unwrap().push(
+                serde_json::json!({"bufferView":view,"count":3,"componentType":5126,"type":"VEC3"}),
+            );
+            document["meshes"][0]["primitives"][0]["attributes"]["NORMAL"] =
+                serde_json::json!(accessor);
+        });
+        Arc::new(
+            Arc::new(Prepared::new(&bytes).unwrap())
+                .assign(*b"i900", &Bindings::new(), &mut Default::default())
+                .unwrap(),
+        )
+    }
+
+    /// The staged material row and primitive of one appended asset article.
+    fn staged_asset(
+        output: &[u8],
+        existing_articles: usize,
+    ) -> (
+        Crp,
+        Vec<nfs_formats::crp::Article>,
+        Vec<Material>,
+        ArticleGeometry,
+    ) {
+        let crp = Crp::parse(output).unwrap();
+        let articles = crp.articles(output).unwrap();
+        let materials = crp.materials(output).unwrap();
+        let geometry = crp
+            .article_geometry(output, &articles[existing_articles])
+            .unwrap();
+        (crp, articles, materials, geometry)
+    }
+
+    #[test]
+    fn mask_assets_write_the_cutout_methods_slots_without_df() {
+        let asset = masked_asset();
+        let parts = asset.parts().len();
+        let bytes = cutout_track("FullAmbient", 0);
+        let output = append_assets(&bytes, &[asset]).unwrap();
+        let (crp, articles, materials, geometry) = staged_asset(&output, 2);
+        assert_eq!(geometry.primitives.len(), parts);
+        assert!(
+            geometry
+                .primitives
+                .iter()
+                .all(|primitive| primitive.colors.is_empty())
+        );
+        let primitive = &geometry.primitives[0];
+        assert!(!primitive.positions.is_empty());
+        assert!(!primitive.uvs.is_empty());
+        assert!(!primitive.normals.is_empty());
+        let material = &materials[usize::from(primitive.material)];
+        assert_eq!(material.render_method, "FullAmbient");
+        let pr = articles[2]
+            .parts
+            .iter()
+            .find(|entry| entry.is_part(tags::PR))
+            .unwrap();
+        let record = PrimitiveRecord::parse(crp.entry_data(&output, pr).unwrap(), 0).unwrap();
+        assert_eq!(
+            streams(&record),
+            [
+                (stream_kind::UV, 8, 0),
+                (stream_kind::VT, 9, 0),
+                (stream_kind::NM, 7, 0),
+            ]
+        );
+        assert!(
+            !articles[2]
+                .parts
+                .iter()
+                .any(|entry| entry.is_part(tags::DF)),
+            "the cutout method does not bind DF and the material does not consume it"
+        );
+    }
+
+    #[test]
+    fn an_incompatible_material_and_stream_pair_is_rejected() {
+        let bytes = cutout_track("NormMatState", 0x100);
+        let error = append_assets(&bytes, &[masked_asset()]).unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("Primitive 0"), "{message}");
+        assert!(message.contains("material 2"), "{message}");
+        assert!(message.contains("NormMatState"), "{message}");
+        assert!(message.contains("DF"), "{message}");
+        assert!(message.contains("consume"), "{message}");
+    }
+
+    #[test]
+    fn an_unconsumed_stream_is_omitted() {
+        let bytes = cutout_track("NormMatState", 0);
+        let output = append_assets(&bytes, &[masked_asset()]).unwrap();
+        let (crp, articles, materials, geometry) = staged_asset(&output, 2);
+        assert!(
+            geometry
+                .primitives
+                .iter()
+                .all(|primitive| primitive.colors.is_empty())
+        );
+        assert!(!geometry.primitives[0].positions.is_empty());
+        assert_eq!(
+            materials[usize::from(geometry.primitives[0].material)].render_method,
+            "NormMatState"
+        );
+        let pr = articles[2]
+            .parts
+            .iter()
+            .find(|entry| entry.is_part(tags::PR))
+            .unwrap();
+        let record = PrimitiveRecord::parse(crp.entry_data(&output, pr).unwrap(), 0).unwrap();
+        assert_eq!(
+            streams(&record),
+            [(stream_kind::UV, 8, 0), (stream_kind::VT, 9, 0)]
+        );
+        assert!(
+            !articles[2]
+                .parts
+                .iter()
+                .any(|entry| entry.is_part(tags::DF))
+        );
+    }
+
+    #[test]
+    fn mixed_methods_bind_each_primitive_and_keep_the_buffers_aligned() {
+        let bytes = fixtures::circuit(
+            vec![
+                fixtures::method("Opaque", &fixtures::OPAQUE_OPS),
+                full_ambient_method(),
+            ],
+            vec![
+                fixtures::material(0, "Opaque", 0),
+                fixtures::material(1, "FullAmbient", 0),
+            ],
+            vec![
+                vec![fixtures::native_primitive(0, &fixtures::OPAQUE_STREAMS)],
+                vec![fixtures::native_primitive(
+                    1,
+                    &fixtures::FULL_AMBIENT_STREAMS,
+                )],
+            ],
+        );
+        let crp = Crp::parse(&bytes).unwrap();
+        let bindings = SourceBindings::resolve(&crp, &bytes).unwrap();
+        let primitives = [fixtures::opaque_primitive(0), fixtures::opaque_primitive(1)];
+        let parts = primitive_parts(&primitives, &bindings.table()).unwrap();
+        assert_eq!(parts.len(), 6);
+        assert_eq!(
+            packed_streams(&parts[0]),
+            [
+                (stream_kind::DF, 9, 0),
+                (stream_kind::UV, 10, 0),
+                (stream_kind::VT, 11, 0),
+                (stream_kind::NM, 8, 0),
+            ]
+        );
+        assert_eq!(
+            packed_streams(&parts[1]),
+            [
+                (stream_kind::UV, 8, 24),
+                (stream_kind::VT, 9, 48),
+                (stream_kind::NM, 7, 48),
+            ]
+        );
+        assert_eq!(parts[2].tag, [0, 0, b't', b'v']);
+        assert_eq!(parts[2].count, 6);
+        assert_eq!(parts[2].data.len(), 6 * 16);
+        assert_eq!(parts[3].tag, [0, 0, b'm', b'n']);
+        assert_eq!(parts[3].count, 6);
+        assert_eq!(parts[3].data.len(), 6 * 16);
+        assert_eq!(parts[4].tag, [0, 0, b'v', b'u']);
+        assert_eq!(parts[4].count, 6);
+        assert_eq!(parts[4].data.len(), 6 * 8);
+        assert_eq!(parts[5].tag, [0, 0, b'f', b'd']);
+        assert_eq!(parts[5].count, 3);
+        assert_eq!(parts[5].data.len(), 3 * 4);
     }
 }

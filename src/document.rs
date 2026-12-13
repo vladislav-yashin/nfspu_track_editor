@@ -20,6 +20,7 @@ use crate::{
     mesh_edit::{self, MeshOperation, PrivateMaterialRecord, PrivateMeshAsset},
     object_import::{self, Asset, Bindings, Prepared},
     objects::{LibraryAsset, MeshKey, Object, ObjectScale, ObjectTransform, ScaleError, Transform},
+    stream_binding::SourceBindings,
     surface_material::{self, SurfaceMaterialRecord, SurfaceTarget, SurfaceUvEdit, UvEdit},
     terrain_edit,
     textures::{Replacements, TextureCatalog, TexturePixels, TexturePreview, TextureState},
@@ -1085,7 +1086,8 @@ impl Document {
             "Track CRP has no room for another private article"
         );
         let asset = Arc::new(PrivateMeshAsset::from_edit(&edited, tag, &crp, &bytes)?);
-        let parts = asset.parts()?;
+        let bindings = SourceBindings::resolve(&crp, &bytes)?;
+        let parts = asset.parts(&bindings.table())?;
         let appended_bytes = crate::crp_export::append_articles(&bytes, vec![parts])?;
         let appended =
             Crp::parse(&appended_bytes).context("Cannot reparse the appended private asset")?;
@@ -1181,6 +1183,7 @@ impl Document {
         }
 
         let article_count = crp.articles(&bytes)?.len();
+        let bindings = SourceBindings::resolve(&crp, &bytes)?;
         let mut reserved = BTreeSet::new();
         let mut new_articles = 0usize;
         let mut edits = Vec::with_capacity(plan.meshes.len());
@@ -1215,7 +1218,7 @@ impl Document {
                 &crp,
                 &bytes,
             )?);
-            asset_parts.push(asset.parts()?);
+            asset_parts.push(asset.parts(&bindings.table())?);
             let before_asset = self.mesh_assets.get(&tag).cloned();
             if matches!(source, MeshKey::Scn(source_tag) if source_tag == tag) {
                 ensure!(
@@ -1563,6 +1566,7 @@ impl Document {
         }
         let source = nfs_formats::refpack::maybe_decompress(bytes)?;
         let crp = Crp::parse(&source).context("Cannot parse the effective track geometry")?;
+        let mut bindings = SourceBindings::resolve(&crp, &source)?;
         let mut materials: Vec<Vec<u8>> = crp
             .material_entries
             .iter()
@@ -1595,6 +1599,10 @@ impl Document {
                         )
                         .with_metadata(record.kind, record.count),
                     );
+                    bindings.push(
+                        nfs_formats::crp::Material::parse(&record.data, 0)
+                            .context("Cannot read an appended material record")?,
+                    );
                     index
                 };
                 remap.insert(
@@ -1602,7 +1610,7 @@ impl Document {
                     u16::try_from(index).context("Material slot is not addressable")?,
                 );
             }
-            articles.push(asset.parts_with(&remap)?);
+            articles.push(asset.parts_with(&remap, &bindings.table())?);
         }
         crate::crp_export::append_articles_and_materials(bytes, articles, new_materials)
     }
@@ -2861,6 +2869,7 @@ impl Document {
         let (crp, baked) = if let Some(circuit) = &circuit {
             crate::crp_export::static_circuit(
                 &crp,
+                &crp,
                 &self.files.id,
                 &self.objects,
                 circuit.use_imported_road,
@@ -3746,6 +3755,7 @@ pub fn track_fixture() -> TrackFiles {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::stream_binding::fixtures::opaque_parts as primitive_parts;
 
     const SOURCE: &str = "CAMERA_ELEMENT 4\r\n\t1.000  2\t3.00\r\n1 0 0 0 1 0 0 0 1\r\nFirst\r\n\r\nTRIGGER_ELEMENT 5\r\n4 5 6\r\n1 0 0 0 1 0 0 0 1\r\n\r\nCAMERA_ELEMENT 4\r\n7 8 9\r\n1 0 0 0 1 0 0 0 1\r\nSecond";
 
@@ -3766,48 +3776,36 @@ pub(crate) mod tests {
         path
     }
 
+    /// A one-article track with an opaque material and a native primitive that
+    /// proves the measured `Opaque` stream slots.
     pub(crate) fn minimal_crp() -> Vec<u8> {
-        fn level(tag: &[u8; 4], a: u32, b: u32, c: u32) -> [u8; 16] {
-            let mut entry = [0; 16];
-            entry[..4].copy_from_slice(tag);
-            entry[4..8].copy_from_slice(&a.to_le_bytes());
-            entry[8..12].copy_from_slice(&b.to_le_bytes());
-            entry[12..16].copy_from_slice(&c.to_le_bytes());
-            entry
-        }
-        fn part(index: u16, tag: &[u8; 2], a: u32, b: u32, c: u32) -> [u8; 16] {
-            let mut entry = [0; 16];
-            entry[..2].copy_from_slice(&index.to_le_bytes());
-            entry[2..4].copy_from_slice(tag);
-            entry[4..8].copy_from_slice(&a.to_le_bytes());
-            entry[8..12].copy_from_slice(&b.to_le_bytes());
-            entry[12..16].copy_from_slice(&c.to_le_bytes());
-            entry
-        }
-
-        let mut file = b"karT".to_vec();
-        file.extend(58u32.to_le_bytes());
-        file.extend(2u32.to_le_bytes());
-        file.extend(1u32.to_le_bytes());
-        file.extend(level(b"itrA", 26, 2, 2));
-        file.extend(part(0, b"tm", (76 << 8) | 3, 1, 48));
-        file.extend(level(b"esaB", 112 << 8, 0, 108));
-        file.extend(level(b"emaN", 5 << 8, 0, 204));
+        use crate::crp_export::{NewPart, write_circuit};
+        use crate::stream_binding::fixtures;
 
         let mut material = vec![0; 76];
         material[4..8].copy_from_slice(&4u32.to_le_bytes());
         material[16..22].copy_from_slice(b"Opaque");
         material[40..44].copy_from_slice(b"base");
-        file.extend(material);
-        file.extend([0; 112]);
-        file.extend(b"test\0");
-        file
+        let mut article = vec![
+            NewPart::level(nfs_formats::crp::tags::BASE, vec![0; 112]),
+            NewPart::level(nfs_formats::crp::tags::NAME, b"test\0".to_vec()),
+        ];
+        article.extend(fixtures::opaque_parts(&[fixtures::opaque_primitive(0)]).unwrap());
+        write_circuit(
+            vec![article],
+            vec![
+                fixtures::method("Opaque", &fixtures::OPAQUE_OPS),
+                NewPart::part(nfs_formats::crp::tags::MT, 0, 1, material),
+            ],
+        )
+        .unwrap()
     }
 
     const SNAP_TAG: u32 = 1213419078;
 
     fn library_crp(tag: u32, vertices: &[[f32; 3]], indices: &[u8]) -> Vec<u8> {
-        use crate::crp_export::{NewPart, primitive_parts, write_circuit};
+        use crate::crp_export::{NewPart, write_circuit};
+        use crate::stream_binding::fixtures;
         use nfs_formats::crp::{Primitive, prim_type, tags};
 
         let mut base = vec![0; 112];
@@ -3836,7 +3834,18 @@ pub(crate) mod tests {
             }])
             .unwrap(),
         );
-        write_circuit(vec![parts], Vec::new()).unwrap()
+        let mut material = vec![0; 76];
+        material[4..8].copy_from_slice(&4u32.to_le_bytes());
+        material[16..22].copy_from_slice(b"Opaque");
+        material[40..44].copy_from_slice(b"base");
+        write_circuit(
+            vec![parts, fixtures::native_opaque_article("Native fixture")],
+            vec![
+                fixtures::method("Opaque", &fixtures::OPAQUE_OPS),
+                NewPart::part(tags::MT, 0, 1, material),
+            ],
+        )
+        .unwrap()
     }
 
     fn snap_scene(records: &[(&str, [f32; 3], &str)]) -> String {
@@ -3895,7 +3904,7 @@ pub(crate) mod tests {
     }
 
     fn scene_geometry(ground: &[[f32; 3]], asset_primitives: &[(&[[f32; 3]], &[u8])]) -> Vec<u8> {
-        use crate::crp_export::{NewPart, primitive_parts, write_circuit};
+        use crate::crp_export::{NewPart, write_circuit};
         use nfs_formats::crp::{Primitive, prim_type, tags};
 
         let base = |flags: u32, tag: u32| {
@@ -4033,9 +4042,11 @@ pub(crate) mod tests {
     }
 
     const SHARED_MESH_TAG: u32 = u32::from_le_bytes(*b"MESH");
+    /// The tag of the native binding-evidence article inside synthetic fixtures.
+    const NATIVE_TAG: u32 = u32::from_le_bytes(*b"nats");
 
     fn shared_mesh_geometry() -> Vec<u8> {
-        use crate::crp_export::{NewPart, primitive_parts, write_circuit};
+        use crate::crp_export::{NewPart, write_circuit};
         use nfs_formats::crp::{Primitive, prim_type, tags};
 
         let mut base = vec![0; 112];
@@ -4085,7 +4096,20 @@ pub(crate) mod tests {
         ];
         parts.extend(primitive_parts(&[primitive]).unwrap());
         crate::crp_export::sort_parts(&mut parts[2..]);
-        write_circuit(vec![parts], vec![NewPart::part(tags::MT, 0, 1, material)]).unwrap()
+        write_circuit(
+            vec![
+                parts,
+                crate::stream_binding::fixtures::native_opaque_article("Native fixture"),
+            ],
+            vec![
+                crate::stream_binding::fixtures::method(
+                    "Opaque",
+                    &crate::stream_binding::fixtures::OPAQUE_OPS,
+                ),
+                NewPart::part(tags::MT, 0, 1, material),
+            ],
+        )
+        .unwrap()
     }
 
     fn shared_mesh_scene() -> String {
@@ -4096,6 +4120,23 @@ pub(crate) mod tests {
 
     pub(crate) fn shared_mesh_fixture(root: &Path) -> Document {
         shared_mesh_fixture_with(root, shared_mesh_geometry())
+    }
+
+    /// Non-article levels and material rows of a fixture CRP, so a synthetic
+    /// track assembled from one keeps its render methods and binding evidence.
+    fn copied_levels(crp: &Crp, bytes: &[u8]) -> Vec<crate::crp_export::NewPart> {
+        use crate::crp_export::copy_parts;
+        use nfs_formats::crp::tags;
+
+        copy_parts(
+            crp,
+            bytes,
+            crp.level
+                .iter()
+                .filter(|entry| !entry.is_level(tags::ARTI))
+                .chain(&crp.material_entries),
+        )
+        .unwrap()
     }
 
     const TERRAIN_TAG: u32 = u32::from_le_bytes(*b"I001");
@@ -4140,7 +4181,7 @@ pub(crate) mod tests {
     }
 
     fn terrain_geometry_with_libraries(libraries: &[(u32, u32, &[u8])]) -> Vec<u8> {
-        use crate::crp_export::{NewPart, floats, primitive_parts, sort_parts, write_circuit};
+        use crate::crp_export::{NewPart, floats, sort_parts, write_circuit};
         use nfs_formats::crp::{Primitive, prim_type, tags};
 
         // A world article stays the road/physics stream and must survive a
@@ -4193,7 +4234,20 @@ pub(crate) mod tests {
         material[4..8].copy_from_slice(&4u32.to_le_bytes());
         material[16..22].copy_from_slice(b"Opaque");
         material[40..44].copy_from_slice(b"tile");
-        write_circuit(articles, vec![NewPart::part(tags::MT, 0, 1, material)]).unwrap()
+        articles.push(crate::stream_binding::fixtures::native_opaque_article(
+            "Native fixture",
+        ));
+        write_circuit(
+            articles,
+            vec![
+                crate::stream_binding::fixtures::method(
+                    "Opaque",
+                    &crate::stream_binding::fixtures::OPAQUE_OPS,
+                ),
+                NewPart::part(tags::MT, 0, 1, material),
+            ],
+        )
+        .unwrap()
     }
 
     fn terrain_geometry() -> Vec<u8> {
@@ -4443,7 +4497,7 @@ pub(crate) mod tests {
     }
 
     fn surface_geometry(texture: &[u8; 4]) -> Vec<u8> {
-        use crate::crp_export::{NewPart, primitive_parts, sort_parts, write_circuit};
+        use crate::crp_export::{NewPart, sort_parts, write_circuit};
         use nfs_formats::crp::{Primitive, prim_type, tags};
 
         let mut base = vec![0; 112];
@@ -4482,13 +4536,17 @@ pub(crate) mod tests {
         parts.extend(primitive_parts(&[primitive]).unwrap());
         sort_parts(&mut parts[2..]);
         write_circuit(
-            vec![parts],
-            vec![NewPart::part(
-                tags::MT,
-                0,
-                1,
-                surface_material_bytes(texture),
-            )],
+            vec![
+                parts,
+                crate::stream_binding::fixtures::native_opaque_article("Native fixture"),
+            ],
+            vec![
+                crate::stream_binding::fixtures::method(
+                    "Opaque",
+                    &crate::stream_binding::fixtures::OPAQUE_OPS,
+                ),
+                NewPart::part(tags::MT, 0, 1, surface_material_bytes(texture)),
+            ],
         )
         .unwrap()
     }
@@ -4650,8 +4708,14 @@ pub(crate) mod tests {
                 vt_first: 0,
             }],
         };
-        let parts =
-            private_article_parts(u32::from_le_bytes(*tag), &geometry.name, &geometry).unwrap();
+        let bindings = crate::stream_binding::fixtures::opaque_bindings();
+        let parts = private_article_parts(
+            u32::from_le_bytes(*tag),
+            &geometry.name,
+            &geometry,
+            &bindings.table(),
+        )
+        .unwrap();
         append_articles(&bytes, vec![parts]).unwrap()
     }
 
@@ -4880,8 +4944,15 @@ pub(crate) mod tests {
                     false,
                     &[layout_primitive(30.0, true)],
                 ),
+                crate::stream_binding::fixtures::native_opaque_article("Native fixture"),
             ],
-            vec![NewPart::part(tags::MT, 0, 1, material)],
+            vec![
+                crate::stream_binding::fixtures::method(
+                    "Opaque",
+                    &crate::stream_binding::fixtures::OPAQUE_OPS,
+                ),
+                NewPart::part(tags::MT, 0, 1, material),
+            ],
         )
         .unwrap();
         let scene = mesh_scene(&[
@@ -5798,18 +5869,12 @@ pub(crate) mod tests {
         /// The shared-mesh library article behind one world ground article, so
         /// the synthetic track survives `Installation::load`.
         fn shared_mesh_track_geometry() -> Vec<u8> {
-            use crate::crp_export::{NewPart, copy_parts, primitive_parts, write_circuit};
+            use crate::crp_export::{NewPart, copy_parts, write_circuit};
             use nfs_formats::crp::{Primitive, prim_type, tags};
 
             let mesh_bytes = shared_mesh_geometry();
             let mesh_crp = Crp::parse(&mesh_bytes).unwrap();
             let mesh_articles = mesh_crp.articles(&mesh_bytes).unwrap();
-            let mesh_parts = copy_parts(&mesh_crp, &mesh_bytes, &mesh_articles[0].parts).unwrap();
-            let materials = mesh_crp
-                .material_entries
-                .iter()
-                .map(|entry| NewPart::copy(&mesh_crp, &mesh_bytes, entry).unwrap())
-                .collect();
             let ground = Primitive {
                 lod: 0,
                 prim_type: prim_type::LIST,
@@ -5837,7 +5902,11 @@ pub(crate) mod tests {
                 NewPart::level(tags::NAME, b"Ground\0".to_vec()),
             ];
             world.extend(primitive_parts(&[ground]).unwrap());
-            write_circuit(vec![world, mesh_parts], materials).unwrap()
+            let mut articles = vec![world];
+            for article in &mesh_articles {
+                articles.push(copy_parts(&mesh_crp, &mesh_bytes, &article.parts).unwrap());
+            }
+            write_circuit(articles, copied_levels(&mesh_crp, &mesh_bytes)).unwrap()
         }
 
         const WORLD_TAG: u32 = u32::from_le_bytes(*b"WRLD");
@@ -5968,10 +6037,10 @@ pub(crate) mod tests {
         );
         assert_eq!(
             article_tags(&edited_geometry),
-            [WORLD_TAG, SHARED_MESH_TAG, private_tag]
+            [WORLD_TAG, SHARED_MESH_TAG, NATIVE_TAG, private_tag]
         );
         let source_articles = library_payloads(&source_geometry);
-        assert_eq!(source_articles.len(), 2);
+        assert_eq!(source_articles.len(), 3);
         let edited_articles = library_payloads(&edited_geometry);
         assert_eq!(edited_articles.len(), source_articles.len() + 1);
         assert_eq!(
@@ -6075,7 +6144,7 @@ pub(crate) mod tests {
             .map(|asset| asset.tag)
             .collect();
         library_tags.sort_unstable();
-        let mut expected_tags = vec![SHARED_MESH_TAG, private_tag];
+        let mut expected_tags = vec![SHARED_MESH_TAG, NATIVE_TAG, private_tag];
         expected_tags.sort_unstable();
         assert_eq!(library_tags, expected_tags);
         let mut reopened = load_document(reopened_track);
@@ -6361,7 +6430,10 @@ pub(crate) mod tests {
         assert_eq!(source_contents[&geometry_path], source_geometry);
         assert_eq!(source_contents[&edg_path], source_edges);
         let source_articles = library_payloads(&source_geometry);
-        assert_eq!(article_tags(&source_geometry), [WORLD_TAG, TERRAIN_TAG]);
+        assert_eq!(
+            article_tags(&source_geometry),
+            [WORLD_TAG, TERRAIN_TAG, NATIVE_TAG]
+        );
         let source_world_payloads = non_visual_article_payloads(&source_geometry);
         let source_materials = terrain_material_payloads(&source_geometry);
         let source_tile = article_geometry(&source_geometry, TERRAIN_TAG);
@@ -6465,7 +6537,7 @@ pub(crate) mod tests {
         // source world and library payloads stay byte-identical.
         assert_eq!(
             article_tags(&edited_geometry),
-            [WORLD_TAG, TERRAIN_TAG, left_tag, right_tag]
+            [WORLD_TAG, TERRAIN_TAG, NATIVE_TAG, left_tag, right_tag]
         );
         let edited_articles = library_payloads(&edited_geometry);
         assert_eq!(edited_articles.len(), source_articles.len() + 2);
@@ -6621,7 +6693,7 @@ pub(crate) mod tests {
         assert_eq!(staged_contents[&fsh_path], source_contents[&fsh_path]);
         assert_eq!(
             article_tags(&staged_contents[&geometry_path]),
-            [WORLD_TAG, TERRAIN_TAG, left_tag, right_tag]
+            [WORLD_TAG, TERRAIN_TAG, NATIVE_TAG, left_tag, right_tag]
         );
         let staged_articles = library_payloads(&staged_contents[&geometry_path]);
         assert_eq!(
@@ -6684,7 +6756,7 @@ pub(crate) mod tests {
         assert!(reopened.gameplay.route.is_none());
         assert_eq!(
             article_tags(&loaded_geometry),
-            [WORLD_TAG, TERRAIN_TAG, left_tag, right_tag]
+            [WORLD_TAG, TERRAIN_TAG, NATIVE_TAG, left_tag, right_tag]
         );
         assert_eq!(
             non_visual_article_payloads(&loaded_geometry),
@@ -7328,19 +7400,12 @@ pub(crate) mod tests {
         /// The textured library article behind one world ground article, so the
         /// synthetic track survives `Installation::load`.
         fn surface_track_geometry() -> Vec<u8> {
-            use crate::crp_export::{NewPart, copy_parts, primitive_parts, write_circuit};
+            use crate::crp_export::{NewPart, copy_parts, write_circuit};
             use nfs_formats::crp::{Primitive, prim_type, tags};
 
             let surface_bytes = surface_geometry(b"base");
             let surface_crp = Crp::parse(&surface_bytes).unwrap();
             let surface_articles = surface_crp.articles(&surface_bytes).unwrap();
-            let surface_parts =
-                copy_parts(&surface_crp, &surface_bytes, &surface_articles[0].parts).unwrap();
-            let materials = surface_crp
-                .material_entries
-                .iter()
-                .map(|entry| NewPart::copy(&surface_crp, &surface_bytes, entry).unwrap())
-                .collect();
             let ground = Primitive {
                 lod: 0,
                 prim_type: prim_type::LIST,
@@ -7368,7 +7433,11 @@ pub(crate) mod tests {
                 NewPart::level(tags::NAME, b"Ground\0".to_vec()),
             ];
             world.extend(primitive_parts(&[ground]).unwrap());
-            write_circuit(vec![world, surface_parts], materials).unwrap()
+            let mut articles = vec![world];
+            for article in &surface_articles {
+                articles.push(copy_parts(&surface_crp, &surface_bytes, &article.parts).unwrap());
+            }
+            write_circuit(articles, copied_levels(&surface_crp, &surface_bytes)).unwrap()
         }
 
         const WORLD_TAG: u32 = u32::from_le_bytes(*b"WRLD");
@@ -7447,8 +7516,11 @@ pub(crate) mod tests {
         let articles_before = library_payloads(&geometry_before);
         let materials_before = material_payloads(&geometry_before);
         let flags_before = material_flags(&geometry_before);
-        assert_eq!(articles_before.len(), 2);
-        assert_eq!(article_tags(&geometry_before), [WORLD_TAG, SURFACE_TAG]);
+        assert_eq!(articles_before.len(), 3);
+        assert_eq!(
+            article_tags(&geometry_before),
+            [WORLD_TAG, SURFACE_TAG, NATIVE_TAG]
+        );
         assert_eq!(materials_before.len(), 1);
         let target_textures_before = texture_names(&document, 0);
         let sibling_textures_before = texture_names(&document, 1);
@@ -7554,7 +7626,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             article_tags(&edited_geometry),
-            [WORLD_TAG, SURFACE_TAG, tag]
+            [WORLD_TAG, SURFACE_TAG, NATIVE_TAG, tag]
         );
         let edited_articles = library_payloads(&edited_geometry);
         assert_eq!(edited_articles.len(), articles_before.len() + 1);
@@ -7630,7 +7702,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             article_tags(&staged_contents[&geometry_path]),
-            [WORLD_TAG, SURFACE_TAG, tag]
+            [WORLD_TAG, SURFACE_TAG, NATIVE_TAG, tag]
         );
         let staged_materials = material_payloads(&staged_contents[&geometry_path]);
         assert_eq!(staged_materials.len(), materials_before.len() + 1);
@@ -7717,7 +7789,7 @@ pub(crate) mod tests {
             .map(|asset| asset.tag)
             .collect();
         library_tags.sort_unstable();
-        let mut expected_tags = vec![SURFACE_TAG, tag];
+        let mut expected_tags = vec![SURFACE_TAG, NATIVE_TAG, tag];
         expected_tags.sort_unstable();
         assert_eq!(library_tags, expected_tags);
         assert_eq!(reopened_track.materials.len(), 2);
@@ -8751,11 +8823,18 @@ pub(crate) mod tests {
         material[16..22].copy_from_slice(b"Opaque");
         material[40..44].copy_from_slice(b"base");
         let template = crate::crp_export::write_circuit(
-            vec![vec![crate::crp_export::NewPart::level(
-                nfs_formats::crp::tags::NAME,
-                b"Template\0".to_vec(),
-            )]],
             vec![
+                vec![crate::crp_export::NewPart::level(
+                    nfs_formats::crp::tags::NAME,
+                    b"Template\0".to_vec(),
+                )],
+                crate::stream_binding::fixtures::native_opaque_article("Native fixture"),
+            ],
+            vec![
+                crate::stream_binding::fixtures::method(
+                    "Opaque",
+                    &crate::stream_binding::fixtures::OPAQUE_OPS,
+                ),
                 crate::crp_export::NewPart::part(nfs_formats::crp::tags::MT, 0, 1, material),
                 crate::crp_export::NewPart::part(
                     nfs_formats::crp::tags::SN,
@@ -11906,7 +11985,7 @@ pub(crate) mod tests {
     }
 
     fn seed_circuit_scenery(root: &Path, id: &str) -> Vec<crate::crp_export::NewPart> {
-        use crate::crp_export::{NewPart, copy_parts, primitive_parts, sort_parts};
+        use crate::crp_export::{NewPart, copy_parts, sort_parts};
         use nfs_formats::crp::{Crp, tags};
 
         let path = crate::import::package_track_path(id, ".crp");
@@ -12137,7 +12216,8 @@ pub(crate) mod tests {
         let source_geometry = fs::read(source.join(native(".crp"))).unwrap();
         let raw_geometry = expected.geometry(&source_geometry).unwrap();
         let (geometry, _) =
-            crate::crp_export::static_circuit(&raw_geometry, id, &[], false).unwrap();
+            crate::crp_export::static_circuit(&raw_geometry, &source_geometry, id, &[], false)
+                .unwrap();
         let geometry = prepend_circuit_scenery(&geometry, scenery);
         let mut regenerated = BTreeMap::from([
             (native(".crp"), geometry),

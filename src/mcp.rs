@@ -5987,11 +5987,18 @@ mod tests {
         material[16..22].copy_from_slice(b"Opaque");
         material[40..44].copy_from_slice(b"base");
         let template = crate::crp_export::write_circuit(
-            vec![vec![crate::crp_export::NewPart::level(
-                nfs_formats::crp::tags::NAME,
-                b"Template\0".to_vec(),
-            )]],
             vec![
+                vec![crate::crp_export::NewPart::level(
+                    nfs_formats::crp::tags::NAME,
+                    b"Template\0".to_vec(),
+                )],
+                crate::stream_binding::fixtures::native_opaque_article("Native fixture"),
+            ],
+            vec![
+                crate::stream_binding::fixtures::method(
+                    "Opaque",
+                    &crate::stream_binding::fixtures::OPAQUE_OPS,
+                ),
                 crate::crp_export::NewPart::part(nfs_formats::crp::tags::MT, 0, 1, material),
                 crate::crp_export::NewPart::part(
                     nfs_formats::crp::tags::SN,

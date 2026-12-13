@@ -3,6 +3,7 @@ use crate::{
     circuit_registration::{self as registration, Target},
     crp_export::{NewPart, floats, primitive_parts, sort_parts, surface_materials, write_circuit},
     import::{Installation, package_track_path},
+    stream_binding::SourceBindings,
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Vec2, Vec3};
@@ -498,11 +499,12 @@ fn prepare_generation(
     }
     let track_dir = scratch.path().join(TRACK_DIR);
     fs::create_dir_all(track_dir.join("racer/work"))?;
-    let geom = road.geometry(&fs::read(source.root.join(&template_file.geometry))?)?;
+    let template_crp = fs::read(source.root.join(&template_file.geometry))?;
+    let geom = road.geometry(&template_crp)?;
     let geom = if circuit.use_imported_road && targets.is_some() {
         geom
     } else {
-        crate::crp_export::static_circuit(&geom, id, &[], false)?.0
+        crate::crp_export::static_circuit(&geom, &template_crp, id, &[], false)?.0
     };
     fs::write(track_dir.join(format!("{id}.crp")), geom)?;
     fs::copy(
@@ -691,11 +693,18 @@ pub(crate) fn road_crp(
         &material_parts,
         &materials,
     )?;
-    for material in material_for_surface.values() {
+    // Every material the generated road references, in the order the table is
+    // written: the source rows, then the surface variants cloned from them.
+    let mut packed_materials = SourceBindings::resolve(&crp, &source)?;
+    for (&(source_material, surface), material) in &material_for_surface {
         if let Some(part) = &material.part {
             material_parts.push(part.clone());
+            let mut record = materials[source_material].clone();
+            record.flags = (record.flags & !0xf) | u32::from(surface);
+            packed_materials.push(record);
         }
     }
+    let bindings = packed_materials.table();
     let texture_reference = crp
         .material_entries
         .iter()
@@ -766,7 +775,7 @@ pub(crate) fn road_crp(
             NewPart::level(tags::BASE, base),
             NewPart::level(tags::NAME, format!("{ROAD_NAME}{start}\0").into_bytes()),
         ];
-        parts.extend(primitive_parts(&primitives)?);
+        parts.extend(primitive_parts(&primitives, &bindings)?);
         sort_parts(&mut parts[2..]);
         articles.push(parts);
     }
@@ -879,15 +888,20 @@ pub(crate) mod tests {
         assert!(serde_json::from_value::<Circuit>(json).is_err());
     }
 
-    fn road_template() -> Vec<u8> {
+    pub(crate) fn road_template() -> Vec<u8> {
+        use crate::stream_binding::fixtures;
         let mut bytes = vec![0; 76];
         bytes[0..4].copy_from_slice(&1_u32.to_le_bytes());
         bytes[4..8].copy_from_slice(&4_u32.to_le_bytes());
         bytes[16..22].copy_from_slice(b"Opaque");
         bytes[40..44].copy_from_slice(b"base");
         write_circuit(
-            vec![vec![NewPart::level(tags::NAME, b"Template\0".to_vec())]],
             vec![
+                vec![NewPart::level(tags::NAME, b"Template\0".to_vec())],
+                fixtures::native_opaque_article("Native fixture"),
+            ],
+            vec![
+                fixtures::method("Opaque", &fixtures::OPAQUE_OPS),
                 NewPart::part(tags::MT, 0, 1, bytes),
                 NewPart::part(tags::SN, 0, 1, b"template.fsh\0".to_vec()),
             ],
@@ -1120,7 +1134,7 @@ pub(crate) mod tests {
         let mut surfaces = vec![1; slices.len()];
         surfaces[..3].copy_from_slice(&[0, 3, 15]);
         let crp = road_crp(&template, &slices, &route.id, &surfaces, 0).unwrap();
-        let crp = crate::crp_export::static_circuit(&crp, &route.id, &[], false)
+        let crp = crate::crp_export::static_circuit(&crp, &template, &route.id, &[], false)
             .unwrap()
             .0;
         let check = |bytes: &[u8], expected: &[u8]| {

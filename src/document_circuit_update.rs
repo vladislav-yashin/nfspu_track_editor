@@ -377,7 +377,7 @@ impl Document {
         let rebuilt = if route.use_imported_road {
             rebuilt
         } else {
-            crp_export::static_circuit(&rebuilt, &route.id, &[], false)
+            crp_export::static_circuit(&rebuilt, &self.track_geometry, &route.id, &[], false)
                 .map_err(geometry_error)?
                 .0
         };
@@ -409,7 +409,7 @@ impl Document {
             let effective =
                 crp_export::append_assets(&effective, &self.imports).map_err(visual_error)?;
             let (visual_geometry, _) =
-                crp_export::static_circuit(&effective, &route.id, &self.objects, true)
+                crp_export::static_circuit(&effective, &effective, &route.id, &self.objects, true)
                     .map_err(visual_error)?;
             validation::check_rebuilt_visual_road(&road.slices, &visual_geometry)?;
         }
@@ -534,9 +534,10 @@ pub(crate) mod tests {
         circuit::tests::{oval, raw_road_geometry},
         circuit_gameplay::{Direction, SectionRange, SurfaceAssignment},
         collision_edges::{CollisionEdges, EdgeReplacement},
-        crp_export::{NewPart, copy_parts, primitive_parts, sort_parts, write_circuit},
+        crp_export::{NewPart, copy_parts, sort_parts, write_circuit},
         document::{ObjectEdit, track_fixture},
         objects::{LibraryAsset, MeshKey, read_crp},
+        stream_binding::fixtures::opaque_parts as primitive_parts,
         track_geometry::tests::decode_articles,
     };
     use nfs_assets::track::TrackGeometry;
@@ -547,9 +548,15 @@ pub(crate) mod tests {
     use std::{fs, path::Path};
 
     fn generated_geometry(route: &Circuit) -> Vec<u8> {
-        crp_export::static_circuit(&raw_road_geometry(route), &route.id, &[], false)
-            .unwrap()
-            .0
+        crp_export::static_circuit(
+            &raw_road_geometry(route),
+            &crate::circuit::tests::road_template(),
+            &route.id,
+            &[],
+            false,
+        )
+        .unwrap()
+        .0
     }
 
     pub(crate) fn document(root: &Path, route: &Circuit) -> Document {

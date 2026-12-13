@@ -19,9 +19,8 @@ pub mod mesh_edit;
 mod object_import;
 mod objects;
 mod settings;
-// Data-driven stream-slot bindings of the track's render methods. The export
-// packing path and staged verification are bound to them in later tasks.
-#[allow(dead_code)]
+// Data-driven stream-slot bindings of the track's render methods: the export
+// packing path resolves every new primitive's slots through them.
 mod stream_binding;
 // Local texture resolution and primitive-partition layer for surface materials.
 pub mod surface_material;
