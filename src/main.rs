@@ -21,6 +21,9 @@ mod objects;
 mod settings;
 // Local texture resolution and primitive-partition layer for surface materials.
 pub mod surface_material;
+// Read-only terrain eligibility layer for the `edit_terrain` tool registered in
+// a later change.
+pub mod terrain_edit;
 mod textures;
 mod theme;
 mod track_geometry;

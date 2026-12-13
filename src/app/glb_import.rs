@@ -157,7 +157,7 @@ impl Editor {
                         .render_track
                         .as_ref()
                         .context("Track viewport is unavailable")?
-                        .preview(gl, document.imports(), Some(&candidate), None)?;
+                        .preview(gl, document.imports(), Some(&candidate), None, &[])?;
                     if let Err(error) = preview.sync_textures(gl, document.replacements()) {
                         preview.destroy(gl);
                         return Err(error);

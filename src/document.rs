@@ -21,6 +21,7 @@ use crate::{
     object_import::{self, Asset, Bindings, Prepared},
     objects::{LibraryAsset, MeshKey, Object, ObjectScale, ObjectTransform, ScaleError, Transform},
     surface_material::{self, SurfaceMaterialRecord, SurfaceTarget, SurfaceUvEdit, UvEdit},
+    terrain_edit,
     textures::{Replacements, TextureCatalog, TexturePixels, TexturePreview, TextureState},
     track_geometry,
     track_loader::InstalledPackage,
@@ -690,6 +691,14 @@ impl Document {
         self.import_generation
     }
 
+    /// Active private visual assets for a viewport draw-cache rebuild.
+    ///
+    /// Tags are unique per track and match the SCN sources of the placements
+    /// they belong to.
+    pub(crate) fn mesh_assets(&self) -> impl Iterator<Item = &Arc<PrivateMeshAsset>> {
+        self.mesh_assets.values()
+    }
+
     pub fn can_import_objects(&self) -> bool {
         self.object_scene.is_some() && self.files.object_scene.is_some() && self.textures.is_some()
     }
@@ -1128,6 +1137,144 @@ impl Document {
         })
     }
 
+    /// Reads the effective terrain selection without mutating the document.
+    ///
+    /// The inspection is built from the same working geometry a height plan
+    /// uses, so its revision-scoped IDs, seam states and eligibility match the
+    /// later write request at this revision.
+    pub fn inspect_terrain(&self, object_ids: &[usize]) -> Result<terrain_edit::TerrainInspection> {
+        let bytes = self.gameplay_geometry_bytes()?;
+        let crp = Crp::parse(&bytes).context("Cannot parse the effective track geometry")?;
+        terrain_edit::inspect_terrain(&crp, &bytes, &self.objects, object_ids)
+    }
+
+    /// Applies one bounded terrain height batch as one undoable edit.
+    ///
+    /// The plan is built from the same effective geometry an inspection reads,
+    /// and each edited placement is isolated into its own private library
+    /// article exactly like a mesh edit. Every working copy, private asset and
+    /// article-table growth is validated before the compound edit is committed,
+    /// so a rejected height leaves the revision, history, assets and bytes
+    /// unchanged. A changed edit bumps the shared visual generation, which is
+    /// the viewport's existing refresh path for geometry edits.
+    pub fn edit_terrain(
+        &mut self,
+        request: &terrain_edit::TerrainHeightRequest,
+    ) -> Result<terrain_edit::TerrainEditResult> {
+        ensure!(
+            self.files.object_scene.is_some() && self.object_scene.is_some(),
+            "This track has no editable forward scene"
+        );
+        let bytes = self.gameplay_geometry_bytes()?;
+        let crp = Crp::parse(&bytes).context("Cannot parse the effective track geometry")?;
+        let plan = terrain_edit::plan_terrain_heights(&crp, &bytes, &self.objects, request)?;
+        let object_ids: Vec<usize> = plan.meshes.iter().map(|edit| edit.object_id).collect();
+        if !plan.changed {
+            return Ok(terrain_edit::TerrainEditResult {
+                revision: self.revision,
+                changed: false,
+                moved_vertices: 0,
+                object_ids,
+                applied: plan.applied,
+                assets: Vec::new(),
+            });
+        }
+
+        let article_count = crp.articles(&bytes)?.len();
+        let mut reserved = BTreeSet::new();
+        let mut new_articles = 0usize;
+        let mut edits = Vec::with_capacity(plan.meshes.len());
+        let mut assets = Vec::with_capacity(plan.meshes.len());
+        let mut asset_parts = Vec::with_capacity(plan.meshes.len());
+        for mesh in &plan.meshes {
+            let object = self
+                .objects
+                .get(mesh.object_id)
+                .context("Terrain edit target disappeared before commit")?;
+            ensure!(
+                !object.deleted,
+                "Terrain edit target {} was deleted before commit",
+                mesh.object_id
+            );
+            let source = object.source;
+            let tag = match source {
+                MeshKey::Scn(tag)
+                    if self.mesh_assets.contains_key(&tag)
+                        && !self.mesh_tag_shared_by_other_placement(tag, mesh.object_id) =>
+                {
+                    tag
+                }
+                _ => {
+                    new_articles += 1;
+                    self.allocate_private_mesh_tag_reserving(&crp, &bytes, &mut reserved)?
+                }
+            };
+            let asset = Arc::new(PrivateMeshAsset::from_edit(
+                &mesh.edited,
+                tag,
+                &crp,
+                &bytes,
+            )?);
+            asset_parts.push(asset.parts()?);
+            let before_asset = self.mesh_assets.get(&tag).cloned();
+            if matches!(source, MeshKey::Scn(source_tag) if source_tag == tag) {
+                ensure!(
+                    before_asset.is_some(),
+                    "The active private terrain asset disappeared"
+                );
+            } else {
+                ensure!(
+                    before_asset.is_none(),
+                    "The allocated private terrain tag is already active"
+                );
+            }
+            assets.push(mesh_edit::MeshAssetSummary {
+                tag,
+                name: asset.name().to_owned(),
+                vertices: asset.vertices(),
+                polygons: asset.polygons(),
+                primitives: asset.primitives(),
+            });
+            edits.push(Edit::Mesh {
+                object_id: mesh.object_id,
+                before: MeshBinding {
+                    source,
+                    asset: before_asset,
+                },
+                after: MeshBinding {
+                    source: MeshKey::Scn(tag),
+                    asset: Some(asset),
+                },
+            });
+        }
+        ensure!(
+            article_count + new_articles <= usize::from(u16::MAX),
+            "Track CRP has no room for another private article"
+        );
+        let appended_articles = asset_parts.len();
+        let appended_bytes = crate::crp_export::append_articles(&bytes, asset_parts)?;
+        let appended =
+            Crp::parse(&appended_bytes).context("Cannot reparse the appended terrain assets")?;
+        ensure!(
+            appended.articles(&appended_bytes)?.len() == article_count + appended_articles,
+            "The terrain edits did not append exactly one private article per edited placement"
+        );
+        let edit = if edits.len() == 1 {
+            edits.pop().expect("One pending terrain edit")
+        } else {
+            Edit::Compound(edits)
+        };
+        self.commit(edit);
+        Ok(terrain_edit::TerrainEditResult {
+            revision: self.revision,
+            changed: true,
+            moved_vertices: plan.moved_vertices,
+            object_ids,
+            applied: plan.applied,
+            assets,
+        })
+    }
+
     /// Whether another placement record names `tag`.
     ///
     /// Deleted records count: a clone undone by history keeps its SCN source so
@@ -1356,6 +1503,16 @@ impl Document {
     /// unused by every article, library asset, import, private version and
     /// placement in the current document.
     fn allocate_private_mesh_tag(&self, crp: &Crp, bytes: &[u8]) -> Result<u32> {
+        self.allocate_private_mesh_tag_reserving(crp, bytes, &mut BTreeSet::new())
+    }
+
+    /// Allocates one tag and reserves it for a later asset in the same batch.
+    fn allocate_private_mesh_tag_reserving(
+        &self,
+        crp: &Crp,
+        bytes: &[u8],
+        reserved: &mut BTreeSet<u32>,
+    ) -> Result<u32> {
         let mut used = BTreeSet::new();
         for article in crp.articles(bytes)? {
             let Some(entry) = article.level(tags::BASE) else {
@@ -1366,6 +1523,7 @@ impl Document {
         used.extend(self.assets.iter().map(|asset| asset.tag));
         used.extend(self.imports.iter().map(|asset| asset.library.tag));
         used.extend(self.mesh_assets.keys().copied());
+        used.extend(reserved.iter().copied());
         used.extend(
             self.objects
                 .iter()
@@ -1376,7 +1534,9 @@ impl Document {
         );
         let tag =
             object_import::allocate_name(b'I', |name| used.contains(&u32::from_le_bytes(name)))?;
-        Ok(u32::from_le_bytes(tag))
+        let tag = u32::from_le_bytes(tag);
+        reserved.insert(tag);
+        Ok(tag)
     }
 
     fn mesh_assets_changed(&self) -> bool {
@@ -2347,6 +2507,11 @@ impl Document {
                 {
                     self.mesh_assets.remove(&asset.tag());
                 }
+                // A retarget or private asset version changes visual library
+                // content. Bumping the visual generation makes the viewport
+                // rebuild its draw cache on commit, undo and redo, sharing the
+                // refresh path an import already uses.
+                self.import_generation += 1;
             }
             Edit::Texture {
                 index,
@@ -3371,6 +3536,15 @@ impl surface_material::SurfaceEditDocument for Document {
     }
 }
 
+impl terrain_edit::TerrainEditDocument for Document {
+    fn edit_terrain(
+        &mut self,
+        request: &terrain_edit::TerrainHeightRequest,
+    ) -> Result<terrain_edit::TerrainEditResult> {
+        Document::edit_terrain(self, request)
+    }
+}
+
 impl WorkingState {
     pub(crate) fn move_camera(
         &mut self,
@@ -3922,6 +4096,327 @@ pub(crate) mod tests {
 
     pub(crate) fn shared_mesh_fixture(root: &Path) -> Document {
         shared_mesh_fixture_with(root, shared_mesh_geometry())
+    }
+
+    const TERRAIN_TAG: u32 = u32::from_le_bytes(*b"I001");
+
+    /// A 2x2 cell grid with a shared interior position and four boundary sides.
+    fn terrain_grid_primitive() -> nfs_formats::crp::Primitive {
+        use nfs_formats::crp::{Primitive, prim_type};
+
+        let mut positions = Vec::<[f32; 3]>::new();
+        let mut uvs = Vec::<[f32; 2]>::new();
+        for z in 0..3 {
+            for x in 0..3 {
+                positions.push([x as f32 * 2.0, 0.0, z as f32 * 2.0]);
+                uvs.push([x as f32 / 2.0, z as f32 / 2.0]);
+            }
+        }
+        let mut indices = Vec::<u8>::new();
+        for z in 0..2 {
+            for x in 0..2 {
+                let a = z * 3 + x;
+                let b = a + 1;
+                let c = a + 3;
+                let d = c + 1;
+                indices.extend([a as u8, c as u8, b as u8, b as u8, c as u8, d as u8]);
+            }
+        }
+        Primitive {
+            lod: 0,
+            prim_type: prim_type::LIST,
+            flags: 0x0202,
+            material: 0,
+            key_hi: 0x8000,
+            sphere: [0.0; 4],
+            positions,
+            normals: Vec::new(),
+            uvs,
+            colors: vec![u32::MAX; 9],
+            uv_indices: indices.clone(),
+            vertex_indices: indices,
+            vt_first: 0,
+        }
+    }
+
+    fn terrain_geometry_with_libraries(libraries: &[(u32, u32, &[u8])]) -> Vec<u8> {
+        use crate::crp_export::{NewPart, floats, primitive_parts, sort_parts, write_circuit};
+        use nfs_formats::crp::{Primitive, prim_type, tags};
+
+        // A world article stays the road/physics stream and must survive a
+        // visual terrain edit. Each library article is one selected tile.
+        let mut world_base = vec![0; 112];
+        world_base[68..72].copy_from_slice(b"WRLD");
+        let mut world = vec![
+            NewPart::level(tags::BASE, world_base),
+            NewPart::level(tags::NAME, b"Road\0".to_vec()),
+        ];
+        world.extend(
+            primitive_parts(&[Primitive {
+                lod: 0,
+                prim_type: prim_type::LIST,
+                flags: 0,
+                material: 0,
+                key_hi: 0,
+                sphere: [0.0; 4],
+                positions: vec![[-10.0, 0.0, -10.0], [10.0, 0.0, -10.0], [0.0, 0.0, 10.0]],
+                normals: Vec::new(),
+                uvs: Vec::new(),
+                colors: Vec::new(),
+                vertex_indices: vec![0, 1, 2],
+                // The CRP writer always emits a `uI` descriptor, so a world
+                // primitive with corner indices needs a same-length UV index
+                // stream or `Crp::article_geometry` reads past the part.
+                uv_indices: vec![0, 1, 2],
+                vt_first: 0,
+            }])
+            .unwrap(),
+        );
+
+        let mut articles = vec![world];
+        for &(flags, tag, name) in libraries {
+            let mut base = vec![0; 112];
+            base[..4].copy_from_slice(&flags.to_le_bytes());
+            base[68..72].copy_from_slice(&tag.to_le_bytes());
+            let mut library = vec![
+                NewPart::level(tags::BASE, base),
+                NewPart::level(tags::NAME, name.to_vec()),
+                NewPart::part(tags::TR, 0, 1, floats(glam::Mat4::IDENTITY.to_cols_array())),
+            ];
+            library.extend(primitive_parts(&[terrain_grid_primitive()]).unwrap());
+            sort_parts(&mut library[2..]);
+            articles.push(library);
+        }
+
+        let mut material = vec![0; 76];
+        material[..4].copy_from_slice(&1u32.to_le_bytes());
+        material[4..8].copy_from_slice(&4u32.to_le_bytes());
+        material[16..22].copy_from_slice(b"Opaque");
+        material[40..44].copy_from_slice(b"tile");
+        write_circuit(articles, vec![NewPart::part(tags::MT, 0, 1, material)]).unwrap()
+    }
+
+    fn terrain_geometry() -> Vec<u8> {
+        terrain_geometry_with_libraries(&[(0x8650, TERRAIN_TAG, b"Terrain tile\0")])
+    }
+
+    /// Three imported tiles in the positive 3-tile corner junction: tile 0 at
+    /// the origin, tile 1 to its right and tile 2 yaw-rotated by 90 degrees.
+    pub(crate) fn terrain_fixture(root: &Path) -> Document {
+        let mut document = document(root);
+        let scene = mesh_scene(&[
+            (TERRAIN_TAG, "Terrain tile 0"),
+            (TERRAIN_TAG, "Terrain tile 1"),
+            (TERRAIN_TAG, "Terrain tile 2"),
+        ]);
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        let placements = [
+            Transform::new([0.0; 3]),
+            Transform {
+                position: [4.0, 0.0, 0.0],
+                rotation_degrees: [0.0; 3],
+            },
+            Transform {
+                position: [0.0, 0.0, 8.0],
+                rotation_degrees: [0.0, 90.0, 0.0],
+            },
+        ];
+        for (object, transform) in objects.iter_mut().zip(placements) {
+            object.transform = transform;
+        }
+        document.load_objects(objects, Some(scene.into_bytes()), terrain_geometry());
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for x in [0.0f32, 1.0, 2.0] {
+            edg.extend(0x40000010u32.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.files.edg = Some(PathBuf::from("GameData/Track/coastal.edg"));
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        document.set_objects_mode(true);
+        document
+    }
+
+    /// Two imported tiles sharing one straight seam along world `x = 4`.
+    ///
+    /// Unlike [`terrain_fixture`], the placement transforms live in the SCN
+    /// records themselves, so the fixture can be written to an installation,
+    /// discovered and loaded again. Both records reference the same imported
+    /// library article, so a seam height edit must privatize each placement.
+    pub(crate) fn terrain_pair_fixture(root: &Path) -> Document {
+        let mut document = document(root);
+        let identity = "1 0 0 0 1 0 0 0 1";
+        let scene = format!(
+            "GEOM_ELEMENT 5\r\n0 0 0\r\n{identity}\r\n0 {TERRAIN_TAG} 0 0 -1 1 1 100 100 100\r\nTerrain tile 0\r\n\r\nGEOM_ELEMENT 5\r\n4 0 0\r\n{identity}\r\n0 {TERRAIN_TAG} 0 0 -1 1 1 100 100 100\r\nTerrain tile 1\r\n"
+        );
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        document.load_objects(objects, Some(scene.into_bytes()), terrain_geometry());
+        let mut edg = 29087u32.to_le_bytes().to_vec();
+        for x in [0.0f32, 1.0, 2.0] {
+            edg.extend(0x40000010u32.to_le_bytes());
+            edg.extend(crate::crp_export::floats([x, -0.0, 0.0, x, 0.0, 5.0]));
+        }
+        document.files.edg = Some(PathBuf::from("GameData/Track/Coastal.edg"));
+        document.edges = Some(CollisionEdges::parse(edg).unwrap());
+        document.set_objects_mode(true);
+        document
+    }
+
+    const NATIVE_TERRAIN_TAG: u32 = u32::from_le_bytes(*b"NATV");
+
+    /// One imported tile at the origin beside a native layout that stays
+    /// read-only, so the shared edge is a protected boundary.
+    pub(crate) fn terrain_protected_fixture(root: &Path) -> Document {
+        let mut document = document(root);
+        let scene = mesh_scene(&[
+            (TERRAIN_TAG, "Terrain tile"),
+            (NATIVE_TERRAIN_TAG, "Native tile"),
+        ]);
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        objects[0].transform = Transform::new([0.0; 3]);
+        objects[1].transform = Transform {
+            position: [4.0, 0.0, 0.0],
+            rotation_degrees: [0.0; 3],
+        };
+        document.load_objects(
+            objects,
+            Some(scene.into_bytes()),
+            terrain_geometry_with_libraries(&[
+                (0x8650, TERRAIN_TAG, b"Terrain tile\0"),
+                (0x8000, NATIVE_TERRAIN_TAG, b"Native tile\0"),
+            ]),
+        );
+        document.set_objects_mode(true);
+        document
+    }
+
+    /// Three imported tiles whose boundaries overlap within the world
+    /// tolerance, so the shared edges are ambiguous and reject any height.
+    pub(crate) fn terrain_ambiguous_fixture(root: &Path) -> Document {
+        let mut document = document(root);
+        let scene = mesh_scene(&[
+            (TERRAIN_TAG, "Terrain tile 0"),
+            (TERRAIN_TAG, "Terrain tile 1"),
+            (TERRAIN_TAG, "Terrain tile 2"),
+        ]);
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        let placements = [
+            Transform::new([0.0; 3]),
+            Transform {
+                position: [4.0005, 0.0, 0.0],
+                rotation_degrees: [0.0; 3],
+            },
+            Transform {
+                position: [4.0015, 0.0, 0.0],
+                rotation_degrees: [0.0; 3],
+            },
+        ];
+        for (object, transform) in objects.iter_mut().zip(placements) {
+            object.transform = transform;
+        }
+        document.load_objects(objects, Some(scene.into_bytes()), terrain_geometry());
+        document.set_objects_mode(true);
+        document
+    }
+
+    /// One singular, tilted, reflected and non-finite imported placement, all
+    /// read-only.
+    pub(crate) fn terrain_unsupported_transform_fixture(root: &Path) -> Document {
+        let mut document = document(root);
+        let tag = TERRAIN_TAG;
+        let scene = format!(
+            "GEOM_ELEMENT 5\r\n0 0 0\r\n0 0 0 0 0 0 0 0 0\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\nSingular terrain\r\n\r\nGEOM_ELEMENT 5\r\n4 0 0\r\n1 0 0 0 1 0 0 0 1\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\nTilted terrain\r\n\r\nGEOM_ELEMENT 5\r\n0 0 0\r\n-1 0 0 0 1 0 0 0 1\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\nReflected terrain\r\n\r\nGEOM_ELEMENT 5\r\nNaN 0 0\r\n1 0 0 0 1 0 0 0 1\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\nNon-finite terrain\r\n"
+        );
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        objects[1].transform.rotation_degrees = [20.0, 0.0, 0.0];
+        document.load_objects(objects, Some(scene.into_bytes()), terrain_geometry());
+        document.set_objects_mode(true);
+        document
+    }
+
+    /// Raw payloads of every non-library article, the road/physics stream that
+    /// a visual terrain edit must leave byte-identical.
+    fn non_visual_article_payloads(bytes: &[u8]) -> Vec<(u32, Vec<Vec<u8>>)> {
+        let crp = Crp::parse(bytes).unwrap();
+        let mut payloads = Vec::new();
+        for article in crp.articles(bytes).unwrap() {
+            let Some(entry) = article.level(tags::BASE) else {
+                continue;
+            };
+            let base =
+                Base::parse(crp.entry_data(bytes, entry).unwrap(), entry.data_offset()).unwrap();
+            if base.is_library() {
+                continue;
+            }
+            let mut parts = Vec::new();
+            for part in &article.parts {
+                parts.push(crp.entry_data(bytes, part).unwrap().to_vec());
+            }
+            payloads.push((base.tag_u32(), parts));
+        }
+        payloads
+    }
+
+    /// Every `material_entries` record (MT, SN and SF), so terrain staging
+    /// comparisons also cover shader rows. Surface tests use the MT-only
+    /// `material_payloads` helper instead.
+    fn terrain_material_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let crp = Crp::parse(bytes).unwrap();
+        crp.material_entries
+            .iter()
+            .map(|entry| crp.entry_data(bytes, entry).unwrap().to_vec())
+            .collect()
+    }
+
+    fn terrain_height(
+        object_id: usize,
+        vertex_id: usize,
+        world_y: f32,
+    ) -> terrain_edit::TerrainHeightAssignment {
+        terrain_edit::TerrainHeightAssignment {
+            vertex: terrain_edit::TerrainVertexRef {
+                object_id,
+                mesh_id: 0,
+                vertex_id,
+            },
+            world_y,
+        }
+    }
+
+    fn terrain_matches(point: [f32; 3], expected: [f32; 3]) -> bool {
+        point.into_iter().zip(expected).all(|(left, right)| {
+            (left - right).abs()
+                <= terrain_edit::TERRAIN_WORLD_TOLERANCE_M
+                    + terrain_edit::TERRAIN_WORLD_RELATIVE_TOLERANCE * left.abs().max(right.abs())
+        })
+    }
+
+    fn encoded_terrain_geometry(
+        document: &Document,
+        object_id: usize,
+    ) -> nfs_formats::crp::ArticleGeometry {
+        let bytes = document.gameplay_geometry_bytes().unwrap();
+        let crp = Crp::parse(&bytes).unwrap();
+        let tag = match document.object(object_id).unwrap().source {
+            MeshKey::Scn(tag) => tag,
+            other => panic!("terrain object {object_id} has source {other:?}"),
+        };
+        let articles = crp.articles(&bytes).unwrap();
+        for article in &articles {
+            let Some(entry) = article.level(tags::BASE) else {
+                continue;
+            };
+            let base =
+                Base::parse(crp.entry_data(&bytes, entry).unwrap(), entry.data_offset()).unwrap();
+            if base.is_library() && base.tag_u32() == tag {
+                return crp.article_geometry(&bytes, article).unwrap();
+            }
+        }
+        panic!("no encoded article for terrain object {object_id}");
     }
 
     fn shared_mesh_fixture_with(root: &Path, geometry: Vec<u8>) -> Document {
@@ -4589,6 +5084,315 @@ pub(crate) mod tests {
             assert_eq!(document.scene_bytes().unwrap(), edited_scene);
             assert_eq!(document.gameplay_geometry_bytes().unwrap(), edited_geometry);
         }
+    }
+
+    #[test]
+    fn terrain_height_edit_updates_buffers_and_leaves_gameplay_bytes_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = terrain_fixture(root.path());
+        let before_geometry = document.gameplay_geometry_bytes().unwrap();
+        let before_edges = document.edges.as_ref().unwrap().serialize().unwrap();
+        let before_world = non_visual_article_payloads(&before_geometry);
+        let before_materials = terrain_material_payloads(&before_geometry);
+        let before_generation = document.import_generation();
+        assert!(!before_world.is_empty());
+        assert!(document.gameplay.route.is_none());
+
+        let request = terrain_edit::TerrainHeightRequest {
+            object_ids: vec![0, 1, 2],
+            heights: vec![terrain_height(0, 8, 1.25)],
+        };
+        let result = document.edit_terrain(&request).unwrap();
+        assert!(result.changed);
+        assert_eq!(result.revision, 1);
+        assert_eq!(result.moved_vertices, 3);
+        assert_eq!(result.object_ids, vec![0, 1, 2]);
+        assert_eq!(result.applied.len(), 1);
+        assert_eq!(result.applied[0].world_y, 1.25);
+        assert_eq!(result.applied[0].vertices.len(), 3);
+        assert_eq!(result.assets.len(), 3);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(3));
+        assert!(document.import_generation() > before_generation);
+        assert!(
+            result
+                .assets
+                .iter()
+                .all(|asset| document.mesh_assets.contains_key(&asset.tag))
+        );
+        for (object_id, asset) in result.object_ids.iter().zip(&result.assets) {
+            assert_eq!(
+                document.object(*object_id).unwrap().source,
+                MeshKey::Scn(asset.tag)
+            );
+            assert_ne!(asset.tag, TERRAIN_TAG);
+        }
+
+        // Each edited tile re-encodes the raised junction point, recomputed
+        // normals and a bounds sphere that contains the new geometry.
+        let joined = [4.0, 1.25, 4.0];
+        for object_id in 0..3 {
+            let geometry = encoded_terrain_geometry(&document, object_id);
+            assert!(geometry.primitives.iter().all(|primitive| {
+                primitive.normals.len() == primitive.positions.len()
+                    && primitive.sphere[1] > 0.0
+                    && primitive.positions.iter().all(|position| {
+                        let centre = glam::Vec3::new(
+                            primitive.sphere[0],
+                            primitive.sphere[1],
+                            primitive.sphere[2],
+                        );
+                        glam::Vec3::from_array(*position).distance(centre)
+                            <= primitive.sphere[3] + 1e-5
+                    })
+            }));
+            assert!(
+                geometry
+                    .primitives
+                    .iter()
+                    .any(|primitive| primitive.sphere[3] > 2.0),
+                "raised terrain must refresh its bounds"
+            );
+        }
+
+        // Re-inspecting the encoded geometry proves the seams survive the full
+        // edit cycle: both junction seams still carry the raised world point.
+        let edited_bytes = document.gameplay_geometry_bytes().unwrap();
+        let edited_crp = Crp::parse(&edited_bytes).unwrap();
+        let inspection = terrain_edit::inspect_terrain(
+            &edited_crp,
+            &edited_bytes,
+            &document.objects,
+            &[0, 1, 2],
+        )
+        .unwrap();
+        assert!(inspection.require_unambiguous().is_ok());
+        assert_eq!(inspection.seams.len(), 4);
+        let raised_seams = inspection
+            .seams
+            .iter()
+            .filter(|seam| {
+                seam.world
+                    .iter()
+                    .any(|point| terrain_matches(*point, joined))
+            })
+            .count();
+        assert_eq!(raised_seams, 2);
+        for tile in &inspection.tiles {
+            assert!(tile.editable);
+            assert!(
+                tile.meshes[0]
+                    .vertices
+                    .iter()
+                    .any(|vertex| terrain_matches(vertex.world, joined))
+            );
+        }
+
+        // Terrain is visual-only: the world article, its materials and the
+        // collision/gameplay streams keep their exact payloads.
+        assert_eq!(non_visual_article_payloads(&edited_bytes), before_world);
+        assert_eq!(terrain_material_payloads(&edited_bytes), before_materials);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            before_edges
+        );
+        assert!(document.gameplay.route.is_none());
+
+        // One undo restores every tile; redo reapplies the shared height.
+        document.undo();
+        assert_eq!(document.revision(), 2);
+        assert_eq!(document.history_lengths(), (0, 1));
+        assert!(document.mesh_assets.is_empty());
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), before_geometry);
+        assert!(document.import_generation() > before_generation);
+        document.redo();
+        assert_eq!(document.revision(), 3);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.mesh_assets.len(), 3);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), edited_bytes);
+
+        // A later height reuses each tile's active private tag instead of
+        // allocating another article version namespace.
+        let raised_vertex = inspection.tiles[0].meshes[0]
+            .vertices
+            .iter()
+            .find(|vertex| terrain_matches(vertex.world, joined))
+            .unwrap()
+            .vertex_id;
+        let second = document
+            .edit_terrain(&terrain_edit::TerrainHeightRequest {
+                object_ids: vec![0, 1, 2],
+                heights: vec![terrain_height(0, raised_vertex, 1.5)],
+            })
+            .unwrap();
+        assert!(second.changed);
+        assert_eq!(second.revision, 4);
+        assert_eq!(
+            second
+                .assets
+                .iter()
+                .map(|asset| asset.tag)
+                .collect::<Vec<_>>(),
+            result
+                .assets
+                .iter()
+                .map(|asset| asset.tag)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(document.mesh_assets.len(), 3);
+        assert_eq!(document.history_lengths(), (2, 0));
+    }
+
+    #[test]
+    fn mixed_mesh_and_terrain_history_restores_every_step_byte_exactly() {
+        use crate::mesh_edit::{MeshOperation, MeshVertexMove};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut document = terrain_fixture(root.path());
+        let original_scene = document.scene_bytes_for_test().unwrap();
+        let original_geometry = document.gameplay_geometry_bytes().unwrap();
+        let original_dirty = document.has_unsaved_changes();
+
+        // A mesh edit first, then a terrain batch on top. History order is
+        // [mesh, compound terrain], so undo must unwind the compound entry
+        // atomically before the mesh entry.
+        let mesh_edit = document
+            .edit_mesh(
+                0,
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 4,
+                    position: [2.0, 0.5, 2.0],
+                })],
+            )
+            .unwrap();
+        assert!(mesh_edit.changed);
+        let mesh_tag = mesh_edit.asset.as_ref().unwrap().tag;
+        let mesh_asset = document.mesh_assets[&mesh_tag].clone();
+        let mesh_scene = document.scene_bytes_for_test().unwrap();
+        let mesh_geometry = document.gameplay_geometry_bytes().unwrap();
+        let mesh_dirty = document.has_unsaved_changes();
+        assert_eq!(document.history_lengths(), (1, 0));
+
+        // The terrain batch joins all three tiles at the [4, 0, 4] junction.
+        let inspection = {
+            let bytes = document.gameplay_geometry_bytes().unwrap();
+            let crp = Crp::parse(&bytes).unwrap();
+            terrain_edit::inspect_terrain(&crp, &bytes, &document.objects, &[0, 1, 2]).unwrap()
+        };
+        let junction = inspection.tiles[0].meshes[0]
+            .vertices
+            .iter()
+            .find(|vertex| terrain_matches(vertex.world, [4.0, 0.0, 4.0]))
+            .unwrap()
+            .vertex_id;
+        let terrain_edit = document
+            .edit_terrain(&terrain_edit::TerrainHeightRequest {
+                object_ids: vec![0, 1, 2],
+                heights: vec![terrain_height(0, junction, 1.25)],
+            })
+            .unwrap();
+        assert!(terrain_edit.changed);
+        assert_eq!(terrain_edit.moved_vertices, 3);
+        assert_eq!(terrain_edit.assets.len(), 3);
+        assert_eq!(terrain_edit.assets[0].tag, mesh_tag);
+        assert_eq!(document.history_lengths(), (2, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(3));
+        let terrain_scene = document.scene_bytes_for_test().unwrap();
+        let terrain_geometry = document.gameplay_geometry_bytes().unwrap();
+        let terrain_dirty = document.has_unsaved_changes();
+        assert_ne!(terrain_geometry, mesh_geometry);
+
+        // Undo the compound terrain entry as one unit.
+        document.undo();
+        assert_eq!(document.revision(), 3);
+        assert_eq!(document.history_lengths(), (1, 1));
+        assert_eq!(document.scene_bytes_for_test().unwrap(), mesh_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), mesh_geometry);
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(mesh_tag));
+        assert_eq!(
+            document.object(1).unwrap().source,
+            MeshKey::Scn(TERRAIN_TAG)
+        );
+        assert_eq!(
+            document.object(2).unwrap().source,
+            MeshKey::Scn(TERRAIN_TAG)
+        );
+        assert_eq!(document.mesh_assets.len(), 1);
+        assert_eq!(document.mesh_assets[&mesh_tag], mesh_asset);
+        assert_eq!(document.has_unsaved_changes(), mesh_dirty);
+
+        // Then the mesh entry, back to the loaded document.
+        document.undo();
+        assert_eq!(document.revision(), 4);
+        assert_eq!(document.history_lengths(), (0, 2));
+        assert_eq!(document.scene_bytes_for_test().unwrap(), original_scene);
+        assert_eq!(
+            document.gameplay_geometry_bytes().unwrap(),
+            original_geometry
+        );
+        assert!(document.mesh_assets.is_empty());
+        for object_id in 0..3 {
+            assert_eq!(
+                document.object(object_id).unwrap().source,
+                MeshKey::Scn(TERRAIN_TAG)
+            );
+        }
+        assert_eq!(document.has_unsaved_changes(), original_dirty);
+
+        // Redo in reverse: mesh entry, then the compound terrain entry.
+        document.redo();
+        assert_eq!(document.revision(), 5);
+        assert_eq!(document.history_lengths(), (1, 1));
+        assert_eq!(document.scene_bytes_for_test().unwrap(), mesh_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), mesh_geometry);
+        assert_eq!(document.mesh_assets[&mesh_tag], mesh_asset);
+        assert_eq!(document.has_unsaved_changes(), mesh_dirty);
+        document.redo();
+        assert_eq!(document.revision(), 6);
+        assert_eq!(document.history_lengths(), (2, 0));
+        assert_eq!(document.scene_bytes_for_test().unwrap(), terrain_scene);
+        assert_eq!(
+            document.gameplay_geometry_bytes().unwrap(),
+            terrain_geometry
+        );
+        assert_eq!(document.mesh_assets.len(), 3);
+        assert_eq!(document.has_unsaved_changes(), terrain_dirty);
+    }
+
+    #[test]
+    fn a_terrain_request_that_repeats_current_heights_is_a_true_no_op() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = terrain_fixture(root.path());
+        let before_geometry = document.gameplay_geometry_bytes().unwrap();
+        let before_scene = document.scene_bytes_for_test().unwrap();
+        let before_generation = document.import_generation();
+        let before_dirty = document.has_unsaved_changes();
+        assert_eq!(document.history_lengths(), (0, 0));
+
+        let result = document
+            .edit_terrain(&terrain_edit::TerrainHeightRequest {
+                object_ids: vec![0, 1, 2],
+                heights: vec![terrain_height(0, 8, 0.0)],
+            })
+            .unwrap();
+        assert!(!result.changed);
+        assert_eq!(result.revision, document.revision());
+        assert_eq!(result.moved_vertices, 0);
+        assert!(result.assets.is_empty());
+        assert!(result.object_ids.is_empty());
+        // The seam set still resolves the requested junction and reports the
+        // height it would have applied; nothing is committed for it.
+        assert_eq!(result.applied.len(), 1);
+        assert_eq!(result.applied[0].world_y, 0.0);
+        assert_eq!(result.applied[0].vertices.len(), 3);
+
+        assert_eq!(document.history_lengths(), (0, 0));
+        assert!(document.mesh_assets.is_empty());
+        assert_eq!(document.import_generation(), before_generation);
+        assert_eq!(document.has_unsaved_changes(), before_dirty);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), before_geometry);
+        assert_eq!(document.scene_bytes_for_test().unwrap(), before_scene);
     }
 
     #[test]
@@ -5411,6 +6215,627 @@ pub(crate) mod tests {
             staged_contents[&geometry_path]
         );
         assert_eq!(redone_contents[&fsh_path], staged_contents[&fsh_path]);
+        assert_eq!(tree_fingerprint(source.path()), source_hashes);
+        assert_eq!(tree_contents(source.path()), source_contents);
+    }
+
+    #[test]
+    fn terrain_pair_stages_and_reopens_at_the_requested_height() {
+        use crate::import::{Installation, Track};
+
+        /// Raw part payloads per article, in table order. Appending private
+        /// articles may move table offsets, but every source payload and every
+        /// material row must stay byte-identical.
+        fn library_payloads(bytes: &[u8]) -> Vec<Vec<Vec<u8>>> {
+            let crp = Crp::parse(bytes).unwrap();
+            crp.articles(bytes)
+                .unwrap()
+                .iter()
+                .map(|article| {
+                    article
+                        .parts
+                        .iter()
+                        .map(|entry| {
+                            bytes[entry.data_offset()..entry.data_offset() + entry.data_len()]
+                                .to_vec()
+                        })
+                        .collect()
+                })
+                .collect()
+        }
+
+        fn load_document(track: Track) -> Document {
+            let mut document =
+                Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+            document.load_objects(track.objects, track.object_scene, track.track_geometry);
+            document.load_assets(track.assets);
+            document.load_textures(track.texture_catalog);
+            document.edges = track.edges;
+            document
+        }
+
+        fn article_geometry(bytes: &[u8], tag: u32) -> nfs_formats::crp::ArticleGeometry {
+            let crp = Crp::parse(bytes).unwrap();
+            let articles = crp.articles(bytes).unwrap();
+            let article = articles
+                .iter()
+                .find(|article| {
+                    article.level(tags::BASE).is_some_and(|entry| {
+                        Base::parse(crp.entry_data(bytes, entry).unwrap(), entry.data_offset())
+                            .unwrap()
+                            .tag_u32()
+                            == tag
+                    })
+                })
+                .unwrap_or_else(|| panic!("no article for tag {tag}"));
+            crp.article_geometry(bytes, article).unwrap()
+        }
+
+        /// The writer's encoded normal and bound conventions: one unit normal
+        /// per packed position and a bounding sphere that contains all of them.
+        fn assert_terrain_normals_and_bounds(bytes: &[u8], tag: u32) {
+            let geometry = article_geometry(bytes, tag);
+            assert!(!geometry.primitives.is_empty());
+            for primitive in &geometry.primitives {
+                assert!(!primitive.positions.is_empty());
+                assert_eq!(primitive.normals.len(), primitive.positions.len());
+                assert!(primitive.sphere[3] > 0.0);
+                let centre = glam::Vec3::new(
+                    primitive.sphere[0],
+                    primitive.sphere[1],
+                    primitive.sphere[2],
+                );
+                for (position, normal) in primitive.positions.iter().zip(&primitive.normals) {
+                    assert!((glam::Vec3::from_array(*normal).length() - 1.0).abs() <= 1e-4);
+                    assert!(
+                        glam::Vec3::from_array(*position).distance(centre)
+                            <= primitive.sphere[3] + 1e-5
+                    );
+                }
+            }
+        }
+
+        /// Positions that disappeared and appeared between two copies. The
+        /// private writer packs positions again, so decoded vertex IDs are not
+        /// stable; the drawn geometry is compared as a position multiset.
+        fn position_delta(
+            before: &mesh_edit::PlacementMesh,
+            after: &mesh_edit::PlacementMesh,
+        ) -> (Vec<glam::Vec3>, Vec<glam::Vec3>) {
+            assert_eq!(after.meshes.len(), before.meshes.len());
+            let mut remaining: Vec<_> = after
+                .meshes
+                .iter()
+                .flat_map(|mesh| mesh.vertices.iter().map(|vertex| vertex.position))
+                .collect();
+            let mut removed = Vec::new();
+            for position in before
+                .meshes
+                .iter()
+                .flat_map(|mesh| mesh.vertices.iter().map(|vertex| vertex.position))
+            {
+                if let Some(index) = remaining
+                    .iter()
+                    .position(|candidate| *candidate == position)
+                {
+                    remaining.remove(index);
+                } else {
+                    removed.push(position);
+                }
+            }
+            (removed, remaining)
+        }
+
+        const WORLD_TAG: u32 = u32::from_le_bytes(*b"WRLD");
+        const REQUESTED_HEIGHT: f32 = 1.25;
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let restaging = tempfile::tempdir().unwrap();
+        let isolated = tempfile::tempdir().unwrap();
+        let scene_path = PathBuf::from("GameData/Track/Coastal_FStart.scn");
+        let geometry_path = PathBuf::from("GameData/Track/Coastal.crp");
+        let fsh_path = PathBuf::from("GameData/Track/Coastal.FSH");
+        let edg_path = PathBuf::from("GameData/Track/Coastal.edg");
+        let untouched = [
+            fsh_path.clone(),
+            PathBuf::from("GameData/Track/Coastal.env"),
+            PathBuf::from("GameData/Track/Coastal.map"),
+            PathBuf::from("GameData/Track/Coastal_Cameras.scn"),
+        ];
+
+        let fixture = terrain_pair_fixture(source.path());
+        let source_scene = fixture.object_scene.clone().unwrap();
+        let source_geometry = fixture.gameplay_geometry_bytes().unwrap();
+        let source_edges = fixture.edges.as_ref().unwrap().serialize().unwrap();
+        write_track_resources(
+            &fixture,
+            &source_geometry,
+            std::str::from_utf8(&source_scene).unwrap(),
+        );
+        write_resource(&fixture.installation, &edg_path, &source_edges);
+        drop(fixture);
+        let source_hashes = tree_fingerprint(source.path());
+        let source_contents = tree_contents(source.path());
+        assert_eq!(source_contents[&scene_path], source_scene);
+        assert_eq!(source_contents[&geometry_path], source_geometry);
+        assert_eq!(source_contents[&edg_path], source_edges);
+        let source_articles = library_payloads(&source_geometry);
+        assert_eq!(article_tags(&source_geometry), [WORLD_TAG, TERRAIN_TAG]);
+        let source_world_payloads = non_visual_article_payloads(&source_geometry);
+        let source_materials = terrain_material_payloads(&source_geometry);
+        let source_tile = article_geometry(&source_geometry, TERRAIN_TAG);
+        assert_eq!(source_tile.primitives.len(), 1);
+
+        macro_rules! source_unchanged {
+            ($operation:expr) => {{
+                assert_eq!(
+                    tree_fingerprint(source.path()),
+                    source_hashes,
+                    "before {}",
+                    stringify!($operation)
+                );
+                let result = $operation;
+                assert_eq!(
+                    tree_fingerprint(source.path()),
+                    source_hashes,
+                    "after {}",
+                    stringify!($operation)
+                );
+                assert_eq!(
+                    tree_contents(source.path()),
+                    source_contents,
+                    "after {}",
+                    stringify!($operation)
+                );
+                result
+            }};
+        }
+
+        // Open the written source installation rather than reusing the
+        // fixture's in-memory state, so every later byte comparison starts
+        // from disk.
+        let installation =
+            source_unchanged!(Installation::discover(source.path()).expect("discover source"));
+        let track = source_unchanged!(installation.load("coastal").expect("load source"));
+        let mut document = load_document(track);
+        assert!(!document.has_unsaved_changes());
+        assert!(document.can_stage_track());
+        assert_eq!(document.scene_bytes().unwrap(), source_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), source_geometry);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            source_edges
+        );
+        assert!(document.gameplay.route.is_none());
+
+        let inspection = source_unchanged!(document.inspect_terrain(&[0, 1]).unwrap());
+        inspection.require_unambiguous().unwrap();
+        assert_eq!(inspection.seams.len(), 2);
+        assert!(inspection.tiles.iter().all(|tile| tile.editable));
+        let seam_vertex = inspection.tile(0).unwrap().meshes[0]
+            .vertices
+            .iter()
+            .find(|vertex| terrain_matches(vertex.world, [4.0, 0.0, 2.0]))
+            .copied()
+            .expect("the centre seam vertex");
+        assert!(seam_vertex.boundary && seam_vertex.editable);
+        let source_left = decoded_object(&document, &source_geometry, 0);
+        let source_right = decoded_object(&document, &source_geometry, 1);
+
+        // One absolute world height on the seam joins both copies: the seam
+        // set moves one position per tile and commits one compound history
+        // entry.
+        let result = source_unchanged!(
+            document
+                .edit_terrain(&terrain_edit::TerrainHeightRequest {
+                    object_ids: vec![0, 1],
+                    heights: vec![terrain_height(0, seam_vertex.vertex_id, REQUESTED_HEIGHT)],
+                })
+                .unwrap()
+        );
+        assert!(result.changed);
+        assert_eq!(result.revision, 1);
+        assert_eq!(result.moved_vertices, 2);
+        assert_eq!(result.object_ids, vec![0, 1]);
+        assert_eq!(result.applied.len(), 1);
+        assert_eq!(result.applied[0].world_y, REQUESTED_HEIGHT);
+        assert_eq!(result.applied[0].vertices.len(), 2);
+        assert_eq!(result.assets.len(), 2);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(2));
+        assert!(document.has_unsaved_changes());
+        let left_tag = result.assets[0].tag;
+        let right_tag = result.assets[1].tag;
+        assert_ne!(left_tag, TERRAIN_TAG);
+        assert_ne!(right_tag, TERRAIN_TAG);
+        assert_ne!(left_tag, right_tag);
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(left_tag));
+        assert_eq!(document.object(1).unwrap().source, MeshKey::Scn(right_tag));
+
+        let edited_scene = source_unchanged!(document.scene_bytes().unwrap());
+        let edited_geometry = source_unchanged!(document.gameplay_geometry_bytes().unwrap());
+        assert_ne!(edited_scene, source_scene);
+        assert_ne!(edited_geometry, source_geometry);
+        let parsed = Scene::parse(std::str::from_utf8(&edited_scene).unwrap()).unwrap();
+        assert_eq!(Scene::param_u32(&parsed.elements[0], 0, 1), Some(left_tag));
+        assert_eq!(Scene::param_u32(&parsed.elements[1], 0, 1), Some(right_tag));
+
+        // Both edited placements get their own imported library article; the
+        // source world and library payloads stay byte-identical.
+        assert_eq!(
+            article_tags(&edited_geometry),
+            [WORLD_TAG, TERRAIN_TAG, left_tag, right_tag]
+        );
+        let edited_articles = library_payloads(&edited_geometry);
+        assert_eq!(edited_articles.len(), source_articles.len() + 2);
+        assert_eq!(
+            &edited_articles[..source_articles.len()],
+            &source_articles[..]
+        );
+        assert_ne!(edited_articles[2], source_articles[1]);
+        assert_ne!(edited_articles[3], source_articles[1]);
+        assert_ne!(edited_articles[2], edited_articles[3]);
+        let imported = crate::crp_export::imported_asset_tags(
+            &Crp::parse(&edited_geometry).unwrap(),
+            &edited_geometry,
+        )
+        .unwrap();
+        assert!(imported.contains(&left_tag));
+        assert!(imported.contains(&right_tag));
+
+        // Only the seam position moved on each tile; the polygon count,
+        // per-corner UVs and material bindings are untouched. The private
+        // writer packs positions again, so polygon vertex indices may be
+        // renumbered even though the drawn triangles are identical.
+        fn assert_same_uv_layout(
+            actual: &mesh_edit::DecodedMesh,
+            expected: &mesh_edit::DecodedMesh,
+        ) {
+            assert_eq!(actual.polygons.len(), expected.polygons.len());
+            for (actual, expected) in actual.polygons.iter().zip(&expected.polygons) {
+                assert_eq!(actual.polygon_id, expected.polygon_id);
+                assert_eq!(actual.uvs, expected.uvs);
+                assert_eq!(actual.material, expected.material);
+                assert_eq!(actual.primitive_index, expected.primitive_index);
+            }
+        }
+
+        let edited_left = decoded_object(&document, &edited_geometry, 0);
+        let edited_right = decoded_object(&document, &edited_geometry, 1);
+        assert_same_uv_layout(&edited_left.meshes[0], &source_left.meshes[0]);
+        assert_same_uv_layout(&edited_right.meshes[0], &source_right.meshes[0]);
+        assert_eq!(
+            position_delta(&source_left, &edited_left),
+            (
+                vec![glam::Vec3::new(4.0, 0.0, 2.0)],
+                vec![glam::Vec3::new(4.0, REQUESTED_HEIGHT, 2.0)]
+            )
+        );
+        assert_eq!(
+            position_delta(&source_right, &edited_right),
+            (
+                vec![glam::Vec3::new(0.0, 0.0, 2.0)],
+                vec![glam::Vec3::new(0.0, REQUESTED_HEIGHT, 2.0)]
+            )
+        );
+        assert!(
+            edited_left.meshes[0]
+                .vertices
+                .iter()
+                .any(|vertex| terrain_matches(
+                    vertex.position.to_array(),
+                    [4.0, REQUESTED_HEIGHT, 2.0]
+                ))
+        );
+        assert!(
+            edited_right.meshes[0]
+                .vertices
+                .iter()
+                .any(|vertex| terrain_matches(
+                    vertex.position.to_array(),
+                    [0.0, REQUESTED_HEIGHT, 2.0]
+                ))
+        );
+
+        // Re-inspecting the encoded geometry proves the seam survives, both
+        // copies reach the requested height and the encoded normals and bounds
+        // were refreshed with the raised positions.
+        assert_terrain_normals_and_bounds(&edited_geometry, left_tag);
+        assert_terrain_normals_and_bounds(&edited_geometry, right_tag);
+        let edited_tile = article_geometry(&edited_geometry, left_tag);
+        assert_eq!(edited_tile.primitives.len(), source_tile.primitives.len());
+        assert_ne!(
+            edited_tile.primitives[0].sphere,
+            source_tile.primitives[0].sphere
+        );
+        assert!(
+            edited_tile.primitives[0].sphere[3] > source_tile.primitives[0].sphere[3],
+            "the raised seam must refresh the bounding sphere"
+        );
+        let edited_inspection = source_unchanged!(document.inspect_terrain(&[0, 1]).unwrap());
+        edited_inspection.require_unambiguous().unwrap();
+        assert_eq!(edited_inspection.seams.len(), 2);
+        for tile in &edited_inspection.tiles {
+            assert!(tile.editable);
+            assert!(tile.meshes[0].vertices.iter().any(|vertex| {
+                vertex.boundary && terrain_matches(vertex.world, [4.0, REQUESTED_HEIGHT, 2.0])
+            }));
+        }
+        assert_eq!(
+            edited_inspection
+                .seams
+                .iter()
+                .filter(|seam| seam
+                    .world
+                    .iter()
+                    .any(|point| terrain_matches(*point, [4.0, REQUESTED_HEIGHT, 2.0])))
+                .count(),
+            2
+        );
+
+        // Terrain is visual-only: the world article, its materials, the EDG
+        // stream and the route stay exactly as loaded.
+        assert_eq!(
+            non_visual_article_payloads(&edited_geometry),
+            source_world_payloads
+        );
+        assert_eq!(
+            terrain_material_payloads(&edited_geometry),
+            source_materials
+        );
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            source_edges
+        );
+        assert!(document.gameplay.route.is_none());
+
+        // An independently writable camera change proves the save gate rejects
+        // the whole save instead of writing that resource around the pending
+        // terrain geometry.
+        source_unchanged!(document.select(0));
+        source_unchanged!(document.move_selected([25.0, 4.0, 5.0]).unwrap());
+        assert_eq!(document.revision(), 2);
+        assert_eq!(document.history_lengths(), (2, 0));
+        let report = source_unchanged!(document.save_changes());
+        assert!(report.saved.is_empty());
+        assert_eq!(report.failed, ["Pending mesh edits require Stage track"]);
+        assert_eq!(document.revision(), 2);
+        assert_eq!(document.history_lengths(), (2, 0));
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.scene_bytes().unwrap(), edited_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), edited_geometry);
+        assert_eq!(document.camera_positions().next(), Some([25.0, 4.0, 5.0]));
+
+        let staged = source_unchanged!(document.stage_track(staging.path()).unwrap());
+        assert!(document.has_unsaved_changes(), "staging must stay pending");
+        assert_eq!(document.revision(), 2);
+        assert_eq!(document.history_lengths(), (2, 0));
+        assert_eq!(document.scene_bytes().unwrap(), edited_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), edited_geometry);
+        assert_eq!(document.camera_positions().next(), Some([25.0, 4.0, 5.0]));
+        let staged_contents = tree_contents(&staged);
+        assert_eq!(staged_contents[&scene_path], edited_scene);
+        assert_eq!(staged_contents[&geometry_path], edited_geometry);
+        assert_eq!(staged_contents[&edg_path], source_edges);
+        assert_eq!(staged_contents[&fsh_path], source_contents[&fsh_path]);
+        assert_eq!(
+            article_tags(&staged_contents[&geometry_path]),
+            [WORLD_TAG, TERRAIN_TAG, left_tag, right_tag]
+        );
+        let staged_articles = library_payloads(&staged_contents[&geometry_path]);
+        assert_eq!(
+            &staged_articles[..source_articles.len()],
+            &source_articles[..]
+        );
+        assert_eq!(
+            non_visual_article_payloads(&staged_contents[&geometry_path]),
+            source_world_payloads
+        );
+        assert_eq!(
+            terrain_material_payloads(&staged_contents[&geometry_path]),
+            source_materials
+        );
+        assert_terrain_normals_and_bounds(&staged_contents[&geometry_path], left_tag);
+        assert_terrain_normals_and_bounds(&staged_contents[&geometry_path], right_tag);
+
+        // Overlay the actual staged resources on a separate synthetic copy,
+        // retaining the stock discovery files that Stage track does not emit.
+        with_unchanged_sources(&[source.path()], || {
+            for (path, bytes) in &source_contents {
+                write_resource(isolated.path(), path, bytes);
+            }
+            for (path, bytes) in &staged_contents {
+                write_resource(isolated.path(), path, bytes);
+            }
+        });
+        let isolated_contents = tree_contents(isolated.path());
+        for path in &untouched {
+            assert_eq!(isolated_contents[path], source_contents[path], "{path:?}");
+        }
+        let reopened_track = source_unchanged!(
+            Installation::discover(isolated.path())
+                .expect("discover staged copy")
+                .load("coastal")
+                .expect("load staged copy")
+        );
+        let mut reopened = load_document(reopened_track);
+        assert_eq!(reopened.revision(), 0);
+        assert_eq!(reopened.history_lengths(), (0, 0));
+        assert!(!reopened.has_unsaved_changes());
+        assert_eq!(reopened.selected_object_id, None);
+        let placements: Vec<_> = reopened
+            .scene_objects()
+            .map(|object| (object.name.clone(), object.source))
+            .collect();
+        assert_eq!(placements.len(), 2);
+        assert!(placements[0].0.starts_with("Terrain tile 0"));
+        assert_eq!(placements[0].1, MeshKey::Scn(left_tag));
+        assert!(placements[1].0.starts_with("Terrain tile 1"));
+        assert_eq!(placements[1].1, MeshKey::Scn(right_tag));
+        let loaded_scene = reopened.scene_bytes().unwrap();
+        let loaded_geometry = reopened.gameplay_geometry_bytes().unwrap();
+        assert_eq!(loaded_scene, edited_scene);
+        assert_eq!(loaded_geometry, edited_geometry);
+        assert_eq!(
+            reopened.edges.as_ref().unwrap().serialize().unwrap(),
+            source_edges
+        );
+        assert!(reopened.gameplay.route.is_none());
+        assert_eq!(
+            article_tags(&loaded_geometry),
+            [WORLD_TAG, TERRAIN_TAG, left_tag, right_tag]
+        );
+        assert_eq!(
+            non_visual_article_payloads(&loaded_geometry),
+            source_world_payloads
+        );
+        assert_eq!(
+            terrain_material_payloads(&loaded_geometry),
+            source_materials
+        );
+        let loaded_articles = library_payloads(&loaded_geometry);
+        assert_eq!(
+            &loaded_articles[..source_articles.len()],
+            &source_articles[..]
+        );
+        assert_terrain_normals_and_bounds(&loaded_geometry, left_tag);
+        assert_terrain_normals_and_bounds(&loaded_geometry, right_tag);
+
+        // The reopened document resolves both private assets and re-decodes
+        // the requested world heights and the still-sealed seam.
+        let reopened_inspection = source_unchanged!(reopened.inspect_terrain(&[0, 1]).unwrap());
+        assert!(reopened_inspection.require_unambiguous().is_ok());
+        assert_eq!(reopened_inspection.seams.len(), 2);
+        for tile in &reopened_inspection.tiles {
+            assert!(tile.editable);
+            assert!(tile.meshes[0].vertices.iter().any(|vertex| {
+                vertex.boundary && terrain_matches(vertex.world, [4.0, REQUESTED_HEIGHT, 2.0])
+            }));
+        }
+        assert_eq!(
+            reopened_inspection
+                .seams
+                .iter()
+                .filter(|seam| seam
+                    .world
+                    .iter()
+                    .any(|point| terrain_matches(*point, [4.0, REQUESTED_HEIGHT, 2.0])))
+                .count(),
+            2
+        );
+        let reopened_left = decoded_object(&reopened, &loaded_geometry, 0);
+        let reopened_right = decoded_object(&reopened, &loaded_geometry, 1);
+        assert!(reopened_left.meshes[0].vertices.iter().any(|vertex| {
+            terrain_matches(vertex.position.to_array(), [4.0, REQUESTED_HEIGHT, 2.0])
+        }));
+        assert!(reopened_right.meshes[0].vertices.iter().any(|vertex| {
+            terrain_matches(vertex.position.to_array(), [0.0, REQUESTED_HEIGHT, 2.0])
+        }));
+
+        // Undo the camera and terrain edits on the original document: the exact
+        // source scene, geometry and EDG return and a fresh stage reproduces
+        // the source resources byte for byte.
+        source_unchanged!(document.undo());
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(left_tag));
+        source_unchanged!(document.undo());
+        assert_eq!(document.revision(), 4);
+        assert_eq!(document.history_lengths(), (0, 2));
+        assert!(!document.has_unsaved_changes());
+        assert!(document.mesh_assets.is_empty());
+        for object_id in [0, 1] {
+            assert_eq!(
+                document.object(object_id).unwrap().source,
+                MeshKey::Scn(TERRAIN_TAG)
+            );
+        }
+        assert_eq!(document.scene_bytes().unwrap(), source_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), source_geometry);
+        assert_eq!(
+            document.edges.as_ref().unwrap().serialize().unwrap(),
+            source_edges
+        );
+        assert_eq!(document.camera_positions().next(), Some([1.0, 2.0, 3.0]));
+        let report = source_unchanged!(document.save_changes());
+        assert!(report.saved.is_empty() && report.failed.is_empty());
+        let restored = source_unchanged!(document.stage_track(restaging.path()).unwrap());
+        let restored_contents = tree_contents(&restored);
+        assert_eq!(restored_contents[&scene_path], source_contents[&scene_path]);
+        assert_eq!(
+            restored_contents[&geometry_path],
+            source_contents[&geometry_path]
+        );
+        assert_eq!(restored_contents[&fsh_path], source_contents[&fsh_path]);
+        assert_eq!(restored_contents[&edg_path], source_contents[&edg_path]);
+
+        // Redo both edits: staging reproduces the first staged snapshot while
+        // the source tree still matches its initial hashes and bytes.
+        source_unchanged!(document.redo());
+        source_unchanged!(document.redo());
+        assert_eq!(document.revision(), 6);
+        assert_eq!(document.history_lengths(), (2, 0));
+        assert!(document.has_unsaved_changes());
+        assert_eq!(document.scene_bytes().unwrap(), edited_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), edited_geometry);
+        assert_eq!(document.camera_positions().next(), Some([25.0, 4.0, 5.0]));
+        let redone = source_unchanged!(document.stage_track(restaging.path()).unwrap());
+        let redone_contents = tree_contents(&redone);
+        for path in [&scene_path, &geometry_path, &fsh_path, &edg_path] {
+            assert_eq!(redone_contents[path], staged_contents[path], "{path:?}");
+        }
+
+        // A reopened document supports another seam height and undo/redo with
+        // byte identity, without writing either installation.
+        let raised_vertex = reopened_inspection.tile(0).unwrap().meshes[0]
+            .vertices
+            .iter()
+            .find(|vertex| terrain_matches(vertex.world, [4.0, REQUESTED_HEIGHT, 2.0]))
+            .copied()
+            .expect("the reopened seam vertex");
+        let second = with_unchanged_sources(&[source.path(), isolated.path()], || {
+            reopened
+                .edit_terrain(&terrain_edit::TerrainHeightRequest {
+                    object_ids: vec![0, 1],
+                    heights: vec![terrain_height(0, raised_vertex.vertex_id, 2.0)],
+                })
+                .unwrap()
+        });
+        assert!(second.changed);
+        assert_eq!(second.revision, 1);
+        assert_eq!(second.moved_vertices, 2);
+        assert_eq!(second.object_ids, vec![0, 1]);
+        assert_eq!(second.assets.len(), 2);
+        assert_ne!(second.assets[0].tag, left_tag);
+        assert_ne!(second.assets[1].tag, right_tag);
+        assert_eq!(reopened.history_lengths(), (1, 0));
+        assert!(reopened.has_unsaved_changes());
+        let second_scene = reopened.scene_bytes().unwrap();
+        let second_geometry = reopened.gameplay_geometry_bytes().unwrap();
+        assert_ne!(second_scene, loaded_scene);
+        assert_ne!(second_geometry, loaded_geometry);
+        for asset in &second.assets {
+            assert_terrain_normals_and_bounds(&second_geometry, asset.tag);
+        }
+        with_unchanged_sources(&[source.path(), isolated.path()], || reopened.undo());
+        assert_eq!(reopened.revision(), 2);
+        assert_eq!(reopened.history_lengths(), (0, 1));
+        assert!(!reopened.has_unsaved_changes());
+        assert!(reopened.mesh_assets.is_empty());
+        assert_eq!(reopened.object(0).unwrap().source, MeshKey::Scn(left_tag));
+        assert_eq!(reopened.object(1).unwrap().source, MeshKey::Scn(right_tag));
+        assert_eq!(reopened.scene_bytes().unwrap(), loaded_scene);
+        assert_eq!(reopened.gameplay_geometry_bytes().unwrap(), loaded_geometry);
+        with_unchanged_sources(&[source.path(), isolated.path()], || reopened.redo());
+        assert_eq!(reopened.revision(), 3);
+        assert_eq!(reopened.history_lengths(), (1, 0));
+        assert_eq!(reopened.scene_bytes().unwrap(), second_scene);
+        assert_eq!(reopened.gameplay_geometry_bytes().unwrap(), second_geometry);
+        with_unchanged_sources(&[source.path(), isolated.path()], || reopened.undo());
+        assert!(!reopened.has_unsaved_changes());
+        assert_eq!(reopened.scene_bytes().unwrap(), loaded_scene);
+        assert_eq!(reopened.gameplay_geometry_bytes().unwrap(), loaded_geometry);
+        assert_eq!(tree_contents(isolated.path()), isolated_contents);
         assert_eq!(tree_fingerprint(source.path()), source_hashes);
         assert_eq!(tree_contents(source.path()), source_contents);
     }
