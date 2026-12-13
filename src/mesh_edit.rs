@@ -702,13 +702,13 @@ impl PrivateMeshAsset {
             )
             .into());
         }
-        let primitives = pack_primitives(mesh, &edited.normals)?;
+        let packed = pack_primitives(mesh, &edited.normals)?;
         let geometry = ArticleGeometry {
             name: mesh.name.clone(),
             base: None,
             transform: Some(Mat4::IDENTITY.to_cols_array()),
             transforms: Vec::new(),
-            primitives,
+            primitives: packed.primitives,
         };
         let asset = Self {
             tag,
@@ -834,6 +834,26 @@ impl PrivateMeshAsset {
     }
 }
 
+/// Packs one working copy into triangle-list primitives.
+struct PackedPrimitives {
+    primitives: Vec<Primitive>,
+    /// Source position ID of every packed primitive position, parallel to
+    /// `primitives[i].positions`. Encoding drops these identities, so
+    /// verification needs them to rebuild the writer's whole-mesh normal
+    /// aggregate from the decoded article.
+    source_positions: Vec<Vec<usize>>,
+}
+
+/// Source position identities of the primitives the private writer would emit.
+///
+/// The writer stores one whole-mesh area-weighted normal per packed position.
+/// Two distinct source positions can share a coordinate (UV seams and creases)
+/// and one source position can appear in several primitives (material chunks),
+/// so an encoded normal can only be rebuilt by identity.
+pub(crate) fn packed_source_positions(edited: &EditedPlacement) -> Result<Vec<Vec<usize>>> {
+    Ok(pack_primitives(&edited.mesh, &edited.normals)?.source_positions)
+}
+
 /// Packs the working-copy triangles into triangle-list primitives.
 ///
 /// Triangles are grouped by material and split whenever a primitive would
@@ -841,7 +861,10 @@ impl PrivateMeshAsset {
 /// primitive needs per-corner UVs, so untextured or mixed meshes are rejected
 /// before packing. Normals are emitted only when every position in a primitive
 /// has one; otherwise the stream is omitted instead of inventing an attribute.
-fn pack_primitives(mesh: &DecodedMesh, normals: &BTreeMap<usize, Vec3>) -> Result<Vec<Primitive>> {
+fn pack_primitives(
+    mesh: &DecodedMesh,
+    normals: &BTreeMap<usize, Vec3>,
+) -> Result<PackedPrimitives> {
     if let Some((reason, primitive_index)) = mesh.write_blocker() {
         return Err(MeshError::unsupported_layout(
             mesh.article_index,
@@ -864,6 +887,7 @@ fn pack_primitives(mesh: &DecodedMesh, normals: &BTreeMap<usize, Vec3>) -> Resul
             .push(polygon);
     }
     let mut primitives = Vec::new();
+    let mut source_positions = Vec::new();
     let mut packed_vertices = 0usize;
     for (material, polygons) in by_material {
         let mut chunk = Vec::new();
@@ -889,9 +913,10 @@ fn pack_primitives(mesh: &DecodedMesh, normals: &BTreeMap<usize, Vec3>) -> Resul
                     || chunk_uvs.len().saturating_add(added_uvs) > MAX_PRIMITIVE_UVS
                     || chunk_corners.saturating_add(CORNERS_PER_POLYGON) > MAX_PRIMITIVE_CORNERS)
             {
-                let primitive = packed_primitive(material, &chunk, &positions, normals)?;
+                let (primitive, ids) = packed_primitive(material, &chunk, &positions, normals)?;
                 packed_vertices = packed_vertices.saturating_add(primitive.positions.len());
                 primitives.push(primitive);
+                source_positions.push(ids);
                 chunk.clear();
                 chunk_vertices.clear();
                 chunk_uvs.clear();
@@ -903,9 +928,10 @@ fn pack_primitives(mesh: &DecodedMesh, normals: &BTreeMap<usize, Vec3>) -> Resul
             chunk_corners += CORNERS_PER_POLYGON;
         }
         if !chunk.is_empty() {
-            let primitive = packed_primitive(material, &chunk, &positions, normals)?;
+            let (primitive, ids) = packed_primitive(material, &chunk, &positions, normals)?;
             packed_vertices = packed_vertices.saturating_add(primitive.positions.len());
             primitives.push(primitive);
+            source_positions.push(ids);
         }
     }
     if primitives.len() > MAX_MESH_PRIMITIVES {
@@ -926,7 +952,10 @@ fn pack_primitives(mesh: &DecodedMesh, normals: &BTreeMap<usize, Vec3>) -> Resul
         )
         .into());
     }
-    Ok(primitives)
+    Ok(PackedPrimitives {
+        primitives,
+        source_positions,
+    })
 }
 
 fn packed_primitive(
@@ -934,7 +963,7 @@ fn packed_primitive(
     chunk: &[&MeshPolygon],
     positions: &HashMap<usize, Vec3>,
     normals: &BTreeMap<usize, Vec3>,
-) -> Result<Primitive> {
+) -> Result<(Primitive, Vec<usize>)> {
     let mut local_positions = Vec::new();
     let mut local_position_ids = Vec::new();
     let mut local_index = HashMap::<usize, u8>::new();
@@ -1004,24 +1033,27 @@ fn packed_primitive(
     } else {
         Vec::new()
     };
-    Ok(Primitive {
-        lod: 0,
-        prim_type: prim_type::LIST,
-        flags: 0x0202,
-        material,
-        key_hi: 0x8000,
-        sphere,
-        positions: local_positions
-            .iter()
-            .map(|position| position.to_array())
-            .collect(),
-        normals: local_normals,
-        uvs: local_uvs,
-        colors,
-        vertex_indices,
-        uv_indices,
-        vt_first: 0,
-    })
+    Ok((
+        Primitive {
+            lod: 0,
+            prim_type: prim_type::LIST,
+            flags: 0x0202,
+            material,
+            key_hi: 0x8000,
+            sphere,
+            positions: local_positions
+                .iter()
+                .map(|position| position.to_array())
+                .collect(),
+            normals: local_normals,
+            uvs: local_uvs,
+            colors,
+            vertex_indices,
+            uv_indices,
+            vt_first: 0,
+        },
+        local_position_ids,
+    ))
 }
 
 /// The source primitive recorded for triangles added by an operation.

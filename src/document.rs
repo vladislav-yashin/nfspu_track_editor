@@ -1148,6 +1148,7 @@ impl Document {
         let mut new_articles = 0usize;
         let mut edits = Vec::with_capacity(plan.meshes.len());
         let mut assets = Vec::with_capacity(plan.meshes.len());
+        let mut asset_parts = Vec::with_capacity(plan.meshes.len());
         for mesh in &plan.meshes {
             let object = self
                 .objects
@@ -1177,6 +1178,7 @@ impl Document {
                 &crp,
                 &bytes,
             )?);
+            asset_parts.push(asset.parts()?);
             let before_asset = self.mesh_assets.get(&tag).cloned();
             if matches!(source, MeshKey::Scn(source_tag) if source_tag == tag) {
                 ensure!(
@@ -1211,6 +1213,14 @@ impl Document {
         ensure!(
             article_count + new_articles <= usize::from(u16::MAX),
             "Track CRP has no room for another private article"
+        );
+        let appended_articles = asset_parts.len();
+        let appended_bytes = crate::crp_export::append_articles(&bytes, asset_parts)?;
+        let appended =
+            Crp::parse(&appended_bytes).context("Cannot reparse the appended terrain assets")?;
+        ensure!(
+            appended.articles(&appended_bytes)?.len() == article_count + appended_articles,
+            "The terrain edits did not append exactly one private article per edited placement"
         );
         let edit = if edits.len() == 1 {
             edits.pop().expect("One pending terrain edit")
@@ -4626,6 +4636,158 @@ pub(crate) mod tests {
         );
         assert_eq!(document.mesh_assets.len(), 3);
         assert_eq!(document.history_lengths(), (2, 0));
+    }
+
+    #[test]
+    fn mixed_mesh_and_terrain_history_restores_every_step_byte_exactly() {
+        use crate::mesh_edit::{MeshOperation, MeshVertexMove};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut document = terrain_fixture(root.path());
+        let original_scene = document.scene_bytes_for_test().unwrap();
+        let original_geometry = document.gameplay_geometry_bytes().unwrap();
+        let original_dirty = document.has_unsaved_changes();
+
+        // A mesh edit first, then a terrain batch on top. History order is
+        // [mesh, compound terrain], so undo must unwind the compound entry
+        // atomically before the mesh entry.
+        let mesh_edit = document
+            .edit_mesh(
+                0,
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 4,
+                    position: [2.0, 0.5, 2.0],
+                })],
+            )
+            .unwrap();
+        assert!(mesh_edit.changed);
+        let mesh_tag = mesh_edit.asset.as_ref().unwrap().tag;
+        let mesh_asset = document.mesh_assets[&mesh_tag].clone();
+        let mesh_scene = document.scene_bytes_for_test().unwrap();
+        let mesh_geometry = document.gameplay_geometry_bytes().unwrap();
+        let mesh_dirty = document.has_unsaved_changes();
+        assert_eq!(document.history_lengths(), (1, 0));
+
+        // The terrain batch joins all three tiles at the [4, 0, 4] junction.
+        let inspection = {
+            let bytes = document.gameplay_geometry_bytes().unwrap();
+            let crp = Crp::parse(&bytes).unwrap();
+            terrain_edit::inspect_terrain(&crp, &bytes, &document.objects, &[0, 1, 2]).unwrap()
+        };
+        let junction = inspection.tiles[0].meshes[0]
+            .vertices
+            .iter()
+            .find(|vertex| terrain_matches(vertex.world, [4.0, 0.0, 4.0]))
+            .unwrap()
+            .vertex_id;
+        let terrain_edit = document
+            .edit_terrain(&terrain_edit::TerrainHeightRequest {
+                object_ids: vec![0, 1, 2],
+                heights: vec![terrain_height(0, junction, 1.25)],
+            })
+            .unwrap();
+        assert!(terrain_edit.changed);
+        assert_eq!(terrain_edit.moved_vertices, 3);
+        assert_eq!(terrain_edit.assets.len(), 3);
+        assert_eq!(terrain_edit.assets[0].tag, mesh_tag);
+        assert_eq!(document.history_lengths(), (2, 0));
+        assert_eq!(document.last_undo_compound_len(), Some(3));
+        let terrain_scene = document.scene_bytes_for_test().unwrap();
+        let terrain_geometry = document.gameplay_geometry_bytes().unwrap();
+        let terrain_dirty = document.has_unsaved_changes();
+        assert_ne!(terrain_geometry, mesh_geometry);
+
+        // Undo the compound terrain entry as one unit.
+        document.undo();
+        assert_eq!(document.revision(), 3);
+        assert_eq!(document.history_lengths(), (1, 1));
+        assert_eq!(document.scene_bytes_for_test().unwrap(), mesh_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), mesh_geometry);
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(mesh_tag));
+        assert_eq!(
+            document.object(1).unwrap().source,
+            MeshKey::Scn(TERRAIN_TAG)
+        );
+        assert_eq!(
+            document.object(2).unwrap().source,
+            MeshKey::Scn(TERRAIN_TAG)
+        );
+        assert_eq!(document.mesh_assets.len(), 1);
+        assert_eq!(document.mesh_assets[&mesh_tag], mesh_asset);
+        assert_eq!(document.has_unsaved_changes(), mesh_dirty);
+
+        // Then the mesh entry, back to the loaded document.
+        document.undo();
+        assert_eq!(document.revision(), 4);
+        assert_eq!(document.history_lengths(), (0, 2));
+        assert_eq!(document.scene_bytes_for_test().unwrap(), original_scene);
+        assert_eq!(
+            document.gameplay_geometry_bytes().unwrap(),
+            original_geometry
+        );
+        assert!(document.mesh_assets.is_empty());
+        for object_id in 0..3 {
+            assert_eq!(
+                document.object(object_id).unwrap().source,
+                MeshKey::Scn(TERRAIN_TAG)
+            );
+        }
+        assert_eq!(document.has_unsaved_changes(), original_dirty);
+
+        // Redo in reverse: mesh entry, then the compound terrain entry.
+        document.redo();
+        assert_eq!(document.revision(), 5);
+        assert_eq!(document.history_lengths(), (1, 1));
+        assert_eq!(document.scene_bytes_for_test().unwrap(), mesh_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), mesh_geometry);
+        assert_eq!(document.mesh_assets[&mesh_tag], mesh_asset);
+        assert_eq!(document.has_unsaved_changes(), mesh_dirty);
+        document.redo();
+        assert_eq!(document.revision(), 6);
+        assert_eq!(document.history_lengths(), (2, 0));
+        assert_eq!(document.scene_bytes_for_test().unwrap(), terrain_scene);
+        assert_eq!(
+            document.gameplay_geometry_bytes().unwrap(),
+            terrain_geometry
+        );
+        assert_eq!(document.mesh_assets.len(), 3);
+        assert_eq!(document.has_unsaved_changes(), terrain_dirty);
+    }
+
+    #[test]
+    fn a_terrain_request_that_repeats_current_heights_is_a_true_no_op() {
+        let root = tempfile::tempdir().unwrap();
+        let mut document = terrain_fixture(root.path());
+        let before_geometry = document.gameplay_geometry_bytes().unwrap();
+        let before_scene = document.scene_bytes_for_test().unwrap();
+        let before_generation = document.import_generation();
+        let before_dirty = document.has_unsaved_changes();
+        assert_eq!(document.history_lengths(), (0, 0));
+
+        let result = document
+            .edit_terrain(&terrain_edit::TerrainHeightRequest {
+                object_ids: vec![0, 1, 2],
+                heights: vec![terrain_height(0, 8, 0.0)],
+            })
+            .unwrap();
+        assert!(!result.changed);
+        assert_eq!(result.revision, document.revision());
+        assert_eq!(result.moved_vertices, 0);
+        assert!(result.assets.is_empty());
+        assert!(result.object_ids.is_empty());
+        // The seam set still resolves the requested junction and reports the
+        // height it would have applied; nothing is committed for it.
+        assert_eq!(result.applied.len(), 1);
+        assert_eq!(result.applied[0].world_y, 0.0);
+        assert_eq!(result.applied[0].vertices.len(), 3);
+
+        assert_eq!(document.history_lengths(), (0, 0));
+        assert!(document.mesh_assets.is_empty());
+        assert_eq!(document.import_generation(), before_generation);
+        assert_eq!(document.has_unsaved_changes(), before_dirty);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), before_geometry);
+        assert_eq!(document.scene_bytes_for_test().unwrap(), before_scene);
     }
 
     #[test]

@@ -81,11 +81,16 @@
 //! normals are recomputed from the edited triangles with CRP's clockwise
 //! winding and area weighting, and each packed primitive's bounding sphere is
 //! recomputed with the writer's min/max centre and farthest-position radius.
-//! Encoding verification decodes the private article again and checks every
-//! encoded normal against that winding convention and every encoded sphere
-//! against its packed positions. A height therefore cannot be planned with
-//! stale normals or bounds, and the viewport-facing buffers stay consistent
-//! with the geometry that is eventually committed.
+//! The writer aggregates each source position over the whole mesh and copies
+//! that normal into every packed primitive, so encoding verification regroups
+//! the decoded triangles by the writer's source identities before recomputing
+//! normals. Coordinate-keyed grouping would merge seam copies, and per-primitive
+//! grouping would drop the other material chunks' contribution to a shared
+//! vertex. Verification checks every encoded normal against that whole-mesh
+//! winding convention and every encoded sphere against its packed positions. A
+//! height therefore cannot be planned with stale normals or bounds, and the
+//! viewport-facing buffers stay consistent with the geometry that is eventually
+//! committed.
 
 use crate::{
     crp_export::{self, NewPart, imported_asset_tags},
@@ -1207,16 +1212,84 @@ fn verify_encoded_heights(
 
 /// Checks the encoded primitives against the normal and bound conventions the
 /// mesh writer and viewport use.
+///
+/// The writer emits one whole-mesh area-weighted normal per source position and
+/// copies that value into every packed primitive that references the position.
+/// An encoded article only keeps packed local indices, so the triangles are
+/// regrouped by the writer's source identities before the normals are
+/// recomputed. Grouping by coordinate would merge UV-seam or crease copies, and
+/// recomputing inside one primitive would split a material chunk's contribution
+/// to a shared vertex.
 fn verify_encoded_normals_and_bounds(
     edited: &EditedPlacement,
     geometry: &ArticleGeometry,
 ) -> Result<()> {
-    let mut normals = BTreeMap::new();
-    for vertex in &edited.mesh.vertices {
-        if let Some(normal) = edited.normals.get(&vertex.vertex_id) {
-            normals.insert(vertex.position.to_array().map(f32::to_bits), *normal);
+    let source_positions = mesh_edit::packed_source_positions(edited).map_err(|error| {
+        verification_error(
+            edited,
+            "verification_failed",
+            format!(
+                "Encoded terrain edit for object {} mesh {} cannot be mapped back to its source vertices: {error:#}",
+                edited.object_id, edited.mesh.mesh_id
+            ),
+        )
+    })?;
+    if source_positions.len() != geometry.primitives.len() {
+        return Err(verification_error(
+            edited,
+            "verification_failed",
+            format!(
+                "Encoded terrain edit for object {} mesh {} has {} primitives for {} packed primitive identities",
+                edited.object_id,
+                edited.mesh.mesh_id,
+                geometry.primitives.len(),
+                source_positions.len()
+            ),
+        )
+        .into());
+    }
+    let mut sums = BTreeMap::<usize, Vec3>::new();
+    for (primitive_index, primitive) in geometry.primitives.iter().enumerate() {
+        let identities = &source_positions[primitive_index];
+        if identities.len() != primitive.positions.len() {
+            return Err(verification_error(
+                edited,
+                "verification_failed",
+                format!(
+                    "Encoded terrain edit for object {} mesh {} primitive {primitive_index} has {} positions for {} packed vertex identities",
+                    edited.object_id,
+                    edited.mesh.mesh_id,
+                    primitive.positions.len(),
+                    identities.len()
+                ),
+            )
+            .into());
+        }
+        if primitive.positions.is_empty() {
+            continue;
+        }
+        for triangle in primitive_corners(edited, primitive_index, primitive)?
+            .as_chunks::<3>()
+            .0
+        {
+            let [a, b, c] = [triangle[0], triangle[1], triangle[2]]
+                .map(|index| Vec3::from_array(primitive.positions[index]));
+            let normal = (c - a).cross(b - a);
+            if !normal.is_finite() || normal.length_squared() == 0.0 {
+                continue;
+            }
+            for &index in triangle {
+                *sums.entry(identities[index]).or_insert(Vec3::ZERO) += normal;
+            }
         }
     }
+    let expected: BTreeMap<usize, Vec3> = sums
+        .into_iter()
+        .filter_map(|(vertex_id, sum)| {
+            let length = sum.length();
+            (length.is_finite() && length > 0.0).then(|| (vertex_id, sum / length))
+        })
+        .collect();
     for (primitive_index, primitive) in geometry.primitives.iter().enumerate() {
         let expected_sphere = expected_primitive_sphere(&primitive.positions);
         for (axis, (actual, expected)) in primitive.sphere.iter().zip(expected_sphere).enumerate() {
@@ -1232,22 +1305,23 @@ fn verify_encoded_normals_and_bounds(
                 .into());
             }
         }
-        verify_primitive_normals(edited, primitive_index, primitive, &normals)?;
+        verify_primitive_normals(
+            edited,
+            primitive_index,
+            primitive,
+            &source_positions[primitive_index],
+            &expected,
+        )?;
     }
     Ok(())
 }
 
-/// Verifies that an encoded primitive carries the recomputed, area-weighted
-/// unit normals for CRP's clockwise winding.
-fn verify_primitive_normals(
+/// The encoded corner stream of one primitive, expanded into position indices.
+fn primitive_corners(
     edited: &EditedPlacement,
     primitive_index: usize,
     primitive: &Primitive,
-    normals: &BTreeMap<[u32; 3], Vec3>,
-) -> Result<()> {
-    if primitive.positions.is_empty() {
-        return Ok(());
-    }
+) -> Result<Vec<usize>> {
     let corners: Vec<usize> = if primitive.vertex_indices.is_empty() {
         (0..primitive.positions.len()).collect()
     } else {
@@ -1273,30 +1347,25 @@ fn verify_primitive_normals(
         )
         .into());
     }
-    let mut sums = vec![Vec3::ZERO; primitive.positions.len()];
-    for triangle in corners.as_chunks::<3>().0 {
-        let [a, b, c] = [triangle[0], triangle[1], triangle[2]]
-            .map(|index| Vec3::from_array(primitive.positions[index]));
-        let normal = (c - a).cross(b - a);
-        if !normal.is_finite() || normal.length_squared() == 0.0 {
-            continue;
-        }
-        for &index in triangle {
-            sums[index] += normal;
-        }
+    Ok(corners)
+}
+
+/// Verifies that an encoded primitive carries the writer's whole-mesh,
+/// area-weighted unit normals for CRP's clockwise winding.
+fn verify_primitive_normals(
+    edited: &EditedPlacement,
+    primitive_index: usize,
+    primitive: &Primitive,
+    identities: &[usize],
+    expected: &BTreeMap<usize, Vec3>,
+) -> Result<()> {
+    if primitive.positions.is_empty() {
+        return Ok(());
     }
-    let expected: Vec<Option<Vec3>> = sums
-        .iter()
-        .map(|sum| {
-            let length = sum.length();
-            (length.is_finite() && length > 0.0).then(|| *sum / length)
-        })
-        .collect();
     if primitive.normals.is_empty() {
-        let available = primitive
-            .positions
+        let available = identities
             .iter()
-            .all(|position| normals.contains_key(&position.map(f32::to_bits)));
+            .all(|vertex_id| edited.normals.contains_key(vertex_id));
         if available {
             return Err(verification_error(
                 edited,
@@ -1326,39 +1395,26 @@ fn verify_primitive_normals(
     }
     for (index, encoded) in primitive.normals.iter().enumerate() {
         let encoded = Vec3::from_array(*encoded);
-        let Some(recomputed) = expected[index] else {
+        let Some(recomputed) = expected.get(&identities[index]) else {
             return Err(verification_error(
                 edited,
                 "verification_failed",
                 format!(
-                    "Encoded terrain edit for object {} mesh {} primitive {primitive_index} stored a normal for cancelling position {index}",
-                    edited.object_id, edited.mesh.mesh_id
+                    "Encoded terrain edit for object {} mesh {} primitive {primitive_index} stored a normal for cancelling vertex {}",
+                    edited.object_id, edited.mesh.mesh_id, identities[index]
                 ),
             )
             .into());
         };
         if !encoded.is_finite()
             || (encoded.length() - 1.0).abs() > 1e-4
-            || encoded.distance(recomputed) > 1e-5
+            || encoded.distance(*recomputed) > 1e-5
         {
             return Err(verification_error(
                 edited,
                 "verification_failed",
                 format!(
-                    "Encoded terrain edit for object {} mesh {} primitive {primitive_index} position {index} has normal {encoded}, but the edited winding needs {recomputed}",
-                    edited.object_id, edited.mesh.mesh_id
-                ),
-            )
-            .into());
-        }
-        if let Some(expected) = normals.get(&primitive.positions[index].map(f32::to_bits))
-            && encoded.distance(*expected) > 1e-5
-        {
-            return Err(verification_error(
-                edited,
-                "verification_failed",
-                format!(
-                    "Encoded terrain edit for object {} mesh {} primitive {primitive_index} position {index} dropped the recomputed normal {expected}",
+                    "Encoded terrain edit for object {} mesh {} primitive {primitive_index} position {index} has normal {encoded}, but the whole-mesh winding needs {recomputed}",
                     edited.object_id, edited.mesh.mesh_id
                 ),
             )
@@ -2352,6 +2408,111 @@ mod tests {
         library_parts(IMPORTED_FLAGS, tag, &[grid_primitive()])
     }
 
+    /// One `pr` part that reads vertex and UV windows out of the article's
+    /// shared `vt`/`uv` parts.
+    ///
+    /// `crp_export::primitive_parts` gives every primitive its own stream
+    /// window, so it cannot express an imported article whose primitives share
+    /// source vertices. Real multi-material imports do, and the writer's normal
+    /// aggregate depends on that identity.
+    fn shared_stream_primitive(
+        material: u16,
+        positions: usize,
+        uvs: usize,
+        corners: &[u8],
+    ) -> NewPart {
+        fn put_u16(data: &mut [u8], offset: usize, value: u16) {
+            data[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+        }
+
+        let mut data = vec![0u8; 48];
+        put_u16(&mut data, 0, prim_type::LIST);
+        put_u16(&mut data, 2, 0x0202);
+        put_u16(&mut data, 4, material);
+        put_u16(&mut data, 6, 0x8000);
+        let streams = [
+            (
+                0u32,
+                0u32,
+                u16::try_from(positions * 16).unwrap(),
+                0u16,
+                0u16,
+            ),
+            (1u32, 0u32, u16::try_from(uvs * 8).unwrap(), 2u16, 1u16),
+        ];
+        data[40..44].copy_from_slice(&(streams.len() as u32).to_le_bytes());
+        data[44..48].copy_from_slice(&2u32.to_le_bytes());
+        for (slot, offset, len, kind, format) in streams {
+            data.extend(slot.to_le_bytes());
+            data.extend(offset.to_le_bytes());
+            data.extend(len.to_le_bytes());
+            data.extend(kind.to_le_bytes());
+            data.extend(0u16.to_le_bytes());
+            data.extend(format.to_le_bytes());
+        }
+        data.extend(b"\x01\x00vI\0\0\0\0");
+        data.extend(b"\x01\x00uI");
+        data.extend((corners.len() as u32).to_le_bytes());
+        data.extend_from_slice(corners);
+        data.extend_from_slice(corners);
+        NewPart::part(tags::PR, material, corners.len() as u32, data)
+    }
+
+    /// An imported article that reproduces the two identity cases the writer's
+    /// normal aggregate must survive.
+    ///
+    /// Identity 0 is the fan centre: two triangles in material 0 and one in
+    /// material 1 reference it, so packing splits it into two primitives while
+    /// the writer stores the whole-mesh normal in both. Identities 6 and 9 are
+    /// two crease copies of position `(14, 0, 0)` with different incident face
+    /// normals; they must stay distinct instead of being merged by coordinate.
+    fn multi_material_article(tag: &[u8; 4]) -> Vec<NewPart> {
+        let positions = [
+            [2.0f32, 0.0, 2.0],
+            [2.0, 0.0, 0.0],
+            [4.0, 0.0, 2.0],
+            [2.0, 0.0, 4.0],
+            [0.0, 0.0, 2.0],
+            [10.0, 0.0, 0.0],
+            [14.0, 0.0, 0.0],
+            [14.0, 0.0, 4.0],
+            [10.0, 0.0, 4.0],
+            [14.0, 0.0, 0.0],
+            [14.0, -2.0, 2.0],
+            [16.0, 0.0, 2.0],
+        ];
+        let uvs: Vec<[f32; 2]> = positions
+            .iter()
+            .map(|position| [position[0] / 16.0, position[2] / 16.0])
+            .collect();
+        let vertex_bytes = floats(
+            positions
+                .iter()
+                .flat_map(|position| position.iter().copied().chain([1.0])),
+        );
+        let uv_bytes = floats(uvs.iter().flatten().copied());
+        // Three fan triangles in material 0, the fourth in material 1, plus the
+        // horizontal quad and the crease face that share world position copies.
+        let material_0 = [0u8, 1, 2, 0, 2, 3, 0, 3, 4, 5, 6, 7, 5, 7, 8];
+        let material_1 = [0u8, 4, 1, 9, 10, 11];
+        let mut parts = vec![
+            NewPart::level(tags::BASE, base_data(IMPORTED_FLAGS, tag)),
+            NewPart::level(tags::NAME, b"Split terrain\0".to_vec()),
+            NewPart::part(tags::TR, 0, 1, floats(Mat4::IDENTITY.to_cols_array())),
+            shared_stream_primitive(0, positions.len(), uvs.len(), &material_0),
+            shared_stream_primitive(1, positions.len(), uvs.len(), &material_1),
+            NewPart::part(
+                tags::VT,
+                0,
+                u32::try_from(positions.len()).unwrap(),
+                vertex_bytes,
+            ),
+            NewPart::part(tags::UV, 0, u32::try_from(uvs.len()).unwrap(), uv_bytes),
+        ];
+        sort_parts(&mut parts[2..]);
+        parts
+    }
+
     fn degenerate_primitive() -> Primitive {
         Primitive {
             lod: 0,
@@ -3267,6 +3428,151 @@ mod tests {
             edited_world_pair(&junction_plan, &objects[0], 0, [5, 8]),
             edited_world_pair(&junction_plan, &objects[1], 1, [3, 6]),
         );
+    }
+
+    #[test]
+    fn multi_material_and_crease_identities_verify_against_the_writer_normals() {
+        let tag = b"I001";
+        let bytes = crp(vec![multi_material_article(tag)], &[*b"tile", *b"rock"]);
+        let objects = vec![tile_object(0, tag, [0.0; 3], [0.0; 3])];
+        let inspection = inspect(&bytes, &objects, &[0]).unwrap();
+        assert!(inspection.tiles[0].editable);
+        assert!(inspection.require_unambiguous().is_ok());
+
+        let center = &inspection.tiles[0].meshes[0].vertices[0];
+        assert_eq!(center.vertex_id, 0);
+        assert!(!center.boundary);
+        assert_eq!(center.world, [2.0, 0.0, 2.0]);
+
+        let plan = plan(
+            &bytes,
+            &objects,
+            &request(&[0], vec![height(0, 0, 0, 1.25)]),
+        )
+        .unwrap();
+        assert!(plan.changed);
+        assert_eq!(plan.moved_vertices, 1);
+        let edit = &plan.meshes[0].edited;
+
+        // The writer keeps one whole-mesh aggregate per source identity: the
+        // fan centre is shared by two material primitives, while the two crease
+        // copies at (14, 0, 0) keep separate normals.
+        let (geometry, points) = encoded_geometry_for(edit, &objects[0], &bytes);
+        assert_encoded_point(&points, [2.0, 1.25, 2.0]);
+        assert_eq!(geometry.primitives.len(), 2);
+        assert_eq!(edit.normals.len(), 12);
+        let crease_left = edit.normals[&6];
+        let crease_copy = edit.normals[&9];
+        assert!(crease_left.distance(crease_copy) > 1e-3);
+        assert_eq!(
+            edit.mesh.vertices[6].position,
+            edit.mesh.vertices[9].position
+        );
+
+        let identities = mesh_edit::packed_source_positions(edit).unwrap();
+        assert_eq!(identities.len(), geometry.primitives.len());
+        // The old check recomputed each primitive's own normal subset, so this
+        // shared identity would have been rejected: one material sees only
+        // three of the four fan triangles. The writer's whole-mesh value is the
+        // only correct expectation.
+        let mut subset_differs = false;
+        for (primitive_index, (primitive, ids)) in
+            geometry.primitives.iter().zip(&identities).enumerate()
+        {
+            let mut sum = Vec3::ZERO;
+            for triangle in primitive_corners(edit, primitive_index, primitive)
+                .unwrap()
+                .as_chunks::<3>()
+                .0
+            {
+                if triangle.iter().all(|&index| ids[index] != 0) {
+                    continue;
+                }
+                let [a, b, c] = triangle.map(|index| Vec3::from_array(primitive.positions[index]));
+                sum += (c - a).cross(b - a);
+            }
+            let subset = sum.normalize_or_zero();
+            if subset.distance(edit.normals[&0]) > 1e-5 {
+                subset_differs = true;
+            }
+        }
+        assert!(
+            subset_differs,
+            "the fixture must exercise a shared identity whose per-primitive subset differs from the writer's aggregate"
+        );
+
+        let mut encoded_at_center = Vec::new();
+        for (primitive, ids) in geometry.primitives.iter().zip(&identities) {
+            assert_eq!(primitive.normals.len(), primitive.positions.len());
+            assert_eq!(ids.len(), primitive.positions.len());
+            assert_writer_sphere(&primitive.positions, primitive.sphere);
+            for (index, &vertex_id) in ids.iter().enumerate() {
+                let encoded = Vec3::from_array(primitive.normals[index]);
+                assert!(
+                    encoded.distance(edit.normals[&vertex_id]) <= 1e-5,
+                    "primitive normal {index} for identity {vertex_id} is {encoded}, writer needs {}",
+                    edit.normals[&vertex_id]
+                );
+                if vertex_id == 0 {
+                    encoded_at_center.push(encoded);
+                }
+                if vertex_id == 6 || vertex_id == 9 {
+                    let expected = edit.normals[&vertex_id];
+                    assert!(
+                        encoded.distance(expected) <= 1e-5,
+                        "crease copy {vertex_id} lost its distinct normal"
+                    );
+                }
+            }
+        }
+        assert_eq!(encoded_at_center.len(), 2);
+        for encoded in encoded_at_center {
+            assert!(encoded.distance(edit.normals[&0]) <= 1e-5);
+        }
+
+        // The crease copies stay byte-distinct in the packed article instead of
+        // collapsing to one position-keyed vertex.
+        let coincident: Vec<&[f32; 3]> = geometry
+            .primitives
+            .iter()
+            .flat_map(|primitive| primitive.positions.iter())
+            .filter(|position| position[0] == 14.0 && position[1] == 0.0 && position[2] == 0.0)
+            .collect();
+        assert_eq!(coincident.len(), 2);
+        verify_encoded_normals_and_bounds(edit, &geometry).unwrap();
+    }
+
+    #[test]
+    fn tampered_encoded_terrain_normal_is_still_rejected() {
+        let tag = b"I001";
+        let bytes = crp(vec![multi_material_article(tag)], &[*b"tile", *b"rock"]);
+        let objects = vec![tile_object(0, tag, [0.0; 3], [0.0; 3])];
+        let plan = plan(
+            &bytes,
+            &objects,
+            &request(&[0], vec![height(0, 0, 0, 1.25)]),
+        )
+        .unwrap();
+        let edit = &plan.meshes[0].edited;
+        let (geometry, _) = encoded_geometry_for(edit, &objects[0], &bytes);
+        let identities = mesh_edit::packed_source_positions(edit).unwrap();
+
+        let center_index = identities[0]
+            .iter()
+            .position(|&vertex_id| vertex_id == 0)
+            .expect("the fan centre is packed in the first material");
+        let normal = geometry.primitives[0].normals[center_index];
+        for tampered in [normal.map(|value| -value), normal.map(|value| value * 0.5)] {
+            let mut geometry = geometry.clone();
+            geometry.primitives[0].normals[center_index] = tampered;
+            let error = verify_encoded_normals_and_bounds(edit, &geometry)
+                .unwrap_err()
+                .downcast::<TerrainError>()
+                .unwrap();
+            assert_eq!(error.code, "verification_failed");
+            assert_eq!(error.reason, Some("verification_failed"));
+            assert!(error.message.contains("normal"), "{}", error.message);
+        }
     }
 
     #[test]
