@@ -21,6 +21,10 @@ use crate::{
     },
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     objects::ScaleError,
+    surface_material::{
+        MAX_SURFACE_PRIMITIVES, MAX_UV_EDITS, SurfaceEditDocument, SurfaceError, SurfaceTarget,
+        UvEdit,
+    },
     terrain_edit::{
         self, BoundaryStatus, MAX_TERRAIN_HEIGHTS, MAX_TERRAIN_TILES, TerrainError,
         TerrainHeightAssignment, TerrainHeightRequest, TerrainInspection, TerrainTile,
@@ -1044,8 +1048,162 @@ impl EditMeshOperationRequest {
     }
 }
 
+/// One typed surface operation in an `assign_texture` request.
+///
+/// A polygon target names its inspected mesh and polygon explicitly, so a
+/// stale address cannot silently retarget a different triangle. A serde tag
+/// enum silently ignores fields that belong to the other variant, so the
+/// leftover fields and missing polygon addresses are kept for the handler to
+/// reject before any document work.
+#[derive(Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum AssignTextureTargetRequest {
+    Placement {
+        #[serde(flatten)]
+        extra: BTreeMap<String, serde_json::Value>,
+    },
+    Polygon {
+        #[serde(default)]
+        mesh_id: Option<usize>,
+        #[serde(default)]
+        polygon_id: Option<usize>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, serde_json::Value>,
+    },
+}
+
+/// Advertises the two accepted target shapes.
+///
+/// The runtime shape check lives in `AssignTextureTargetRequest::target`,
+/// because internally tagged serde enums ignore fields that belong to another
+/// variant before the handler can inspect them.
+impl rmcp::schemars::JsonSchema for AssignTextureTargetRequest {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "AssignTextureTargetRequest".into()
+    }
+
+    fn json_schema(generator: &mut rmcp::schemars::SchemaGenerator) -> rmcp::schemars::Schema {
+        use rmcp::schemars::json_schema;
+
+        let mesh_id = generator.subschema_for::<usize>();
+        let polygon_id = generator.subschema_for::<usize>();
+        json_schema!({
+            "oneOf": [
+                {
+                    "type": "object",
+                    "description": "Every triangle of the placement.",
+                    "properties": {
+                        "kind": {"const": "placement", "type": "string"}
+                    },
+                    "required": ["kind"]
+                },
+                {
+                    "type": "object",
+                    "description": "One triangle from an `edit_mesh` inspect page at `expected_revision`.",
+                    "properties": {
+                        "kind": {"const": "polygon", "type": "string"},
+                        "mesh_id": mesh_id,
+                        "polygon_id": polygon_id
+                    },
+                    "required": ["kind", "mesh_id", "polygon_id"]
+                }
+            ]
+        })
+    }
+}
+
+impl AssignTextureTargetRequest {
+    fn target(&self) -> Result<SurfaceTarget> {
+        let extra = match self {
+            Self::Placement { extra } => extra,
+            Self::Polygon { extra, .. } => extra,
+        };
+        if !extra.is_empty() {
+            let fields = extra.keys().cloned().collect::<Vec<_>>().join(", ");
+            let kind = match self {
+                Self::Placement { .. } => "placement",
+                Self::Polygon { .. } => "polygon",
+            };
+            return Err(mesh_request_error(
+                "invalid_request",
+                format!(
+                    "A {kind} target does not accept {fields}; use one target shape per request"
+                ),
+            ));
+        }
+        match self {
+            Self::Placement { .. } => Ok(SurfaceTarget::Placement),
+            Self::Polygon {
+                mesh_id,
+                polygon_id,
+                ..
+            } => {
+                let (Some(mesh_id), Some(polygon_id)) = (*mesh_id, *polygon_id) else {
+                    return Err(mesh_request_error(
+                        "invalid_request",
+                        "A polygon target requires mesh_id and polygon_id",
+                    ));
+                };
+                Ok(SurfaceTarget::Polygon {
+                    mesh_id,
+                    polygon_id,
+                })
+            }
+        }
+    }
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct AssignTextureRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// Live placement ID from list_objects.
+    object_id: usize,
+    /// Exact four-character texture name from list_object_textures or a pending import.
+    texture_name: String,
+    /// Explicit whole-placement or single-polygon target.
+    target: AssignTextureTargetRequest,
+}
+
+/// One absolute UV0 update for an ordered polygon corner.
+#[derive(Clone, Copy, Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct EditUvEntryRequest {
+    /// Polygon ID from an `edit_mesh` inspect page at `expected_revision`.
+    polygon_id: usize,
+    /// Ordered corner index 0 through 2.
+    corner: usize,
+    /// Absolute UV0 pair; values outside [0, 1] are kept for repeating materials.
+    uv: [f32; 2],
+}
+
+impl EditUvEntryRequest {
+    fn edit(self) -> UvEdit {
+        UvEdit {
+            polygon_id: self.polygon_id,
+            corner: self.corner,
+            uv: self.uv,
+        }
+    }
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct EditUvRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// Live placement ID from list_objects.
+    object_id: usize,
+    /// Mesh ID from an `edit_mesh` inspect page at `expected_revision`.
+    mesh_id: usize,
+    /// Bounded absolute UV0 updates addressed by polygon and ordered corner.
+    edits: Vec<EditUvEntryRequest>,
+}
+
 /// A request-shape failure kept separate from mesh address and edit failures so
-/// it can be returned with its own structured code.
+/// it can be returned with its own structured code. Surface targets share this
+/// type so both tool families map shape errors identically.
 #[derive(Debug)]
 struct MeshRequestError {
     code: &'static str,
@@ -2116,6 +2274,23 @@ fn mesh_capabilities(placement: &PlacementMesh) -> Value {
     capabilities
 }
 
+/// Writer bounds a surface request is planned against.
+///
+/// The request batch bound and split-run count are read from the surface layer;
+/// the remaining values mirror the private writer's `u8` index streams and
+/// corner stream bound, which it enforces before any output is built.
+fn surface_limits() -> Value {
+    json!({
+        "max_uv_edits": MAX_UV_EDITS,
+        "max_primitives": MAX_SURFACE_PRIMITIVES,
+        "max_material_slots": usize::from(u16::MAX) + 1,
+        "max_primitive_vertices": usize::from(u8::MAX),
+        "max_primitive_uvs": usize::from(u8::MAX),
+        "max_primitive_corners": 4096,
+        "corners_per_polygon": 3,
+    })
+}
+
 /// Maps mesh failures onto the documented error codes. Stale document
 /// contexts and request-shape failures take precedence over address errors,
 /// and a structured [`MeshError`] is returned with its target fields intact.
@@ -2156,6 +2331,37 @@ fn terrain_error(error: anyhow::Error, fallback: &'static str) -> CallToolResult
     }
     if let Some(terrain) = error.downcast_ref::<TerrainError>() {
         return CallToolResult::structured_error(json!(terrain));
+    }
+    CallToolResult::structured_error(json!({
+        "code": fallback,
+        "message": format!("{error:#}"),
+    }))
+}
+
+/// Maps surface failures onto the documented error codes.
+///
+/// Stale document contexts take precedence over every target error, matching
+/// the mesh tools. A structured [`SurfaceError`] is returned with its target,
+/// reason and limit fields intact; object addressing failures from the shared
+/// mesh decoder keep their own code instead of collapsing into the fallback.
+fn surface_error(error: anyhow::Error, fallback: &'static str) -> CallToolResult {
+    if error.is::<EditConflict>() {
+        return CallToolResult::structured_error(json!({
+            "code": "conflict",
+            "message": format!("{error:#}"),
+        }));
+    }
+    if let Some(request) = error.downcast_ref::<MeshRequestError>() {
+        return CallToolResult::structured_error(json!({
+            "code": request.code,
+            "message": request.message,
+        }));
+    }
+    if let Some(surface) = error.downcast_ref::<SurfaceError>() {
+        return CallToolResult::structured_error(json!(surface));
+    }
+    if let Some(mesh) = error.downcast_ref::<MeshError>() {
+        return CallToolResult::structured_error(json!(mesh));
     }
     CallToolResult::structured_error(json!({
         "code": fallback,
@@ -3624,6 +3830,84 @@ impl EditorTools {
                 CallToolResult::structured(payload)
             }
             Err(error) => mesh_error(error, "invalid_mesh_edit"),
+        }
+    }
+
+    #[tool(
+        description = "Assign an existing track texture to every triangle of one placed visual or to one triangle inside it. Pass the current document ID and revision from list_objects, the placement ID, an exact texture name from list_object_textures or a pending import, and target {kind: placement} or {kind: polygon, mesh_id, polygon_id} from an edit_mesh inspect page at the same revision. Only the addressed placement changes: pixels, UVs, alpha mode, material flags and other instances are preserved. One effective batch is one undoable revision. Placements that decode to more than one mesh are rejected with unsupported_layout and reason multiple_meshes."
+    )]
+    fn assign_texture(
+        &self,
+        Parameters(request): Parameters<AssignTextureRequest>,
+    ) -> CallToolResult {
+        let mut active = self.document.lock().expect("editor state");
+        let result: Result<serde_json::Value> = (|| {
+            let document = active.as_mut().ok_or(EditConflict)?;
+            document.check_revision(&request.document_id, request.expected_revision)?;
+            let context = Document::context(Some(document));
+            let document_id = context.document_id.clone().context("Open a track first")?;
+            let track_id = context.track_id.unwrap_or_default().to_owned();
+            let assignment = SurfaceEditDocument::assign_texture(
+                document,
+                request.object_id,
+                request.target.target()?,
+                &request.texture_name,
+            )?;
+            let mut payload = serde_json::to_value(&assignment)
+                .context("Cannot serialize the texture assignment result")?;
+            let fields = payload
+                .as_object_mut()
+                .expect("Texture assignment results are JSON objects");
+            fields.insert("document_id".into(), json!(document_id));
+            fields.insert("track_id".into(), json!(track_id));
+            fields.insert("revision".into(), json!(document.revision()));
+            fields.insert("limits".into(), surface_limits());
+            Ok(payload)
+        })();
+        match result {
+            Ok(payload) => {
+                if payload["changed"].as_bool() == Some(true) {
+                    self.ui.request_repaint();
+                }
+                CallToolResult::structured(payload)
+            }
+            Err(error) => surface_error(error, "invalid_surface_edit"),
+        }
+    }
+
+    #[tool(
+        description = "Set absolute UV0 coordinates for ordered corners of one placed visual mesh. Pass the current document ID and revision from list_objects, the placement ID, the mesh ID from an edit_mesh inspect page at the same revision and a bounded edits list of {polygon_id, corner 0-2, uv}. Values outside [0,1] are kept for repeating materials. A corner that shares its UV index is separated without changing any other corner; positions, normals and materials stay untouched. One effective batch is one undoable revision. Placements that decode to more than one mesh are rejected with unsupported_layout and reason multiple_meshes."
+    )]
+    fn edit_uv(&self, Parameters(request): Parameters<EditUvRequest>) -> CallToolResult {
+        let mut active = self.document.lock().expect("editor state");
+        let result: Result<serde_json::Value> = (|| {
+            let document = active.as_mut().ok_or(EditConflict)?;
+            document.check_revision(&request.document_id, request.expected_revision)?;
+            let context = Document::context(Some(document));
+            let document_id = context.document_id.clone().context("Open a track first")?;
+            let track_id = context.track_id.unwrap_or_default().to_owned();
+            let edits: Vec<UvEdit> = request.edits.iter().map(|edit| edit.edit()).collect();
+            let edit =
+                SurfaceEditDocument::edit_uv(document, request.object_id, request.mesh_id, &edits)?;
+            let mut payload = serde_json::to_value(&edit)
+                .context("Cannot serialize the corner UV edit result")?;
+            let fields = payload
+                .as_object_mut()
+                .expect("Corner UV edit results are JSON objects");
+            fields.insert("document_id".into(), json!(document_id));
+            fields.insert("track_id".into(), json!(track_id));
+            fields.insert("revision".into(), json!(document.revision()));
+            fields.insert("limits".into(), surface_limits());
+            Ok(payload)
+        })();
+        match result {
+            Ok(payload) => {
+                if payload["changed"].as_bool() == Some(true) {
+                    self.ui.request_repaint();
+                }
+                CallToolResult::structured(payload)
+            }
+            Err(error) => surface_error(error, "invalid_surface_edit"),
         }
     }
 
@@ -10896,6 +11180,839 @@ mod tests {
         assert_eq!(after_context["can_redo"], before_context["can_redo"]);
 
         pump.join().unwrap();
+    }
+
+    #[test]
+    fn readme_surface_tool_examples_replay_over_http() {
+        let source = tempfile::tempdir().unwrap();
+        let mut fixture = crate::document::tests::surface_fixture(source.path());
+        fixture.selected_object_id = Some(1);
+        let document_id = Document::context(Some(&fixture)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(fixture)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 6);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let structured = |id, name, arguments| {
+            let response = tool(id, name, arguments);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let textures = |object_id: usize| {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            document
+                .object_textures(object_id)
+                .unwrap()
+                .into_iter()
+                .map(|texture| texture.name.to_owned())
+                .collect::<Vec<_>>()
+        };
+        let polygons = |object_id: usize| {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            document.inspect_mesh(object_id).unwrap().meshes[0]
+                .polygons
+                .clone()
+        };
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            let names = |object_id: usize| {
+                document
+                    .object_textures(object_id)
+                    .unwrap()
+                    .into_iter()
+                    .map(|texture| texture.name.to_owned())
+                    .collect::<Vec<_>>()
+            };
+            (
+                document.revision(),
+                document.history_lengths(),
+                document.selected_object_id,
+                document.has_unsaved_changes(),
+                document.geometry_read_snapshot().unwrap().0,
+                document.scene_bytes_for_test().unwrap(),
+                document.texture_preview("othr").unwrap().rgba.to_vec(),
+                names(0),
+                names(1),
+            )
+        };
+        let definition = |schema: &Value, value: &Value| -> Value {
+            match value["$ref"].as_str() {
+                Some(reference) => {
+                    let name = reference.rsplit('/').next().unwrap();
+                    schema["$defs"][name].clone()
+                }
+                None => value.clone(),
+            }
+        };
+        let limits = json!({
+            "max_uv_edits": MAX_UV_EDITS,
+            "max_primitives": MAX_SURFACE_PRIMITIVES,
+            "max_material_slots": 65536,
+            "max_primitive_vertices": 255,
+            "max_primitive_uvs": 255,
+            "max_primitive_corners": 4096,
+            "corners_per_polygon": 3,
+        });
+
+        // Discovery: both tools expose the common contract, the typed target
+        // and the bounded corner edit list.
+        let tools = call(2, "tools/list", json!({}));
+        let tools = tools["result"]["tools"].as_array().unwrap();
+        for (name, fields) in [
+            (
+                "assign_texture",
+                &[
+                    "document_id",
+                    "expected_revision",
+                    "object_id",
+                    "texture_name",
+                    "target",
+                ][..],
+            ),
+            (
+                "edit_uv",
+                &[
+                    "document_id",
+                    "expected_revision",
+                    "object_id",
+                    "mesh_id",
+                    "edits",
+                ][..],
+            ),
+        ] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is not discoverable: {tools:?}"));
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "{schema:#}");
+            let required = schema["required"].as_array().unwrap();
+            for field in fields {
+                assert!(
+                    required.iter().any(|required| required == field),
+                    "{name} does not require {field}: {schema:#}"
+                );
+                assert!(
+                    schema["properties"][field].is_object(),
+                    "{name} has no {field}: {schema:#}"
+                );
+            }
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("multiple_meshes"),
+                "{name} does not document the single-mesh limit"
+            );
+        }
+        let assign = tools
+            .iter()
+            .find(|tool| tool["name"] == "assign_texture")
+            .unwrap();
+        let target = definition(
+            &assign["inputSchema"],
+            &assign["inputSchema"]["properties"]["target"],
+        );
+        let variants = target["oneOf"]
+            .as_array()
+            .unwrap_or_else(|| panic!("target is not a typed enum: {target:#}"));
+        assert_eq!(variants.len(), 2, "{target:#}");
+        let placement = variants
+            .iter()
+            .find(|variant| variant["properties"]["kind"]["const"] == "placement")
+            .unwrap_or_else(|| panic!("missing placement target: {target:#}"));
+        assert_eq!(placement["required"], json!(["kind"]));
+        let polygon = variants
+            .iter()
+            .find(|variant| variant["properties"]["kind"]["const"] == "polygon")
+            .unwrap_or_else(|| panic!("missing polygon target: {target:#}"));
+        for field in ["kind", "mesh_id", "polygon_id"] {
+            assert!(
+                polygon["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|required| required == field),
+                "polygon target does not require {field}: {target:#}"
+            );
+        }
+        let edit = tools.iter().find(|tool| tool["name"] == "edit_uv").unwrap();
+        let entry = definition(
+            &edit["inputSchema"],
+            &edit["inputSchema"]["properties"]["edits"]["items"],
+        );
+        for field in ["polygon_id", "corner", "uv"] {
+            assert!(
+                entry["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|required| required == field),
+                "edit_uv does not require {field}: {entry:#}"
+            );
+        }
+        assert_eq!(entry["properties"]["uv"]["minItems"], 2);
+        assert_eq!(entry["properties"]["uv"]["maxItems"], 2);
+
+        let original = snapshot();
+        assert_eq!(original.0, 0);
+        assert_eq!(original.1, (0, 0));
+        assert_eq!(original.2, Some(1));
+        assert!(!original.3);
+        assert_eq!(textures(0), ["base", "othr"]);
+        assert_eq!(textures(1), ["base", "othr"]);
+        let target_polygons = polygons(0);
+        let sibling_polygons = polygons(1);
+
+        // README example 1: one undoable whole-placement assignment.
+        let assignment = structured(
+            3,
+            "assign_texture",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_id": 0,
+                "texture_name": "othr",
+                "target": {"kind": "placement"},
+            }),
+        );
+        assert_eq!(assignment["document_id"], json!(document_id));
+        assert_eq!(assignment["track_id"], "coastal");
+        assert_eq!(assignment["revision"], 1);
+        assert_eq!(assignment["object_id"], 0);
+        assert_eq!(assignment["mesh_id"], 0);
+        assert_eq!(assignment["target"], json!({"kind": "placement"}));
+        assert_eq!(
+            assignment["texture"],
+            json!({"name": "othr", "index": 1, "has_alpha": false})
+        );
+        assert_eq!(assignment["changed"], true);
+        assert_eq!(assignment["changed_faces"], 2);
+        assert_eq!(
+            assignment["runs"],
+            json!([{
+                "source_primitive": 0,
+                "material": 1,
+                "first_triangle": 0,
+                "triangles": 2,
+                "polygons": [0, 1],
+            }])
+        );
+        assert_eq!(
+            assignment["material_copies"],
+            json!([{"slot": 1, "source_slot": 0, "texture": "othr"}])
+        );
+        assert_eq!(
+            assignment["asset"],
+            json!({
+                "tag": 808464457,
+                "name": "Surface fixture",
+                "vertices": 4,
+                "polygons": 2,
+                "primitives": 1,
+            })
+        );
+        assert_eq!(assignment["limits"], limits);
+        assert_eq!(textures(0), ["othr"]);
+        assert_eq!(textures(1), ["base", "othr"]);
+        for (assigned, original) in polygons(0).iter().zip(&target_polygons) {
+            assert_eq!(assigned.uvs, original.uvs);
+        }
+        assert_eq!(polygons(1), sibling_polygons);
+        let after_assignment = snapshot();
+        assert_eq!(after_assignment.0, 1);
+        assert_eq!(after_assignment.1, (1, 0));
+        assert!(after_assignment.3);
+
+        // README example 2: one triangle keeps its own copy while the rest of
+        // the placement reuses the source record.
+        let polygon = structured(
+            4,
+            "assign_texture",
+            json!({
+                "document_id": document_id,
+                "expected_revision": assignment["revision"],
+                "object_id": 0,
+                "texture_name": "base",
+                "target": {"kind": "polygon", "mesh_id": 0, "polygon_id": 0},
+            }),
+        );
+        assert_eq!(polygon["track_id"], "coastal");
+        assert_eq!(polygon["revision"], 2);
+        assert_eq!(
+            polygon["target"],
+            json!({"kind": "polygon", "mesh_id": 0, "polygon_id": 0})
+        );
+        assert_eq!(
+            polygon["texture"],
+            json!({"name": "base", "index": 0, "has_alpha": false})
+        );
+        assert_eq!(polygon["changed"], true);
+        assert_eq!(polygon["changed_faces"], 1);
+        assert_eq!(
+            polygon["runs"],
+            json!([
+                {
+                    "source_primitive": 0,
+                    "material": 0,
+                    "first_triangle": 0,
+                    "triangles": 1,
+                    "polygons": [0],
+                },
+                {
+                    "source_primitive": 0,
+                    "material": 1,
+                    "first_triangle": 1,
+                    "triangles": 1,
+                    "polygons": [1],
+                },
+            ])
+        );
+        assert_eq!(polygon["material_copies"], json!([]));
+        assert_eq!(
+            polygon["asset"],
+            json!({
+                "tag": 808464457,
+                "name": "Surface fixture",
+                "vertices": 6,
+                "polygons": 2,
+                "primitives": 2,
+            })
+        );
+        assert_eq!(polygon["limits"], limits);
+        assert_eq!(textures(0), ["base", "othr"]);
+        for (rebound, original) in polygons(0).iter().zip(&target_polygons) {
+            assert_eq!(rebound.uvs, original.uvs);
+        }
+        assert_eq!(polygons(1), sibling_polygons);
+        let after_polygon = snapshot();
+        assert_eq!(after_polygon.0, 2);
+        assert_eq!(after_polygon.1, (2, 0));
+
+        // README example 3: separate one shared UV corner with an out-of-range
+        // repeat coordinate.
+        let uv = structured(
+            5,
+            "edit_uv",
+            json!({
+                "document_id": document_id,
+                "expected_revision": polygon["revision"],
+                "object_id": 0,
+                "mesh_id": 0,
+                "edits": [{"polygon_id": 1, "corner": 1, "uv": [1.5, 0.25]}],
+            }),
+        );
+        assert_eq!(uv["track_id"], "coastal");
+        assert_eq!(uv["revision"], 3);
+        assert_eq!(uv["object_id"], 0);
+        assert_eq!(uv["mesh_id"], 0);
+        assert_eq!(uv["changed"], true);
+        assert_eq!(uv["changed_corners"], 1);
+        assert_eq!(
+            uv["asset"],
+            json!({
+                "tag": 808464457,
+                "name": "Surface fixture",
+                "vertices": 6,
+                "polygons": 2,
+                "primitives": 2,
+            })
+        );
+        assert_eq!(uv["limits"], limits);
+        assert!(uv.get("changed_faces").is_none());
+        let corners = structured(
+            6,
+            "edit_mesh",
+            json!({
+                "document_id": document_id,
+                "expected_revision": uv["revision"],
+                "object_id": 0,
+                "section": "corners",
+                "offset": 3,
+                "limit": 3,
+            }),
+        );
+        let corners = corners["entries"].as_array().unwrap();
+        assert_eq!(corners.len(), 3);
+        assert_eq!(corners[0]["uv"], json!([0.0, 1.0]));
+        assert_eq!(corners[1]["corner"], 1);
+        assert_eq!(corners[1]["uv"], json!([1.5, 0.25]));
+        assert_eq!(corners[2]["uv"], json!([1.0, 1.0]));
+        let edited_polygons = polygons(0);
+        assert_eq!(edited_polygons[0].uvs, target_polygons[0].uvs);
+        let edited_uvs = edited_polygons[1].uvs.unwrap();
+        assert_eq!(edited_uvs[1], [1.5, 0.25]);
+        assert_eq!(edited_uvs[0], target_polygons[1].uvs.unwrap()[0]);
+        assert_eq!(edited_uvs[2], target_polygons[1].uvs.unwrap()[2]);
+        assert_eq!(polygons(1), sibling_polygons);
+        let after_uv = snapshot();
+        assert_eq!(after_uv.0, 3);
+        assert_eq!(after_uv.1, (3, 0));
+
+        // README example 4: repeating an unchanged batch is a no-op.
+        let noop = structured(
+            7,
+            "edit_uv",
+            json!({
+                "document_id": document_id,
+                "expected_revision": uv["revision"],
+                "object_id": 0,
+                "mesh_id": 0,
+                "edits": [{"polygon_id": 1, "corner": 1, "uv": [1.5, 0.25]}],
+            }),
+        );
+        assert_eq!(noop["revision"], 3);
+        assert_eq!(noop["changed"], false);
+        assert_eq!(noop["changed_corners"], 0);
+        assert!(noop.get("asset").is_none());
+        assert_eq!(noop["limits"], limits);
+        assert_eq!(snapshot(), after_uv);
+
+        // Stale contexts win over every target check and change nothing.
+        let stale_document = tool(
+            8,
+            "assign_texture",
+            json!({
+                "document_id": "00000000-0000-0000-0000-000000000000",
+                "expected_revision": 3,
+                "object_id": 0,
+                "texture_name": "othr",
+                "target": {"kind": "placement"},
+            }),
+        );
+        assert_eq!(
+            stale_document["structuredContent"]["code"], "conflict",
+            "{stale_document:#}"
+        );
+        let stale_revision = tool(
+            9,
+            "edit_uv",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 2,
+                "object_id": 0,
+                "mesh_id": 0,
+                "edits": [{"polygon_id": 0, "corner": 0, "uv": [0.0, 0.0]}],
+            }),
+        );
+        assert_eq!(
+            stale_revision["structuredContent"]["code"], "conflict",
+            "{stale_revision:#}"
+        );
+        assert_eq!(snapshot(), after_uv);
+
+        // Undo restores each earlier scene and geometry byte for byte; redo
+        // reinstates every edited private version.
+        let undo = |id, revision| {
+            let result = structured(
+                id,
+                "undo",
+                json!({"document_id": document_id, "expected_revision": revision}),
+            );
+            assert_eq!(result["changed"], true, "{result:#}");
+            result["revision"].as_u64().unwrap()
+        };
+        let redo = |id, revision| {
+            let result = structured(
+                id,
+                "redo",
+                json!({"document_id": document_id, "expected_revision": revision}),
+            );
+            assert_eq!(result["changed"], true, "{result:#}");
+            result["revision"].as_u64().unwrap()
+        };
+        assert_eq!(undo(10, 3), 4);
+        let after_first_undo = snapshot();
+        assert_eq!(after_first_undo.1, (2, 1));
+        assert_eq!(after_first_undo.2, Some(1));
+        assert_eq!(after_first_undo.4, after_polygon.4);
+        assert_eq!(after_first_undo.5, after_polygon.5);
+        assert_eq!(after_first_undo.6, after_polygon.6);
+        assert_eq!(after_first_undo.7, after_polygon.7);
+        assert_eq!(after_first_undo.8, after_polygon.8);
+
+        assert_eq!(undo(11, 4), 5);
+        let after_second_undo = snapshot();
+        assert_eq!(after_second_undo.1, (1, 2));
+        assert_eq!(after_second_undo.4, after_assignment.4);
+        assert_eq!(after_second_undo.5, after_assignment.5);
+        assert_eq!(after_second_undo.6, after_assignment.6);
+        assert_eq!(after_second_undo.7, after_assignment.7);
+        assert_eq!(after_second_undo.8, after_assignment.8);
+
+        assert_eq!(undo(12, 5), 6);
+        let after_third_undo = snapshot();
+        assert_eq!(after_third_undo.1, (0, 3));
+        assert_eq!(after_third_undo.2, Some(1));
+        assert!(!after_third_undo.3);
+        assert_eq!(after_third_undo.4, original.4);
+        assert_eq!(after_third_undo.5, original.5);
+        assert_eq!(after_third_undo.6, original.6);
+        assert_eq!(after_third_undo.7, original.7);
+        assert_eq!(after_third_undo.8, original.8);
+
+        assert_eq!(redo(13, 6), 7);
+        let after_first_redo = snapshot();
+        assert_eq!(after_first_redo.1, (1, 2));
+        assert_eq!(after_first_redo.4, after_assignment.4);
+        assert_eq!(after_first_redo.5, after_assignment.5);
+
+        assert_eq!(redo(14, 7), 8);
+        let after_second_redo = snapshot();
+        assert_eq!(after_second_redo.1, (2, 1));
+        assert_eq!(after_second_redo.4, after_polygon.4);
+        assert_eq!(after_second_redo.5, after_polygon.5);
+
+        assert_eq!(redo(15, 8), 9);
+        let after_third_redo = snapshot();
+        assert_eq!(after_third_redo.1, (3, 0));
+        assert_eq!(after_third_redo.2, Some(1));
+        assert!(after_third_redo.3);
+        assert_eq!(after_third_redo.4, after_uv.4);
+        assert_eq!(after_third_redo.5, after_uv.5);
+        assert_eq!(after_third_redo.6, after_uv.6);
+        assert_eq!(after_third_redo.7, after_uv.7);
+        assert_eq!(after_third_redo.8, after_uv.8);
+
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn surface_tool_rejections_leave_editor_state_unchanged_over_http() {
+        let source = tempfile::tempdir().unwrap();
+        let mut fixture = crate::document::tests::surface_fixture(source.path());
+        fixture.selected_object_id = Some(1);
+        let document_id = Document::context(Some(&fixture)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(fixture)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(
+                id,
+                "tools/call",
+                json!({"name": name, "arguments": arguments}),
+            )["result"]
+                .clone()
+        };
+        let structured = |id, name, arguments| {
+            let response = tool(id, name, arguments);
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            let names = |object_id: usize| {
+                document
+                    .object_textures(object_id)
+                    .unwrap()
+                    .into_iter()
+                    .map(|texture| texture.name.to_owned())
+                    .collect::<Vec<_>>()
+            };
+            (
+                document.revision(),
+                document.history_lengths(),
+                document.selected_object_id,
+                document.has_unsaved_changes(),
+                document.geometry_read_snapshot().unwrap().0,
+                document.scene_bytes_for_test().unwrap(),
+                document.texture_preview("othr").unwrap().rgba.to_vec(),
+                names(0),
+                names(1),
+            )
+        };
+        let assignment = |object_id: usize, texture: &str, target: Value| {
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_id": object_id,
+                "texture_name": texture,
+                "target": target,
+            })
+        };
+        let uv_edits = |revision: u64, mesh_id: usize, edits: Value| {
+            json!({
+                "document_id": document_id,
+                "expected_revision": revision,
+                "object_id": 0,
+                "mesh_id": mesh_id,
+                "edits": edits,
+            })
+        };
+        let assert_error = |response: &Value, code: &str| {
+            assert_eq!(response["structuredContent"]["code"], code, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let original = snapshot();
+
+        let missing_object = tool(
+            2,
+            "assign_texture",
+            assignment(99, "othr", json!({"kind": "placement"})),
+        );
+        let error = assert_error(&missing_object, "invalid_object");
+        assert_eq!(error["object_id"], 99);
+        assert_eq!(snapshot(), original);
+
+        let unknown = tool(
+            3,
+            "assign_texture",
+            assignment(0, "zzzz", json!({"kind": "placement"})),
+        );
+        let error = assert_error(&unknown, "unknown_texture");
+        assert_eq!(error["texture"], "zzzz");
+        assert_eq!(snapshot(), original);
+
+        let invalid_name = tool(
+            4,
+            "assign_texture",
+            assignment(0, "toolong", json!({"kind": "placement"})),
+        );
+        let error = assert_error(&invalid_name, "invalid_texture");
+        assert_eq!(error["texture"], "toolong");
+        assert_eq!(snapshot(), original);
+
+        let wrong_mesh = tool(
+            5,
+            "assign_texture",
+            assignment(
+                0,
+                "othr",
+                json!({"kind": "polygon", "mesh_id": 9, "polygon_id": 0}),
+            ),
+        );
+        let error = assert_error(&wrong_mesh, "invalid_reference");
+        assert_eq!(error["reason"], "mesh_id");
+        assert_eq!(error["mesh_id"], 9);
+        assert_eq!(snapshot(), original);
+
+        let wrong_polygon = tool(
+            6,
+            "assign_texture",
+            assignment(
+                0,
+                "othr",
+                json!({"kind": "polygon", "mesh_id": 0, "polygon_id": 9}),
+            ),
+        );
+        let error = assert_error(&wrong_polygon, "invalid_reference");
+        assert_eq!(error["reason"], "polygon_id");
+        assert_eq!(error["polygon_id"], 9);
+        assert_eq!(snapshot(), original);
+
+        // The advertised target oneOf is enforced before the document work.
+        // A placement target must not carry polygon addressing, and a polygon
+        // target must not carry placement-only extras or omit its address.
+        let placement_with_polygon = tool(
+            17,
+            "assign_texture",
+            assignment(
+                0,
+                "othr",
+                json!({"kind": "placement", "mesh_id": 9, "polygon_id": 5}),
+            ),
+        );
+        let error = assert_error(&placement_with_polygon, "invalid_request");
+        let message = error["message"].as_str().unwrap();
+        assert!(message.contains("mesh_id"), "{error:#}");
+        assert!(message.contains("polygon_id"), "{error:#}");
+        assert_eq!(snapshot(), original);
+
+        let polygon_with_extra = tool(
+            18,
+            "assign_texture",
+            assignment(
+                0,
+                "othr",
+                json!({
+                    "kind": "polygon",
+                    "mesh_id": 0,
+                    "polygon_id": 0,
+                    "object_id": 0,
+                }),
+            ),
+        );
+        let error = assert_error(&polygon_with_extra, "invalid_request");
+        assert!(
+            error["message"].as_str().unwrap().contains("object_id"),
+            "{error:#}"
+        );
+        assert_eq!(snapshot(), original);
+
+        let polygon_without_mesh = tool(
+            19,
+            "assign_texture",
+            assignment(0, "othr", json!({"kind": "polygon", "polygon_id": 0})),
+        );
+        let error = assert_error(&polygon_without_mesh, "invalid_request");
+        assert!(error["message"].as_str().unwrap().contains("mesh_id"));
+        assert_eq!(snapshot(), original);
+
+        let polygon_without_polygon = tool(
+            20,
+            "assign_texture",
+            assignment(0, "othr", json!({"kind": "polygon", "mesh_id": 0})),
+        );
+        let error = assert_error(&polygon_without_polygon, "invalid_request");
+        assert!(error["message"].as_str().unwrap().contains("polygon_id"));
+        assert_eq!(snapshot(), original);
+
+        let wrong_uv_mesh = tool(
+            7,
+            "edit_uv",
+            uv_edits(
+                0,
+                9,
+                json!([{"polygon_id": 0, "corner": 0, "uv": [0.0, 0.0]}]),
+            ),
+        );
+        let error = assert_error(&wrong_uv_mesh, "invalid_reference");
+        assert_eq!(error["reason"], "mesh_id");
+        assert_eq!(snapshot(), original);
+
+        let wrong_uv_polygon = tool(
+            8,
+            "edit_uv",
+            uv_edits(
+                0,
+                0,
+                json!([{"polygon_id": 9, "corner": 0, "uv": [0.0, 0.0]}]),
+            ),
+        );
+        let error = assert_error(&wrong_uv_polygon, "invalid_reference");
+        assert_eq!(error["reason"], "polygon_id");
+        assert_eq!(error["polygon_id"], 9);
+        assert_eq!(snapshot(), original);
+
+        let wrong_corner = tool(
+            9,
+            "edit_uv",
+            uv_edits(
+                0,
+                0,
+                json!([{"polygon_id": 0, "corner": 3, "uv": [0.0, 0.0]}]),
+            ),
+        );
+        let error = assert_error(&wrong_corner, "invalid_reference");
+        assert_eq!(error["reason"], "corner_id");
+        assert_eq!(error["corner"], 3);
+        assert_eq!(snapshot(), original);
+
+        let duplicate = tool(
+            10,
+            "edit_uv",
+            uv_edits(
+                0,
+                0,
+                json!([
+                    {"polygon_id": 0, "corner": 0, "uv": [0.0, 0.0]},
+                    {"polygon_id": 0, "corner": 0, "uv": [1.0, 1.0]},
+                ]),
+            ),
+        );
+        let error = assert_error(&duplicate, "duplicate_corner");
+        assert_eq!(error["polygon_id"], 0);
+        assert_eq!(error["corner"], 0);
+        assert_eq!(snapshot(), original);
+
+        let invalid_uv = tool(
+            11,
+            "edit_uv",
+            uv_edits(
+                0,
+                0,
+                json!([{"polygon_id": 0, "corner": 0, "uv": [1e39, 0.0]}]),
+            ),
+        );
+        let error = assert_error(&invalid_uv, "invalid_uv");
+        assert_eq!(error["reason"], "value");
+        assert_eq!(error["corner"], 0);
+        assert_eq!(snapshot(), original);
+
+        let too_many: Vec<_> = (0..=MAX_UV_EDITS)
+            .map(|_| json!({"polygon_id": 0, "corner": 0, "uv": [0.0, 0.0]}))
+            .collect();
+        let budget = tool(12, "edit_uv", uv_edits(0, 0, json!(too_many)));
+        let error = assert_error(&budget, "limit_exceeded");
+        assert_eq!(error["limit"], "edits");
+        assert_eq!(error["max"], MAX_UV_EDITS as u64);
+        assert_eq!(error["found"], MAX_UV_EDITS as u64 + 1);
+        assert_eq!(snapshot(), original);
+
+        // An opaque target rejects a texture whose effective pixels have alpha,
+        // whether the transparency comes from the archive or a replacement.
+        let png = crate::textures::test_support::encode_png(2, 2, [255, 0, 0, 64]);
+        let replacement = structured(
+            13,
+            "replace_track_texture",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "texture_name": "othr",
+                "png_base64": STANDARD.encode(png),
+            }),
+        );
+        assert_eq!(replacement["changed"], true);
+        assert_eq!(replacement["revision"], 1);
+        let replaced = snapshot();
+        assert_eq!(replaced.0, 1);
+        assert_eq!(replaced.1, (1, 0));
+        let alpha = tool(
+            14,
+            "assign_texture",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 1,
+                "object_id": 0,
+                "texture_name": "othr",
+                "target": {"kind": "placement"},
+            }),
+        );
+        let error = assert_error(&alpha, "incompatible_texture");
+        assert_eq!(error["reason"], "alpha");
+        assert_eq!(error["texture"], "othr");
+        assert_eq!(error["material"], 0);
+        assert_eq!(snapshot(), replaced);
+
+        let stale_document = tool(
+            15,
+            "assign_texture",
+            json!({
+                "document_id": "00000000-0000-0000-0000-000000000000",
+                "expected_revision": 1,
+                "object_id": 99,
+                "texture_name": "zzzz",
+                // A conflicting context wins over this target-shape failure.
+                "target": {"kind": "placement", "mesh_id": 9, "polygon_id": 5},
+            }),
+        );
+        assert_error(&stale_document, "conflict");
+        assert_eq!(snapshot(), replaced);
+
+        let stale_revision = tool(
+            16,
+            "edit_uv",
+            json!({
+                "document_id": document_id,
+                "expected_revision": 0,
+                "object_id": 0,
+                "mesh_id": 9,
+                "edits": [{"polygon_id": 0, "corner": 3, "uv": [0.0, 0.0]}],
+            }),
+        );
+        assert_error(&stale_revision, "conflict");
+        assert_eq!(snapshot(), replaced);
     }
 
     #[test]
