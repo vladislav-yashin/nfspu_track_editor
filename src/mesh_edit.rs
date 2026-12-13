@@ -655,6 +655,20 @@ pub struct EditedPlacement {
     pub removed_polygons: usize,
 }
 
+/// One material record copied into a private asset's binding set.
+///
+/// The raw `data` is the complete `mt` payload. A private surface asset keeps a
+/// record for every slot its geometry references, including slots that already
+/// exist in the source table, so serialization can map each slot by record
+/// bytes and reuse an identical source record instead of appending a duplicate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrivateMaterialRecord {
+    pub texture: String,
+    pub kind: u8,
+    pub count: u32,
+    pub data: Vec<u8>,
+}
+
 /// One immutable private copy-on-write mesh asset created by a document edit.
 ///
 /// The asset owns the edited placement's geometry and receives a tag that is
@@ -662,7 +676,8 @@ pub struct EditedPlacement {
 /// retargeting one SCN record never changes a sibling placement that still
 /// shares the source asset. Versions are immutable: a later edit under the
 /// same tag stores a new value in history while undo restores the previous
-/// one.
+/// one. A surface edit stores material records alongside the geometry; a mesh
+/// edit stores the source records its geometry still references.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrivateMeshAsset {
     tag: u32,
@@ -671,15 +686,18 @@ pub struct PrivateMeshAsset {
     vertices: usize,
     polygons: usize,
     primitives: usize,
+    materials: BTreeMap<u16, PrivateMaterialRecord>,
 }
 
 impl PrivateMeshAsset {
     /// Packs one edited placement into a private library article.
     ///
     /// The article reuses the source CRP material slots, so it adds no
-    /// textures or material rows. The packed article is written into an
-    /// isolated CRP and decoded again before it is returned; a mismatch is an
-    /// internal failure rather than a user-facing edit error.
+    /// textures or material rows. Every referenced source record is captured
+    /// so a later surface edit can remap it without re-reading a source that no
+    /// longer exists. The packed article is written into an isolated CRP and
+    /// decoded again before it is returned; a mismatch is an internal failure
+    /// rather than a user-facing edit error.
     pub fn from_edit(edited: &EditedPlacement, tag: u32, crp: &Crp, source: &[u8]) -> Result<Self> {
         ensure!(tag != 0, "A private mesh asset needs a nonzero tag");
         let mesh = &edited.mesh;
@@ -709,6 +727,14 @@ impl PrivateMeshAsset {
             transforms: Vec::new(),
             primitives,
         };
+        let materials = geometry
+            .primitives
+            .iter()
+            .map(|primitive| primitive.material)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|slot| Ok((slot, source_material_record(crp, source, slot)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
         let asset = Self {
             tag,
             name: mesh.name.clone(),
@@ -719,6 +745,7 @@ impl PrivateMeshAsset {
                 .sum(),
             polygons: mesh.polygons.len(),
             primitives: geometry.primitives.len(),
+            materials,
             geometry,
         };
         let materials = crp
@@ -728,6 +755,49 @@ impl PrivateMeshAsset {
             .collect::<Result<Vec<_>>>()?;
         asset.validate_roundtrip(&materials)?;
         Ok(asset)
+    }
+
+    /// Wraps one edited surface article into a private library asset.
+    ///
+    /// The geometry already references absolute material slots and is not
+    /// repacked. `materials` must contain one record for every slot the
+    /// geometry references; serialization maps those records onto the
+    /// effective table, reusing identical source rows and appending the rest.
+    pub fn from_surface(
+        edited: &DecodedMesh,
+        tag: u32,
+        geometry: ArticleGeometry,
+        materials: BTreeMap<u16, PrivateMaterialRecord>,
+    ) -> Result<Self> {
+        ensure!(tag != 0, "A private mesh asset needs a nonzero tag");
+        ensure!(
+            !geometry.primitives.is_empty(),
+            "A private surface article needs at least one primitive"
+        );
+        ensure!(
+            geometry.name == edited.name,
+            "The private surface article changed the source name"
+        );
+        for primitive in &geometry.primitives {
+            ensure!(
+                materials.contains_key(&primitive.material),
+                "The private surface article references material {} without a record",
+                primitive.material
+            );
+        }
+        Ok(Self {
+            tag,
+            name: edited.name.clone(),
+            vertices: geometry
+                .primitives
+                .iter()
+                .map(|primitive| primitive.positions.len())
+                .sum(),
+            polygons: edited.polygons.len(),
+            primitives: geometry.primitives.len(),
+            materials,
+            geometry,
+        })
     }
 
     pub fn tag(&self) -> u32 {
@@ -753,8 +823,38 @@ impl PrivateMeshAsset {
         self.primitives
     }
 
+    /// Material records referenced by this asset's geometry, keyed by the
+    /// slot values stored in the article primitives.
+    pub fn material_records(&self) -> &BTreeMap<u16, PrivateMaterialRecord> {
+        &self.materials
+    }
+
+    /// Distinct texture names referenced by this asset, in material-slot order.
+    pub fn material_textures(&self) -> impl Iterator<Item = &str> + '_ {
+        let mut names = BTreeSet::new();
+        self.materials
+            .values()
+            .map(|material| material.texture.as_str())
+            .filter(move |name| names.insert(*name))
+    }
+
     pub(crate) fn parts(&self) -> Result<Vec<NewPart>> {
         crp_export::private_article_parts(self.tag, &self.name, &self.geometry)
+    }
+
+    /// Writes the article with every primitive material remapped for the
+    /// effective material table.
+    pub(crate) fn parts_with(&self, slots: &BTreeMap<u16, u16>) -> Result<Vec<NewPart>> {
+        let mut geometry = self.geometry.clone();
+        for primitive in &mut geometry.primitives {
+            primitive.material = *slots.get(&primitive.material).with_context(|| {
+                format!(
+                    "Private article material {} has no effective slot",
+                    primitive.material
+                )
+            })?;
+        }
+        crp_export::private_article_parts(self.tag, &self.name, &geometry)
     }
 
     fn validate_roundtrip(&self, materials: &[NewPart]) -> Result<()> {
@@ -814,6 +914,31 @@ impl PrivateMeshAsset {
         );
         Ok(())
     }
+}
+
+/// Copies one effective material record for a private asset binding set.
+///
+/// Slots are numbered among `mt` level entries, matching `Crp::materials` and
+/// primitive material references.
+fn source_material_record(crp: &Crp, source: &[u8], slot: u16) -> Result<PrivateMaterialRecord> {
+    let entry = crp
+        .material_entries
+        .iter()
+        .filter(|entry| entry.is_part(tags::MT))
+        .nth(usize::from(slot))
+        .with_context(|| {
+            format!(
+                "Private article references material {slot}, but the CRP material table has no matching record"
+            )
+        })?;
+    let data = crp.entry_data(source, entry)?.to_vec();
+    let material = Material::parse(&data, entry.data_offset())?;
+    Ok(PrivateMaterialRecord {
+        texture: material.texture_name(),
+        kind: entry.kind_byte(),
+        count: entry.b(),
+        data,
+    })
 }
 
 /// Packs the working-copy triangles into triangle-list primitives.
