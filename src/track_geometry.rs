@@ -744,8 +744,9 @@ pub(crate) mod tests {
     use super::*;
     use crate::{
         circuit::{ROAD_DRAW_FLAGS, is_generated_road, road_crp},
-        crp_export::{NewPart, primitive_parts, sort_parts, static_circuit, write_circuit},
+        crp_export::{NewPart, sort_parts, static_circuit, write_circuit},
         objects::{Object, Transform, read_crp, read_scn},
+        stream_binding::fixtures::opaque_parts as primitive_parts,
     };
     use nfs_assets::track::{ArticleMeshes, TrackGeometry};
     use nfs_formats::crp::{ArticleGeometry, Primitive, prim_type, stream_kind, tags};
@@ -777,14 +778,19 @@ pub(crate) mod tests {
     }
 
     fn template() -> Vec<u8> {
+        use crate::stream_binding::fixtures;
         let mut material = vec![0; 76];
         material[0..4].copy_from_slice(&1u32.to_le_bytes());
         material[4..8].copy_from_slice(&4u32.to_le_bytes());
         material[16..22].copy_from_slice(b"Opaque");
         material[40..44].copy_from_slice(b"base");
         write_circuit(
-            vec![vec![NewPart::level(tags::NAME, b"Template\0".to_vec())]],
             vec![
+                vec![NewPart::level(tags::NAME, b"Template\0".to_vec())],
+                fixtures::native_opaque_article("Native fixture"),
+            ],
+            vec![
+                fixtures::method("Opaque", &fixtures::OPAQUE_OPS),
                 NewPart::part(tags::MT, 0, 1, material),
                 NewPart::part(tags::SN, 0, 1, b"template.fsh\0".to_vec()),
             ],
@@ -1907,7 +1913,8 @@ pub(crate) mod tests {
         let circuit = banked_circuit();
         let slices = circuit.slices().unwrap();
         let road = road_crp(&template(), &slices, &circuit.id, &vec![1; slices.len()], 0).unwrap();
-        let (staged, placements) = static_circuit(&road, "collision_road", &[], false).unwrap();
+        let (staged, placements) =
+            static_circuit(&road, &template(), "collision_road", &[], false).unwrap();
         assert!(placements.is_empty());
         let parsed = Crp::parse(&staged).unwrap();
         let (articles, skipped) = decode_articles(&parsed, &staged);
@@ -1989,7 +1996,8 @@ pub(crate) mod tests {
         let circuit = banked_circuit();
         let slices = circuit.slices().unwrap();
         let road = road_crp(&template(), &slices, &circuit.id, &vec![1; slices.len()], 0).unwrap();
-        let (staged, placements) = static_circuit(&road, "collision_road", &[], false).unwrap();
+        let (staged, placements) =
+            static_circuit(&road, &template(), "collision_road", &[], false).unwrap();
         assert!(placements.is_empty());
         let projection = project_track(None, &staged, &[]).unwrap().projection;
         let collision_road = projection

@@ -19,6 +19,9 @@ pub mod mesh_edit;
 mod object_import;
 mod objects;
 mod settings;
+// Data-driven stream-slot bindings of the track's render methods: the export
+// packing path resolves every new primitive's slots through them.
+mod stream_binding;
 // Local texture resolution and primitive-partition layer for surface materials.
 pub mod surface_material;
 // Read-only terrain eligibility layer for the `edit_terrain` tool registered in

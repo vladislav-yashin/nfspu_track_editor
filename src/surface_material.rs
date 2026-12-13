@@ -1979,9 +1979,10 @@ fn split_primitive(
 mod tests {
     use super::*;
     use crate::{
-        crp_export::{NewPart, floats, primitive_parts, sort_parts, write_circuit},
+        crp_export::{NewPart, floats, sort_parts, write_circuit},
         mesh_edit::{MeshPolygon, MeshVertex, decode_placement},
         objects::{Object, Transform},
+        stream_binding::fixtures::opaque_parts as primitive_parts,
         textures::{TexturePixels, test_support::catalog},
     };
     use glam::Mat4;
@@ -2238,8 +2239,14 @@ mod tests {
     #[test]
     fn partitioned_article_roundtrips_material_references() {
         let bytes = circuit(
-            vec![library_parts(b"TST1", &[triangle_primitive(0, 4)])],
-            Vec::new(),
+            vec![
+                library_parts(b"TST1", &[triangle_primitive(0, 4)]),
+                crate::stream_binding::fixtures::native_opaque_article("Native fixture"),
+            ],
+            vec![crate::stream_binding::fixtures::method(
+                "Opaque",
+                &crate::stream_binding::fixtures::OPAQUE_OPS,
+            )],
             &[(b"base", b"Opaque", [0, 0])],
         );
         let crp = Crp::parse(&bytes).unwrap();
@@ -2266,6 +2273,7 @@ mod tests {
         {
             level.push(NewPart::copy(&crp, &bytes, entry).unwrap());
         }
+        let mut bindings = crate::stream_binding::SourceBindings::resolve(&crp, &bytes).unwrap();
         for copy in &assignment.material_copies {
             level.push(NewPart::part(
                 tags::MT,
@@ -2273,11 +2281,13 @@ mod tests {
                 copy.count,
                 copy.data.clone(),
             ));
+            bindings.push(nfs_formats::crp::Material::parse(&copy.data, 0).unwrap());
         }
         let parts = crate::crp_export::private_article_parts(
             u32::from_le_bytes(*b"tst1"),
             &geometry.name,
             geometry,
+            &bindings.table(),
         )
         .unwrap();
         let output = write_circuit(vec![parts], level).unwrap();
@@ -3046,8 +3056,14 @@ mod tests {
     #[test]
     fn shared_uv_index_is_separated_for_one_corner() {
         let bytes = circuit(
-            vec![library_parts(b"TS15", &[two_triangle_primitive()])],
-            Vec::new(),
+            vec![
+                library_parts(b"TS15", &[two_triangle_primitive()]),
+                crate::stream_binding::fixtures::native_opaque_article("Native fixture"),
+            ],
+            vec![crate::stream_binding::fixtures::method(
+                "Opaque",
+                &crate::stream_binding::fixtures::OPAQUE_OPS,
+            )],
             &[(b"base", b"Opaque", [0, 0])],
         );
         let snapshot = bytes.clone();
@@ -3101,10 +3117,12 @@ mod tests {
         assert_eq!(primitive.vt_first, original.primitives[0].vt_first);
         assert_eq!(bytes, snapshot);
 
+        let bindings = crate::stream_binding::SourceBindings::resolve(&crp, &bytes).unwrap();
         let parts = crate::crp_export::private_article_parts(
             u32::from_le_bytes(*b"ts15"),
             &geometry.name,
             geometry,
+            &bindings.table(),
         )
         .unwrap();
         let output = write_circuit(vec![parts], Vec::new()).unwrap();

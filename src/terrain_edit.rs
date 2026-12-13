@@ -99,6 +99,7 @@ use crate::{
         MeshOperation, MeshVertex, MeshVertexMove, PrivateMeshAsset,
     },
     objects::{MeshKey, Object},
+    stream_binding::SourceBindings,
 };
 use anyhow::Result;
 use glam::{DMat4, DVec3, Vec3};
@@ -1455,7 +1456,8 @@ fn encoded_geometry(
         .iter()
         .map(|entry| NewPart::copy(crp, data, entry))
         .collect::<Result<Vec<_>>>()?;
-    let bytes = crp_export::write_circuit(vec![asset.parts()?], materials)?;
+    let bindings = SourceBindings::resolve(crp, data)?;
+    let bytes = crp_export::write_circuit(vec![asset.parts(&bindings.table())?], materials)?;
     let encoded = Crp::parse(&bytes)?;
     let articles = encoded.articles(&bytes)?;
     if articles.len() != 1 {
@@ -2281,8 +2283,9 @@ fn tag_text(tag: u32) -> String {
 mod tests {
     use super::*;
     use crate::{
-        crp_export::{NewPart, floats, primitive_parts, sort_parts, write_circuit},
+        crp_export::{NewPart, floats, sort_parts, write_circuit},
         objects::{ObjectScale, ObjectTransform, Transform, read_scn},
+        stream_binding::fixtures::opaque_parts as primitive_parts,
     };
     use glam::{Mat4, Vec3};
     use nfs_formats::crp::{Primitive, prim_type, tags};
@@ -2318,18 +2321,22 @@ mod tests {
     }
 
     fn crp(articles: Vec<Vec<NewPart>>, textures: &[[u8; 4]]) -> Vec<u8> {
-        let level = textures
-            .iter()
-            .enumerate()
-            .map(|(index, texture)| {
-                NewPart::part(
-                    tags::MT,
-                    u16::try_from(index).unwrap(),
-                    1,
-                    material_data(texture),
-                )
-            })
-            .collect();
+        let mut level = vec![crate::stream_binding::fixtures::method(
+            "Opaque",
+            &crate::stream_binding::fixtures::OPAQUE_OPS,
+        )];
+        level.extend(textures.iter().enumerate().map(|(index, texture)| {
+            NewPart::part(
+                tags::MT,
+                u16::try_from(index).unwrap(),
+                1,
+                material_data(texture),
+            )
+        }));
+        let mut articles = articles;
+        articles.push(crate::stream_binding::fixtures::native_opaque_article(
+            "Native fixture",
+        ));
         write_circuit(articles, level).unwrap()
     }
 
@@ -2740,7 +2747,9 @@ mod tests {
             .iter()
             .map(|entry| NewPart::copy(&crp, bytes, entry).unwrap())
             .collect();
-        let encoded_bytes = write_circuit(vec![asset.parts().unwrap()], materials).unwrap();
+        let bindings = SourceBindings::resolve(&crp, bytes).unwrap();
+        let encoded_bytes =
+            write_circuit(vec![asset.parts(&bindings.table()).unwrap()], materials).unwrap();
         let encoded = Crp::parse(&encoded_bytes).unwrap();
         let articles = encoded.articles(&encoded_bytes).unwrap();
         let geometry = encoded

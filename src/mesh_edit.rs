@@ -42,12 +42,15 @@
 use crate::{
     crp_export::{self, NewPart},
     objects::{MeshKey, Object},
+    stream_binding::{PrimitiveBindings, SourceBindings},
     track_geometry::article_vertex_parts,
 };
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Vec3};
 use nfs_assets::{mesh::article_parts, track::ArticleMeshes};
-use nfs_formats::crp::{ArticleGeometry, Base, Crp, Material, Primitive, prim_type, tags};
+use nfs_formats::crp::{
+    ArticleGeometry, Base, Crp, Material, Primitive, prim_type, stream_kind, tags,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -754,7 +757,8 @@ impl PrivateMeshAsset {
             .iter()
             .map(|entry| NewPart::copy(crp, source, entry))
             .collect::<Result<Vec<_>>>()?;
-        asset.validate_roundtrip(&materials)?;
+        let bindings = SourceBindings::resolve(crp, source)?;
+        asset.validate_roundtrip(&materials, &bindings.table())?;
         Ok(asset)
     }
 
@@ -839,13 +843,17 @@ impl PrivateMeshAsset {
             .filter(move |name| names.insert(*name))
     }
 
-    pub(crate) fn parts(&self) -> Result<Vec<NewPart>> {
-        crp_export::private_article_parts(self.tag, &self.name, &self.geometry)
+    pub(crate) fn parts(&self, bindings: &PrimitiveBindings<'_>) -> Result<Vec<NewPart>> {
+        crp_export::private_article_parts(self.tag, &self.name, &self.geometry, bindings)
     }
 
     /// Writes the article with every primitive material remapped for the
     /// effective material table.
-    pub(crate) fn parts_with(&self, slots: &BTreeMap<u16, u16>) -> Result<Vec<NewPart>> {
+    pub(crate) fn parts_with(
+        &self,
+        slots: &BTreeMap<u16, u16>,
+        bindings: &PrimitiveBindings<'_>,
+    ) -> Result<Vec<NewPart>> {
         let mut geometry = self.geometry.clone();
         for primitive in &mut geometry.primitives {
             primitive.material = *slots.get(&primitive.material).with_context(|| {
@@ -855,7 +863,7 @@ impl PrivateMeshAsset {
                 )
             })?;
         }
-        crp_export::private_article_parts(self.tag, &self.name, &geometry)
+        crp_export::private_article_parts(self.tag, &self.name, &geometry, bindings)
     }
 
     /// Decoded drawable article for the viewport.
@@ -875,8 +883,12 @@ impl PrivateMeshAsset {
         }
     }
 
-    fn validate_roundtrip(&self, materials: &[NewPart]) -> Result<()> {
-        let parts = self.parts()?;
+    fn validate_roundtrip(
+        &self,
+        materials: &[NewPart],
+        bindings: &PrimitiveBindings<'_>,
+    ) -> Result<()> {
+        let parts = self.parts(bindings)?;
         let bytes = crp_export::write_circuit(vec![parts], materials.to_vec())
             .context("Cannot assemble the private mesh article")?;
         let crp = Crp::parse(&bytes).context("Cannot parse the private mesh article")?;
@@ -904,7 +916,13 @@ impl PrivateMeshAsset {
             "The private mesh article did not keep its primitive count"
         );
         let mut window = 0usize;
-        for (actual, expected) in decoded.primitives.iter().zip(&self.geometry.primitives) {
+        for (index, (actual, expected)) in decoded
+            .primitives
+            .iter()
+            .zip(&self.geometry.primitives)
+            .enumerate()
+        {
+            let streams = bindings.resolve(expected, index)?;
             ensure!(
                 actual.lod == expected.lod
                     && actual.prim_type == expected.prim_type
@@ -913,9 +931,17 @@ impl PrivateMeshAsset {
                     && actual.key_hi == expected.key_hi
                     && actual.sphere == expected.sphere
                     && actual.positions == expected.positions
-                    && actual.normals == expected.normals
                     && actual.uvs == expected.uvs
-                    && actual.colors == expected.colors
+                    && if streams.bound(stream_kind::NM) {
+                        actual.normals == expected.normals
+                    } else {
+                        actual.normals.is_empty()
+                    }
+                    && if streams.bound(stream_kind::DF) {
+                        actual.colors == expected.colors
+                    } else {
+                        actual.colors.is_empty()
+                    }
                     && actual.vertex_indices == expected.vertex_indices
                     && actual.uv_indices == expected.uv_indices,
                 "The private mesh article changed a primitive"
@@ -2350,8 +2376,9 @@ fn corner_uv(primitive: &Primitive, corner: usize) -> [f32; 2] {
 mod tests {
     use super::*;
     use crate::{
-        crp_export::{NewPart, floats, primitive_parts, sort_parts, write_circuit},
+        crp_export::{NewPart, floats, sort_parts, write_circuit},
         objects::{Transform, read_crp},
+        stream_binding::fixtures::opaque_parts as primitive_parts,
         track_geometry::decode_article,
     };
     use nfs_assets::track::TrackGeometry;
@@ -2392,19 +2419,34 @@ mod tests {
     }
 
     fn crp(articles: Vec<Vec<NewPart>>, textures: &[[u8; 4]]) -> Vec<u8> {
-        let level = textures
-            .iter()
-            .enumerate()
-            .map(|(index, texture)| {
-                NewPart::part(
-                    tags::MT,
-                    u16::try_from(index).unwrap(),
-                    1,
-                    material_data(texture),
-                )
-            })
-            .collect();
+        let mut level = vec![crate::stream_binding::fixtures::method(
+            "Opaque",
+            &crate::stream_binding::fixtures::OPAQUE_OPS,
+        )];
+        level.extend(textures.iter().enumerate().map(|(index, texture)| {
+            NewPart::part(
+                tags::MT,
+                u16::try_from(index).unwrap(),
+                1,
+                material_data(texture),
+            )
+        }));
+        let mut articles = articles;
+        articles.push(crate::stream_binding::fixtures::native_opaque_article(
+            "Native fixture",
+        ));
         write_circuit(articles, level).unwrap()
+    }
+
+    /// The packed article parts and the bindings they were packed with.
+    fn packed_parts(
+        asset: &PrivateMeshAsset,
+        crp: &Crp,
+        bytes: &[u8],
+    ) -> (Vec<NewPart>, SourceBindings) {
+        let bindings = SourceBindings::resolve(crp, bytes).unwrap();
+        let parts = asset.parts(&bindings.table()).unwrap();
+        (parts, bindings)
     }
 
     fn triangle_primitive() -> Primitive {
@@ -3508,10 +3550,11 @@ mod tests {
         assert_eq!(asset.primitives(), 1);
         assert_eq!(asset.vertices(), edited.mesh.vertices.len());
 
-        let appended = crp_export::append_articles(&bytes, vec![asset.parts().unwrap()]).unwrap();
+        let (parts, bindings) = packed_parts(&asset, &Crp::parse(&bytes).unwrap(), &bytes);
+        let appended = crp_export::append_articles(&bytes, vec![parts], &bindings.table()).unwrap();
         let crp = Crp::parse(&appended).unwrap();
         let articles = crp.articles(&appended).unwrap();
-        assert_eq!(articles.len(), 2);
+        assert_eq!(articles.len(), 3);
         let original = Object::scene_placement(
             7,
             "Seam prop".into(),
@@ -3642,7 +3685,8 @@ mod tests {
         assert_eq!(asset.vertices(), 6);
         assert_eq!(asset.polygons(), triangles);
 
-        let appended = crp_export::append_articles(&bytes, vec![asset.parts().unwrap()]).unwrap();
+        let (parts, bindings) = packed_parts(&asset, &Crp::parse(&bytes).unwrap(), &bytes);
+        let appended = crp_export::append_articles(&bytes, vec![parts], &bindings.table()).unwrap();
         let crp = Crp::parse(&appended).unwrap();
         let private = Object::scene_placement(
             8,
@@ -3722,7 +3766,8 @@ mod tests {
         let private_tag = u32::from_le_bytes(*b"i005");
         let asset = PrivateMeshAsset::from_edit(&edited, private_tag, &parsed, &bytes).unwrap();
         assert_eq!(asset.primitives(), 2);
-        let appended = crp_export::append_articles(&bytes, vec![asset.parts().unwrap()]).unwrap();
+        let (parts, bindings) = packed_parts(&asset, &parsed, &bytes);
+        let appended = crp_export::append_articles(&bytes, vec![parts], &bindings.table()).unwrap();
         let crp = Crp::parse(&appended).unwrap();
         let private = Object::scene_placement(
             8,
