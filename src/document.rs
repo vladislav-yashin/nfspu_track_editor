@@ -3278,7 +3278,14 @@ impl Document {
                 .map(|(name, pixels)| (name, pixels.as_ref()))
         });
         let fsh = crate::fsh_export::append_entries(catalog.source(), textures)?;
-        let fsh = crate::fsh_export::write(&fsh, &self.current_replacements())?;
+        // The common case already owns the complete archive. Do not copy all
+        // imported mip chains again just to apply an empty replacement map.
+        let replacements = self.current_replacements();
+        let fsh = if replacements.is_empty() {
+            fsh
+        } else {
+            crate::fsh_export::write(&fsh, &replacements)?
+        };
         if enhanced {
             crate::fsh_export::validate_enhanced_archive(&fsh)?;
         } else {

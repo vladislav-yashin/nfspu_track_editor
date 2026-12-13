@@ -284,7 +284,29 @@ pub fn append_entries<'a>(
         .iter()
         .map(|entry| entry.name.as_bytes())
         .collect();
-    let mut output = source[..directory_end].to_vec();
+    // Reserve the aligned archive once. Growing geometrically on a large import
+    // otherwise temporarily retains both the old and new allocations.
+    let length = images
+        .iter()
+        .try_fold(
+            (source.len() + shift).next_multiple_of(16),
+            |total, (_, image)| {
+                image
+                    .mips
+                    .iter()
+                    .try_fold(total.checked_add(16)?, |bytes, mip| {
+                        bytes.checked_add(mip.len())
+                    })?
+                    .checked_next_multiple_of(16)
+            },
+        )
+        .context("Imported FSH size overflow")?;
+    u32::try_from(length).context("Imported FSH exceeds the archive size field")?;
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(length)
+        .context("Cannot reserve imported FSH output")?;
+    output.extend_from_slice(&source[..directory_end]);
     output.resize(directory_end + shift, 0);
     output.extend_from_slice(&source[directory_end..]);
     for (index, entry) in fsh.entries.iter().enumerate() {
@@ -326,6 +348,7 @@ pub fn append_entries<'a>(
         }
     }
     output.resize(output.len().next_multiple_of(16), 0);
+    debug_assert_eq!(length, output.len());
     let size = u32::try_from(output.len())?;
     output[4..8].copy_from_slice(&size.to_le_bytes());
     output[8..12].copy_from_slice(&u32::try_from(count + images.len())?.to_le_bytes());
