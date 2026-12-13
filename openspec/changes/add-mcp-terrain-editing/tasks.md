@@ -3,7 +3,7 @@
 ## 1. Terrain heights
 
 - [x] 1.1 After `add-mcp-mesh-editing`, expose eligible boundaries and world-space vertices. Test imported tiles and ambiguous or drivable exclusions.
-- [ ] 1.2 After 1.1, build seam sets and apply bounded absolute heights. Test incomplete neighbors, singular transforms, malformed heights and conflicting targets.
+- [x] 1.2 After 1.1, build seam sets and apply bounded absolute heights. Test incomplete neighbors, singular transforms, malformed heights and conflicting targets.
 - [ ] 1.3 After 1.2, update normals, bounds and viewport buffers. Check matching seams on rotated tiles and compare gameplay bytes before and after.
 
 ## 2. Editor integration
