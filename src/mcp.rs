@@ -12212,11 +12212,16 @@ mod tests {
         // Shape violations and invalid targets leave revision, history,
         // selection, dirty state, assets and bytes untouched.
         let rollback = snapshot();
+        let reject = |id, arguments| {
+            let response = error(id, arguments);
+            assert_eq!(snapshot(), rollback);
+            response
+        };
         let mut mixed = inspect(0, "vertices", 0, 1);
         mixed["heights"] = json!([height(0, 0, 8, 1.0)]);
-        assert_eq!(error(5, mixed)["code"], "invalid_request");
+        assert_eq!(reject(5, mixed)["code"], "invalid_request");
         assert_eq!(
-            error(
+            reject(
                 6,
                 json!({
                     "document_id": document_id, "expected_revision": 0,
@@ -12226,7 +12231,7 @@ mod tests {
             "invalid_request"
         );
         assert_eq!(
-            error(
+            reject(
                 7,
                 json!({
                     "document_id": document_id, "expected_revision": 0,
@@ -12236,27 +12241,30 @@ mod tests {
             "invalid_request"
         );
         assert_eq!(
-            error(8, inspect(0, "faces", 0, 1))["code"],
+            reject(8, inspect(0, "faces", 0, 1))["code"],
             "invalid_section"
         );
         assert_eq!(
-            error(9, inspect(0, "vertices", 0, 0))["code"],
+            reject(9, inspect(0, "vertices", 0, 0))["code"],
             "invalid_bounds"
         );
         assert_eq!(
-            error(10, inspect(0, "vertices", 0, 257))["code"],
+            reject(10, inspect(0, "vertices", 0, 257))["code"],
             "limit_exceeded"
         );
-        assert_eq!(error(11, inspect(99, "vertices", 0, 1))["code"], "conflict");
+        assert_eq!(
+            reject(11, inspect(99, "vertices", 0, 1))["code"],
+            "conflict"
+        );
         let mut stale_document = inspect(0, "vertices", 0, 1);
         stale_document["document_id"] = json!(uuid::Uuid::new_v4().to_string());
-        assert_eq!(error(12, stale_document)["code"], "conflict");
+        assert_eq!(reject(12, stale_document)["code"], "conflict");
         assert_eq!(
-            error(13, inspect(0, "vertices", 99, 1))["code"],
+            reject(13, inspect(0, "vertices", 99, 1))["code"],
             "invalid_bounds"
         );
 
-        let string_height = error(
+        let string_height = reject(
             14,
             json!({
                 "document_id": document_id, "expected_revision": 0, "object_ids": [0, 1, 2],
@@ -12266,7 +12274,7 @@ mod tests {
         assert_eq!(string_height["code"], "invalid_height");
         assert_eq!(string_height["reason"], "non_finite");
         assert_eq!(string_height["vertex_id"], 8);
-        let null_height = error(
+        let null_height = reject(
             15,
             json!({
                 "document_id": document_id, "expected_revision": 0, "object_ids": [0, 1, 2],
@@ -12275,47 +12283,46 @@ mod tests {
         );
         assert_eq!(null_height["code"], "invalid_height");
         assert_eq!(null_height["reason"], "non_finite");
-        let out_of_envelope = error(16, write(0, json!([height(0, 0, 8, 100_001.0)])));
+        let out_of_envelope = reject(16, write(0, json!([height(0, 0, 8, 100_001.0)])));
         assert_eq!(out_of_envelope["code"], "invalid_height");
         assert_eq!(out_of_envelope["reason"], "out_of_bounds");
         assert_eq!(out_of_envelope["vertex_id"], 8);
-        let incomplete = error(17, write(0, json!([height(0, 0, 0, 1.0)])));
+        let incomplete = reject(17, write(0, json!([height(0, 0, 0, 1.0)])));
         assert_eq!(incomplete["code"], "incomplete_neighbor");
         assert_eq!(incomplete["object_id"], 0);
         assert_eq!(incomplete["vertex_id"], 0);
-        let conflict = error(
+        let conflict = reject(
             18,
             write(0, json!([height(0, 0, 8, 1.0), height(1, 0, 6, 2.0)])),
         );
         assert_eq!(conflict["code"], "conflicting_height");
         assert_eq!(conflict["object_id"], 1);
         assert_eq!(conflict["vertex_id"], 6);
-        let unknown_vertex = error(19, write(0, json!([height(0, 0, 999, 1.0)])));
+        let unknown_vertex = reject(19, write(0, json!([height(0, 0, 999, 1.0)])));
         assert_eq!(unknown_vertex["code"], "invalid_reference");
         assert_eq!(unknown_vertex["reason"], "vertex_id");
         assert_eq!(unknown_vertex["vertex_id"], 999);
         let mut unselected = write(0, json!([height(2, 0, 0, 1.0)]));
         unselected["object_ids"] = json!([0]);
-        let unselected = error(20, unselected);
+        let unselected = reject(20, unselected);
         assert_eq!(unselected["code"], "unselected_target");
         assert_eq!(unselected["object_id"], 2);
         assert_eq!(unselected["vertex_id"], 0);
         let mut duplicate_selection = inspect(0, "tiles", 0, 1);
         duplicate_selection["object_ids"] = json!([0, 0]);
-        let duplicate_selection = error(21, duplicate_selection);
+        let duplicate_selection = reject(21, duplicate_selection);
         assert_eq!(duplicate_selection["code"], "duplicate_target");
         assert_eq!(duplicate_selection["object_id"], 0);
-        let empty_heights = error(22, write(0, json!([])));
+        let empty_heights = reject(22, write(0, json!([])));
         assert_eq!(empty_heights["code"], "invalid_request");
         let cap = (0..=terrain_edit::MAX_TERRAIN_HEIGHTS)
             .map(|_| height(0, 0, 8, 1.0))
             .collect::<Vec<_>>();
-        let cap = error(23, write(0, json!(cap)));
+        let cap = reject(23, write(0, json!(cap)));
         assert_eq!(cap["code"], "limit_exceeded");
         assert_eq!(cap["limit"], "heights");
         assert_eq!(cap["max"], terrain_edit::MAX_TERRAIN_HEIGHTS as u64);
         assert_eq!(cap["found"], terrain_edit::MAX_TERRAIN_HEIGHTS as u64 + 1);
-        assert_eq!(snapshot(), rollback);
 
         // The README write example moves every copy of the seam set and
         // publishes one private asset per affected tile.
@@ -12629,26 +12636,35 @@ mod tests {
             json!({
                 "document_id": document_id,
                 "expected_revision": 0,
-                "object_ids": [0, 1],
+                "object_ids": [0, 1, 2, 3],
                 "section": "tiles",
                 "offset": 0,
-                "limit": 2,
+                "limit": 4,
             }),
         );
-        assert_eq!(inspected["entries"][0]["code"], "unsupported_transform");
-        assert_eq!(inspected["entries"][0]["reason"], "singular");
-        assert_eq!(inspected["entries"][1]["code"], "unsupported_transform");
-        assert_eq!(inspected["entries"][1]["reason"], "tilted");
+        assert_eq!(inspected["total"], 4);
+        for (index, reason) in ["singular", "tilted", "reflected", "non_finite"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(inspected["entries"][index]["code"], "unsupported_transform");
+            assert_eq!(inspected["entries"][index]["reason"], reason);
+        }
         assert_eq!(inspected["capabilities"]["write"], false);
         assert_eq!(inspected["capabilities"]["reason"], "read_only");
         let before = snapshot();
-        for (object_id, reason) in [(0, "singular"), (1, "tilted")] {
+        for (object_id, reason) in [
+            (0, "singular"),
+            (1, "tilted"),
+            (2, "reflected"),
+            (3, "non_finite"),
+        ] {
             let rejected = error(
                 3,
                 json!({
                     "document_id": document_id,
                     "expected_revision": 0,
-                    "object_ids": [0, 1],
+                    "object_ids": [0, 1, 2, 3],
                     "heights": [{"object_id": object_id, "mesh_id": 0, "vertex_id": 0, "world_y": 1.0}],
                 }),
             );
@@ -12656,6 +12672,139 @@ mod tests {
             assert_eq!(rejected["reason"], reason);
             assert_eq!(rejected["object_id"], object_id);
         }
+        assert_eq!(snapshot(), before);
+    }
+
+    #[test]
+    fn terrain_inspection_meshes_and_seams_replay_readme_shapes_over_http() {
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::terrain_fixture(source.path());
+        let document_id = Document::context(Some(&document)).document_id.unwrap();
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared.clone(), Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let inspect = |id, section, offset, limit| {
+            let response = call(
+                id,
+                "tools/call",
+                json!({
+                    "name": "edit_terrain",
+                    "arguments": {
+                        "document_id": document_id,
+                        "expected_revision": 0,
+                        "object_ids": [0, 1, 2],
+                        "section": section,
+                        "offset": offset,
+                        "limit": limit,
+                    },
+                }),
+            )["result"]
+                .clone();
+            assert_ne!(response["isError"], true, "{response:#}");
+            response["structuredContent"].clone()
+        };
+        let snapshot = || {
+            let active = shared.lock().unwrap();
+            let document = active.as_ref().unwrap();
+            (
+                document.revision(),
+                document.history_lengths(),
+                document.has_unsaved_changes(),
+                document.geometry_read_snapshot().unwrap().0,
+                document.scene_bytes_for_test().unwrap(),
+            )
+        };
+        let before = snapshot();
+
+        // README `meshes` row: one decoded mesh with its article identity and
+        // vertex and boundary counts for every selected tile.
+        let meshes = inspect(2, "meshes", 0, 3);
+        assert_eq!(meshes["section"], "meshes");
+        assert_eq!(meshes["offset"], 0);
+        assert_eq!(meshes["limit"], 3);
+        assert_eq!(meshes["total"], 3);
+        assert!(meshes["next_offset"].is_null(), "{meshes:#}");
+        assert_eq!(
+            meshes["entries"],
+            json!([
+                {
+                    "object_id": 0,
+                    "asset_tag": 825241673,
+                    "mesh_id": 0,
+                    "article_index": 1,
+                    "vertex_count": 9,
+                    "boundary_count": 8
+                },
+                {
+                    "object_id": 1,
+                    "asset_tag": 825241673,
+                    "mesh_id": 0,
+                    "article_index": 1,
+                    "vertex_count": 9,
+                    "boundary_count": 8
+                },
+                {
+                    "object_id": 2,
+                    "asset_tag": 825241673,
+                    "mesh_id": 0,
+                    "article_index": 1,
+                    "vertex_count": 9,
+                    "boundary_count": 8
+                }
+            ]),
+            "{meshes:#}"
+        );
+
+        // README `seams` row: each validated seam names its edge pair, world
+        // endpoints and length.
+        let seams = inspect(3, "seams", 0, 4);
+        assert_eq!(seams["section"], "seams");
+        assert_eq!(seams["offset"], 0);
+        assert_eq!(seams["limit"], 4);
+        assert_eq!(seams["total"], 4);
+        assert!(seams["next_offset"].is_null(), "{seams:#}");
+        assert_eq!(
+            seams["entries"],
+            json!([
+                {
+                    "seam_id": 0,
+                    "edges": [
+                        {"object_id": 0, "mesh_id": 0, "edge_id": 3},
+                        {"object_id": 1, "mesh_id": 0, "edge_id": 1}
+                    ],
+                    "world": [[4.0, 0.0, 0.0], [4.0, 0.0, 2.0]],
+                    "length": 2.0
+                },
+                {
+                    "seam_id": 1,
+                    "edges": [
+                        {"object_id": 0, "mesh_id": 0, "edge_id": 5},
+                        {"object_id": 1, "mesh_id": 0, "edge_id": 4}
+                    ],
+                    "world": [[4.0, 0.0, 2.0], [4.0, 0.0, 4.0]],
+                    "length": 2.0
+                },
+                {
+                    "seam_id": 2,
+                    "edges": [
+                        {"object_id": 0, "mesh_id": 0, "edge_id": 6},
+                        {"object_id": 2, "mesh_id": 0, "edge_id": 3}
+                    ],
+                    "world": [[0.0, 0.0, 4.0], [2.0, 0.0, 4.0]],
+                    "length": 2.0
+                },
+                {
+                    "seam_id": 3,
+                    "edges": [
+                        {"object_id": 0, "mesh_id": 0, "edge_id": 7},
+                        {"object_id": 2, "mesh_id": 0, "edge_id": 5}
+                    ],
+                    "world": [[2.0, 0.0, 4.0], [4.0, 0.0, 4.0]],
+                    "length": 2.0
+                }
+            ]),
+            "{seams:#}"
+        );
         assert_eq!(snapshot(), before);
     }
 

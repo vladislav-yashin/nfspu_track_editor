@@ -3981,12 +3981,13 @@ pub(crate) mod tests {
         document
     }
 
-    /// One singular and one tilted imported placement, both read-only.
+    /// One singular, tilted, reflected and non-finite imported placement, all
+    /// read-only.
     pub(crate) fn terrain_unsupported_transform_fixture(root: &Path) -> Document {
         let mut document = document(root);
         let tag = TERRAIN_TAG;
         let scene = format!(
-            "GEOM_ELEMENT 5\r\n0 0 0\r\n0 0 0 0 0 0 0 0 0\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\nSingular terrain\r\n\r\nGEOM_ELEMENT 5\r\n4 0 0\r\n1 0 0 0 1 0 0 0 1\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\nTilted terrain\r\n"
+            "GEOM_ELEMENT 5\r\n0 0 0\r\n0 0 0 0 0 0 0 0 0\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\nSingular terrain\r\n\r\nGEOM_ELEMENT 5\r\n4 0 0\r\n1 0 0 0 1 0 0 0 1\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\nTilted terrain\r\n\r\nGEOM_ELEMENT 5\r\n0 0 0\r\n-1 0 0 0 1 0 0 0 1\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\nReflected terrain\r\n\r\nGEOM_ELEMENT 5\r\nNaN 0 0\r\n1 0 0 0 1 0 0 0 1\r\n0 {tag} 0 0 -1 1 1 100 100 100\r\nNon-finite terrain\r\n"
         );
         let mut objects = Vec::new();
         crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();

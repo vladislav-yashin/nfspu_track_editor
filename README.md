@@ -820,7 +820,7 @@ Errors are structured. `code` identifies the failure and the remaining fields id
 | `code` | Meaning |
 | --- | --- |
 | `conflict` | The document ID or revision is stale, or no document is open. |
-| `invalid_request` | Both modes or neither mode were supplied, a mode is missing its required fields, or no height was assigned. |
+| `invalid_request` | Both modes or neither mode were supplied, a mode is missing its required fields, `object_ids` is empty, or no height was assigned. |
 | `invalid_section` | `section` is not `tiles`, `meshes`, `vertices`, `boundaries` or `seams`. |
 | `invalid_bounds` | The page limit is zero or the offset is above the section total. |
 | `limit_exceeded` | The tile, height or page-entry limit was exceeded. `limit`, `max` and `found` identify it. |
@@ -831,11 +831,11 @@ Errors are structured. `code` identifies the failure and the remaining fields id
 | `invalid_height` | A height is not a finite JSON number or lies outside the terrain envelope. `reason` is `non_finite`, `out_of_bounds` or `local_out_of_bounds`. |
 | `invalid_reference` | A height names a mesh, vertex or placement outside the inspected selection. `reason` names the field. |
 | `unselected_target` | A height targets an object that is not in `object_ids`. |
-| `unsupported_target` | The tile is a native layout, a CRP world or physics article, a retired object or a missing mesh. |
+| `unsupported_target` | The tile is a native layout, a retired object or a missing mesh. |
 | `unsupported_transform` | The placement is singular, reflected, tilted, non-uniformly scaled or non-finite. |
 | `unsupported_layout` | The article is animated, has multiple LODs, a non-triangle primitive, a degenerate or non-manifold boundary, or an unpackable UV layout. |
 | `ambiguous_adjacency` | A selected boundary has more than one possible counterpart, so no seam set can be trusted. |
-| `protected_target` | A height targets a vertex protected by a read-only neighbor or other reason. `reason` names it. |
+| `protected_target` | The target is protected, for example by a read-only neighbor, or is a CRP world or physics article. `reason` names it: `protected_neighbor`, `world_article` or `physics_article`. |
 | `conflicting_height` | Two assignments give one seam set or vertex different world heights. |
 | `incomplete_neighbor` | A boundary target has no complete one-to-one seam set. `reason` names `incomplete_neighbor`, `seam_mismatch` or `missing_seam_edge`. |
 | `verification_failed` | Encoded heights, normals or bounds did not match the validated plan. |
