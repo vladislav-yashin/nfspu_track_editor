@@ -96,6 +96,18 @@ Enter the position and rotation and choose **Import and place**. Each group appe
 
 Choose **Save changes** to write the imported library article, its texture entries, and its placements to the active installation together with any other changed resources. The import is saved atomically: if any file cannot be replaced, the editor restores the previous files or leaves a recovery journal for the next open. **Stage track…** remains available for publishing a fresh snapshot containing the current CRP, FSH, and forward SCN at their game-relative paths. Select a staging folder outside the source installation and overlay the snapshot on a separate copy of the game data to verify it. Staging does not mark pending changes as saved, and each snapshot remains available after later edits or Undo.
 
+### Render methods and stream bindings
+
+Every primitive the editor writes names its vertex streams — positions (`VT`), normals (`NM`), texture coordinates (`UV`) and vertex colours (`DF`) — by the slots of its material's render method: the sorted, distinct op keys of the material's `RMth` record. The slot of each kind comes from the track's own native primitives that already use that method, so an imported object, a private mesh or a cutout clone uses the same layout as the shipped track. `Opaque` keeps its previous slots, so exporting such a track produces the same primitive bytes as before.
+
+Saving or staging fails instead of writing a track whose streams cannot be verified:
+
+- A method with no consistent native evidence for its `VT` and `UV` streams reports `Render method "<name>" has no usable stream binding` and names the reason, such as inconsistent native examples or a slot outside the method's key table.
+- A primitive that needs a stream its material's method cannot bind, while the material's render states consume that stream, reports `Primitive <n> carries a <kind> stream, but its material <index> ... has no <kind> stream slot`. A stream the method cannot bind is omitted only when the material does not consume it; `MASK` cutouts on a `FullAmbient` template keep their texture and alpha and drop vertex colours, as shipped cutouts do.
+- After writing, the editor parses the staged articles back and checks every new descriptor against its material's key table. A slot outside that table, a kind the method does not bind, or a slot that belongs to another kind fails with `Staged article <a> primitive <p> uses material <m> ...` plus the expected and actual slot. No package is written.
+
+Generated circuit roads always use the `Opaque` template, so a road-only circuit can resolve that method without native scenery. Imported and private articles never count as binding evidence.
+
 ### Replace shared track textures
 
 Select a CRP or SCN object and scroll to **Textures** in the inspector. Click a thumbnail to enlarge it. The checkerboard shows transparent areas, and **Close** or **Esc** returns to the inspector.

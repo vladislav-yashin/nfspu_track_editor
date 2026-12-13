@@ -2438,9 +2438,15 @@ mod tests {
         write_circuit(articles, level).unwrap()
     }
 
-    fn packed_parts(asset: &PrivateMeshAsset, crp: &Crp, bytes: &[u8]) -> Vec<NewPart> {
+    /// The packed article parts and the bindings they were packed with.
+    fn packed_parts(
+        asset: &PrivateMeshAsset,
+        crp: &Crp,
+        bytes: &[u8],
+    ) -> (Vec<NewPart>, SourceBindings) {
         let bindings = SourceBindings::resolve(crp, bytes).unwrap();
-        asset.parts(&bindings.table()).unwrap()
+        let parts = asset.parts(&bindings.table()).unwrap();
+        (parts, bindings)
     }
 
     fn triangle_primitive() -> Primitive {
@@ -3544,11 +3550,8 @@ mod tests {
         assert_eq!(asset.primitives(), 1);
         assert_eq!(asset.vertices(), edited.mesh.vertices.len());
 
-        let appended = crp_export::append_articles(
-            &bytes,
-            vec![packed_parts(&asset, &Crp::parse(&bytes).unwrap(), &bytes)],
-        )
-        .unwrap();
+        let (parts, bindings) = packed_parts(&asset, &Crp::parse(&bytes).unwrap(), &bytes);
+        let appended = crp_export::append_articles(&bytes, vec![parts], &bindings.table()).unwrap();
         let crp = Crp::parse(&appended).unwrap();
         let articles = crp.articles(&appended).unwrap();
         assert_eq!(articles.len(), 3);
@@ -3682,11 +3685,8 @@ mod tests {
         assert_eq!(asset.vertices(), 6);
         assert_eq!(asset.polygons(), triangles);
 
-        let appended = crp_export::append_articles(
-            &bytes,
-            vec![packed_parts(&asset, &Crp::parse(&bytes).unwrap(), &bytes)],
-        )
-        .unwrap();
+        let (parts, bindings) = packed_parts(&asset, &Crp::parse(&bytes).unwrap(), &bytes);
+        let appended = crp_export::append_articles(&bytes, vec![parts], &bindings.table()).unwrap();
         let crp = Crp::parse(&appended).unwrap();
         let private = Object::scene_placement(
             8,
@@ -3766,9 +3766,8 @@ mod tests {
         let private_tag = u32::from_le_bytes(*b"i005");
         let asset = PrivateMeshAsset::from_edit(&edited, private_tag, &parsed, &bytes).unwrap();
         assert_eq!(asset.primitives(), 2);
-        let appended =
-            crp_export::append_articles(&bytes, vec![packed_parts(&asset, &parsed, &bytes)])
-                .unwrap();
+        let (parts, bindings) = packed_parts(&asset, &parsed, &bytes);
+        let appended = crp_export::append_articles(&bytes, vec![parts], &bindings.table()).unwrap();
         let crp = Crp::parse(&appended).unwrap();
         let private = Object::scene_placement(
             8,

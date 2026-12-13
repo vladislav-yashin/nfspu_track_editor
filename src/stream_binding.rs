@@ -10,8 +10,8 @@
 
 use anyhow::{Context, Result, anyhow};
 use nfs_formats::crp::{
-    Article, Base, Crp, Material, NO_SLOT, Primitive, PrimitiveRecord, RenderMethod, stream_kind,
-    tags,
+    Article, Base, Crp, Material, NO_SLOT, Primitive, PrimitiveRecord, RenderMethod, StreamDesc,
+    stream_kind, tags,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -95,6 +95,9 @@ impl StreamBindings {
             // correct for it, so they may confirm `Opaque` alone; imported and
             // generated visual articles stay out of the evidence.
             let generated_road = !native && is_generated_road_article(crp, source, geometry)?;
+            if !native && !generated_road {
+                continue;
+            }
             for (primitive, entry) in geometry
                 .parts
                 .iter()
@@ -115,7 +118,7 @@ impl StreamBindings {
                             materials.len()
                         )
                     })?;
-                if !native && !(generated_road && material.render_method == OPAQUE_METHOD) {
+                if !native && material.render_method != OPAQUE_METHOD {
                     continue;
                 }
                 let Some(observed) = evidence.get_mut(material.render_method.as_str()) else {
@@ -229,6 +232,127 @@ impl StreamBindings {
             .built_ops(0, material.op_mask)
             .any(|op| keys.contains(&op.key))
     }
+
+    /// Verifies the stream descriptors of every primitive of the staged
+    /// articles against its material's render-method key table.
+    ///
+    /// The staged bytes are parsed back, so the check covers what a writer
+    /// actually produced: the slot must be inside the method's key table and
+    /// equal the slot the method binds for the descriptor's kind. A kind the
+    /// method does not bind has no descriptor in the packed output, so a
+    /// descriptor naming it fails too. `articles` yields the staged article
+    /// index together with the article so a rejection names both.
+    pub(crate) fn verify_staged_streams<'a>(
+        &self,
+        staged: &Crp,
+        data: &[u8],
+        articles: impl IntoIterator<Item = (usize, &'a Article)>,
+    ) -> Result<()> {
+        let materials = staged
+            .materials(data)
+            .context("Cannot read the staged material table")?;
+        for (article, staged_article) in articles {
+            for (primitive, entry) in staged_article
+                .parts
+                .iter()
+                .filter(|entry| entry.is_part(tags::PR))
+                .enumerate()
+            {
+                let record =
+                    PrimitiveRecord::parse(staged.entry_data(data, entry)?, entry.data_offset())
+                        .with_context(|| {
+                            format!("Cannot parse staged article {article} primitive {primitive}")
+                        })?;
+                let material = materials.get(usize::from(record.material)).with_context(|| {
+                    format!(
+                        "Staged article {article} primitive {primitive} references material {}, but the staged material table has {} rows",
+                        record.material,
+                        materials.len()
+                    )
+                })?;
+                let slots = self.slots(&material.render_method).map_err(|error| {
+                    anyhow!(
+                        "Staged article {article} primitive {primitive} uses material {} (texture \"{}\", render method \"{}\"): {error}",
+                        record.material,
+                        material.texture_name(),
+                        material.render_method
+                    )
+                })?;
+                for stream in &record.streams {
+                    check_staged_stream(
+                        article,
+                        primitive,
+                        record.material,
+                        material,
+                        slots,
+                        stream,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rejects one staged descriptor that does not correspond to its material's
+/// render method: a slot outside the method's key table, a kind the method does
+/// not bind, or a slot the method binds to another kind.
+fn check_staged_stream(
+    article: usize,
+    primitive: usize,
+    material_index: u16,
+    material: &Material,
+    slots: &StreamSlots,
+    stream: &StreamDesc,
+) -> Result<()> {
+    let describe = |problem: String| {
+        anyhow!(
+            "Staged article {article} primitive {primitive} uses material {material_index} (texture \"{}\", render method \"{}\") and {problem}",
+            material.texture_name(),
+            material.render_method
+        )
+    };
+    let kind = stream_kind_name(stream.kind);
+    if stream.slot == NO_SLOT {
+        return Err(describe(format!(
+            "carries a {kind} stream descriptor that names no slot"
+        )));
+    }
+    if stream.byte_len == 0 {
+        return Err(describe(format!(
+            "carries a {kind} stream descriptor of length 0 that the packing should have omitted"
+        )));
+    }
+    if !STREAM_KINDS.contains(&stream.kind) {
+        return Err(describe(format!(
+            "carries a descriptor for stream kind {:#06x}, which the exporter does not bind",
+            stream.kind
+        )));
+    }
+    let expected = slots.slot(stream.kind);
+    if expected == Some(stream.slot) {
+        return Ok(());
+    }
+    if stream.slot as usize >= slots.key_count() {
+        let binding = expected.map_or_else(String::new, |slot| {
+            format!(" (the method binds that stream to slot {slot})")
+        });
+        return Err(describe(format!(
+            "names slot {} for its {kind} stream{binding}, outside the method's {}-key table",
+            stream.slot,
+            slots.key_count()
+        )));
+    }
+    match expected {
+        Some(expected) => Err(describe(format!(
+            "names slot {} for its {kind} stream, but the method binds the {kind} stream to slot {expected}",
+            stream.slot
+        ))),
+        None => Err(describe(format!(
+            "carries a {kind} stream at slot {}, but the method binds no {kind} stream",
+            stream.slot
+        ))),
+    }
 }
 
 /// The resolved bindings of one CRP together with the material table packed
@@ -312,6 +436,17 @@ impl<'a> PrimitiveBindings<'a> {
             bindings: self.bindings,
         })
     }
+
+    /// Verifies the staged descriptors of the articles this export wrote, using
+    /// the same bindings the primitives were packed with.
+    pub(crate) fn verify_staged_streams<'s>(
+        &self,
+        staged: &Crp,
+        data: &[u8],
+        articles: impl IntoIterator<Item = (usize, &'s Article)>,
+    ) -> Result<()> {
+        self.bindings.verify_staged_streams(staged, data, articles)
+    }
 }
 
 /// One primitive's material and the stream slots its render method owns.
@@ -380,7 +515,9 @@ fn is_native_article(crp: &Crp, source: &[u8], article: &Article) -> Result<bool
 }
 
 /// Whether the article is one of the generated road articles this exporter
-/// writes. Its descriptors are evidence only for [`OPAQUE_METHOD`].
+/// writes. Its descriptors are evidence only for [`OPAQUE_METHOD`], and only
+/// when the Base record carries the generator's road flags, so a forged tag-0
+/// article cannot ride that exception.
 fn is_generated_road_article(crp: &Crp, source: &[u8], article: &Article) -> Result<bool> {
     let Some(entry) = article.level(tags::BASE) else {
         return Ok(false);
@@ -390,7 +527,8 @@ fn is_generated_road_article(crp: &Crp, source: &[u8], article: &Article) -> Res
         Some(entry) => crp.entry_string(source, entry)?,
         None => String::new(),
     };
-    Ok(crate::circuit::is_generated_road(&name, base.tag_u32()))
+    Ok(base.flags == crate::circuit::ROAD_FLAGS
+        && crate::circuit::is_generated_road(&name, base.tag_u32()))
 }
 
 fn stream_kind_name(kind: u16) -> &'static str {
@@ -948,6 +1086,72 @@ mod tests {
         );
         let bindings = bindings(&bytes);
         let error = bindings.slots("FullAmbient").unwrap_err().to_string();
+        assert!(
+            error.contains("no native primitive in this track uses this render method"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn resolve_skips_non_evidence_articles_before_parsing_their_primitives() {
+        // Editor-written articles may carry records this exporter did not write
+        // or that no longer parse. Only native and generated-road articles are
+        // evidence, so their primitives are the only ones read.
+        let bytes = circuit(
+            vec![method("Opaque", &OPAQUE_OPS)],
+            vec![material(0, "Opaque", 0)],
+            vec![
+                vec![
+                    base_part(0x8650, b"I001"),
+                    NewPart::part(tags::PR, 0, 0, vec![0; 4]),
+                ],
+                vec![
+                    base_part(0x8650, b"I002"),
+                    native_primitive(9, &[(stream_kind::VT, 11)]),
+                ],
+                vec![native_primitive(0, &OPAQUE_STREAMS)],
+            ],
+        );
+        let bindings = bindings(&bytes);
+        let opaque = bindings.slots("Opaque").unwrap();
+        assert_eq!(opaque.slot(stream_kind::VT), Some(11));
+
+        // A native article is still parsed, so a broken record keeps failing
+        // the resolution instead of being skipped.
+        let native = circuit(
+            vec![method("Opaque", &OPAQUE_OPS)],
+            vec![material(0, "Opaque", 0)],
+            vec![vec![
+                base_part(0x8000, b"nats"),
+                NewPart::part(tags::PR, 0, 0, vec![0; 4]),
+            ]],
+        );
+        let crp = Crp::parse(&native).unwrap();
+        let error = format!(
+            "{:#}",
+            StreamBindings::resolve(&crp, &native).err().unwrap()
+        );
+        assert!(
+            error.contains("Cannot parse article 0 primitive 0 streams"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_forged_road_tag_without_the_road_flags_contributes_no_evidence() {
+        // A tag-0 "Road N" name only marks a generated road article when the
+        // Base record also carries the generator's road flags.
+        let bytes = circuit(
+            vec![method("Opaque", &OPAQUE_OPS)],
+            vec![material(0, "Opaque", 0)],
+            vec![vec![
+                base_part(0x8000, &[0; 4]),
+                NewPart::level(tags::NAME, b"Road 0\0".to_vec()),
+                native_primitive(0, &OPAQUE_STREAMS),
+            ]],
+        );
+        let bindings = bindings(&bytes);
+        let error = bindings.slots("Opaque").unwrap_err().to_string();
         assert!(
             error.contains("no native primitive in this track uses this render method"),
             "{error}"

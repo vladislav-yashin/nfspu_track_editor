@@ -274,6 +274,9 @@ pub fn static_circuit(
     let table = packed_materials.table();
     let mut baked_visual = false;
     let mut road_found = false;
+    // Staged indices of the articles whose primitives this call repacks; the
+    // copied articles keep descriptors this export did not write.
+    let mut rebuilt = Vec::new();
     for article in crp.articles(&source)? {
         let geometry = crp.article_geometry(&source, &article)?;
         let Some(base) = geometry.base else {
@@ -296,6 +299,7 @@ pub fn static_circuit(
             }
             continue;
         }
+        let staged_index = runs.len();
         let road = crate::circuit::is_generated_road(&geometry.name, tag);
         road_found |= road;
         let mut road_primitives = geometry.primitives;
@@ -387,6 +391,7 @@ pub fn static_circuit(
             }
             parts.extend(primitive_parts(&road_primitives, &table)?);
             sort_parts(&mut parts[2..]);
+            rebuilt.push(staged_index);
         }
         runs.push(parts);
     }
@@ -474,6 +479,14 @@ pub fn static_circuit(
             );
         }
     }
+    table.verify_staged_streams(
+        &staged,
+        &output,
+        rebuilt
+            .into_iter()
+            .chain(first_visual..articles.len())
+            .map(|index| (index, &articles[index])),
+    )?;
     Ok((output, placements.into_keys().collect()))
 }
 
@@ -1300,6 +1313,11 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
             "Imported CRP geometry or materials did not round-trip"
         );
     }
+    table.verify_staged_streams(
+        &staged,
+        &output,
+        staged_articles.iter().enumerate().skip(articles.len()),
+    )?;
     Ok(output)
 }
 
@@ -1358,8 +1376,12 @@ pub(crate) fn private_article_parts(
     Ok(parts)
 }
 
-pub(crate) fn append_articles(original: &[u8], articles: Vec<Vec<NewPart>>) -> Result<Vec<u8>> {
-    append_articles_and_materials(original, articles, Vec::new())
+pub(crate) fn append_articles(
+    original: &[u8],
+    articles: Vec<Vec<NewPart>>,
+    bindings: &PrimitiveBindings<'_>,
+) -> Result<Vec<u8>> {
+    append_articles_and_materials(original, articles, Vec::new(), bindings)
 }
 
 /// Appends private library articles and the material records they reference.
@@ -1368,11 +1390,14 @@ pub(crate) fn append_articles(original: &[u8], articles: Vec<Vec<NewPart>>) -> R
 /// tables and following data move. New material slots continue the current
 /// table, so a shared source record is never rewritten. Both budgets are
 /// checked before the output is assembled, and every appended article and
-/// material is decoded again before the result is returned.
+/// material is decoded again, with its stream descriptors verified against the
+/// render-method bindings the articles were packed with, before the result is
+/// returned.
 pub(crate) fn append_articles_and_materials(
     original: &[u8],
     articles: Vec<Vec<NewPart>>,
     materials: Vec<NewPart>,
+    bindings: &PrimitiveBindings<'_>,
 ) -> Result<Vec<u8>> {
     if articles.is_empty() && materials.is_empty() {
         return Ok(original.to_vec());
@@ -1459,6 +1484,11 @@ pub(crate) fn append_articles_and_materials(
             "An appended CRP article lost its library identity"
         );
     }
+    bindings.verify_staged_streams(
+        &staged,
+        &output,
+        staged_articles.iter().enumerate().skip(existing.len()),
+    )?;
     Ok(output)
 }
 
@@ -1706,16 +1736,33 @@ mod tests {
     #[test]
     fn append_cap_accepts_the_last_article_and_rejects_the_next() {
         const MAX_ARTICLES: usize = u16::MAX as usize;
-        let fixture = write_circuit(vec![Vec::new(); MAX_ARTICLES - 1], Vec::new()).unwrap();
+        let fixture = write_circuit(
+            vec![Vec::new(); MAX_ARTICLES - 1],
+            vec![
+                fixtures::method("Opaque", &fixtures::OPAQUE_OPS),
+                fixtures::material(0, "Opaque", 0),
+            ],
+        )
+        .unwrap();
         // `Crp::parse` ties `header_a` to the parsed article table, so the
         // `checked_add` guard cannot overflow once this cap holds: the cap is
         // the reachable boundary.
-        let appended = append_articles(&fixture, vec![private_article(b"i900")]).unwrap();
+        let appended = append_articles(
+            &fixture,
+            vec![private_article(b"i900")],
+            &fixtures::opaque_bindings().table(),
+        )
+        .unwrap();
         let crp = Crp::parse(&appended).unwrap();
         assert_eq!(crp.articles(&appended).unwrap().len(), MAX_ARTICLES);
         assert_eq!(crp.header_a >> 5, MAX_ARTICLES as u32);
 
-        let error = append_articles(&appended, vec![private_article(b"i901")]).unwrap_err();
+        let error = append_articles(
+            &appended,
+            vec![private_article(b"i901")],
+            &fixtures::opaque_bindings().table(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("65,535 articles"), "{error}");
         assert_eq!(
             Crp::parse(&appended).unwrap().header_a >> 5,
@@ -2057,6 +2104,207 @@ mod tests {
                 .iter()
                 .any(|entry| entry.is_part(tags::DF))
         );
+    }
+
+    /// The track and article shape the exporter shipped before the binding
+    /// change: a native `Opaque` and `FullAmbient` evidence pair and an
+    /// imported-style article whose material is index 1.
+    fn stream_package(primitive: NewPart) -> Vec<u8> {
+        fixtures::circuit(
+            vec![
+                fixtures::method("Opaque", &fixtures::OPAQUE_OPS),
+                full_ambient_method(),
+            ],
+            vec![
+                fixtures::material(0, "Opaque", 0),
+                fixtures::material(1, "FullAmbient", 0),
+            ],
+            vec![
+                fixtures::native_opaque_article("Native fixture"),
+                vec![
+                    fixtures::base_part(0x8000, b"nats"),
+                    fixtures::native_primitive(1, &fixtures::FULL_AMBIENT_STREAMS),
+                ],
+                vec![
+                    fixtures::base_part(0x8650, b"I001"),
+                    NewPart::level(tags::NAME, b"Imported fixture\0".to_vec()),
+                    primitive,
+                ],
+            ],
+        )
+    }
+
+    /// The pre-fix `pr` record of a `FullAmbient` primitive: the old
+    /// `primitive_bytes` wrote the fixed `Opaque` slots on every material.
+    fn pre_fix_primitive(material: u16) -> NewPart {
+        let primitive = fixtures::opaque_primitive(material);
+        NewPart::part(
+            tags::PR,
+            0,
+            u32::try_from(primitive.vertex_indices.len()).unwrap(),
+            opaque_expected_primitive_bytes(&primitive),
+        )
+    }
+
+    /// A `pr` record with one non-empty descriptor per `(kind, slot)`, the
+    /// shape any writer that emits a stream produces.
+    fn descriptor_primitive(material: u16, streams: &[(u16, u32)]) -> NewPart {
+        let mut data = vec![0; 48];
+        data[..2].copy_from_slice(&prim_type::LIST.to_le_bytes());
+        data[2..4].copy_from_slice(&0x0202u16.to_le_bytes());
+        data[4..6].copy_from_slice(&material.to_le_bytes());
+        data[6..8].copy_from_slice(&0x8000u16.to_le_bytes());
+        write_u32(&mut data, 40, u32::try_from(streams.len()).unwrap());
+        write_u32(&mut data, 44, 2);
+        for &(kind, slot) in streams {
+            let len = match kind {
+                stream_kind::DF => 12u16,
+                stream_kind::UV => 24,
+                _ => 48,
+            };
+            data.extend(slot.to_le_bytes());
+            data.extend(0u32.to_le_bytes());
+            data.extend(len.to_le_bytes());
+            data.extend(kind.to_le_bytes());
+            data.extend(0u16.to_le_bytes());
+            data.extend(0u16.to_le_bytes());
+        }
+        data.extend(b"\x01\x00vI\x03\0\0\0");
+        data.extend(b"\x01\x00uI\x03\0\0\0");
+        data.extend_from_slice(&[0, 1, 2]);
+        data.extend_from_slice(&[0, 1, 2]);
+        NewPart::part(tags::PR, 0, 3, data)
+    }
+
+    #[test]
+    fn the_verification_rejects_the_pre_fix_fixed_opaque_slots() {
+        let bytes = stream_package(pre_fix_primitive(1));
+        let crp = Crp::parse(&bytes).unwrap();
+        let articles = crp.articles(&bytes).unwrap();
+        let pr = articles[2]
+            .parts
+            .iter()
+            .find(|entry| entry.is_part(tags::PR))
+            .unwrap();
+        let record = PrimitiveRecord::parse(crp.entry_data(&bytes, pr).unwrap(), 0).unwrap();
+        assert_eq!(
+            streams(&record),
+            [
+                (stream_kind::DF, 9, 0),
+                (stream_kind::UV, 10, 0),
+                (stream_kind::VT, 11, 0),
+                (stream_kind::NM, 8, 0),
+            ],
+            "the fixture is the old exporter's fixed Opaque layout"
+        );
+        let reject = |primitive: NewPart| {
+            let bytes = stream_package(primitive);
+            let crp = Crp::parse(&bytes).unwrap();
+            let articles = crp.articles(&bytes).unwrap();
+            let bindings = SourceBindings::resolve(&crp, &bytes).unwrap();
+            format!(
+                "{:#}",
+                bindings
+                    .table()
+                    .verify_staged_streams(&crp, &bytes, [(2, &articles[2])])
+                    .unwrap_err()
+            )
+        };
+        // `FullAmbient` has ten keys and binds neither DF nor NM, so the first
+        // fixed descriptor already fails.
+        let message = reject(pre_fix_primitive(1));
+        assert!(
+            message.contains("Staged article 2 primitive 0"),
+            "{message}"
+        );
+        assert!(message.contains("material 1"), "{message}");
+        assert!(message.contains("FullAmbient"), "{message}");
+        assert!(message.contains("DF"), "{message}");
+        assert!(message.contains("slot 9"), "{message}");
+        assert!(message.contains("binds no DF stream"), "{message}");
+        // A pre-fix primitive without colours fails on the out-of-range UV
+        // slot, and one without colours or UVs on the wrong in-range NM slot.
+        let message = reject(descriptor_primitive(
+            1,
+            &[(stream_kind::UV, 10), (stream_kind::VT, 11)],
+        ));
+        assert!(message.contains("UV"), "{message}");
+        assert!(message.contains("slot 10"), "{message}");
+        assert!(message.contains("10-key table"), "{message}");
+        let message = reject(descriptor_primitive(1, &[(stream_kind::NM, 8)]));
+        assert!(message.contains("NM"), "{message}");
+        assert!(
+            message.contains("binds the NM stream to slot 7"),
+            "{message}"
+        );
+        // A descriptor with no bytes names a stream the packing omitted.
+        let message = reject(fixtures::native_primitive(1, &[(stream_kind::NM, 7)]));
+        assert!(message.contains("length 0"), "{message}");
+        assert!(message.contains("should have omitted"), "{message}");
+    }
+
+    #[test]
+    fn the_verification_accepts_the_methods_own_slots() {
+        // Pack a `FullAmbient` primitive with the exporter, then verify the
+        // staged article bytes exactly as the export wrote them.
+        let source = cutout_track("FullAmbient", 0);
+        let crp = Crp::parse(&source).unwrap();
+        let bindings = SourceBindings::resolve(&crp, &source).unwrap();
+        let mut parts =
+            primitive_parts(&[fixtures::opaque_primitive(1)], &bindings.table()).unwrap();
+        let primitive = parts.remove(0);
+        let bytes = stream_package(primitive);
+        let crp = Crp::parse(&bytes).unwrap();
+        let articles = crp.articles(&bytes).unwrap();
+        let bindings = SourceBindings::resolve(&crp, &bytes).unwrap();
+        bindings
+            .table()
+            .verify_staged_streams(&crp, &bytes, [(2, &articles[2])])
+            .unwrap();
+    }
+
+    #[test]
+    fn nm_omission_keeps_the_shared_buffers_aligned() {
+        // Primitive 0 binds the cutout method, which has no NM stream and does
+        // not consume one; its normals are omitted. Primitive 1 binds `Opaque`
+        // and its NM window must therefore start at zero, not after a stream
+        // nobody wrote.
+        let bytes = cutout_track("NormMatState", 0);
+        let crp = Crp::parse(&bytes).unwrap();
+        let bindings = SourceBindings::resolve(&crp, &bytes).unwrap();
+        let primitives = [fixtures::opaque_primitive(1), fixtures::opaque_primitive(0)];
+        let parts = primitive_parts(&primitives, &bindings.table()).unwrap();
+        assert_eq!(parts.len(), 6);
+        assert_eq!(
+            packed_streams(&parts[0]),
+            [(stream_kind::UV, 8, 0), (stream_kind::VT, 9, 0)]
+        );
+        assert_eq!(
+            packed_streams(&parts[1]),
+            [
+                (stream_kind::DF, 9, 0),
+                (stream_kind::UV, 10, 24),
+                (stream_kind::VT, 11, 48),
+                (stream_kind::NM, 8, 0),
+            ]
+        );
+        assert_eq!(parts[2].tag, [0, 0, b't', b'v']);
+        assert_eq!(parts[2].count, 6);
+        assert_eq!(parts[3].tag, [0, 0, b'm', b'n']);
+        assert_eq!(parts[3].count, 3);
+        assert_eq!(
+            parts[3].data,
+            floats(
+                primitives[1]
+                    .normals
+                    .iter()
+                    .flat_map(|v| v.iter().copied().chain([0.0]))
+            )
+        );
+        assert_eq!(parts[4].tag, [0, 0, b'v', b'u']);
+        assert_eq!(parts[4].count, 6);
+        assert_eq!(parts[5].tag, [0, 0, b'f', b'd']);
+        assert_eq!(parts[5].count, 3);
     }
 
     #[test]

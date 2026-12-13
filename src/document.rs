@@ -1088,7 +1088,8 @@ impl Document {
         let asset = Arc::new(PrivateMeshAsset::from_edit(&edited, tag, &crp, &bytes)?);
         let bindings = SourceBindings::resolve(&crp, &bytes)?;
         let parts = asset.parts(&bindings.table())?;
-        let appended_bytes = crate::crp_export::append_articles(&bytes, vec![parts])?;
+        let appended_bytes =
+            crate::crp_export::append_articles(&bytes, vec![parts], &bindings.table())?;
         let appended =
             Crp::parse(&appended_bytes).context("Cannot reparse the appended private asset")?;
         ensure!(
@@ -1255,7 +1256,8 @@ impl Document {
             "Track CRP has no room for another private article"
         );
         let appended_articles = asset_parts.len();
-        let appended_bytes = crate::crp_export::append_articles(&bytes, asset_parts)?;
+        let appended_bytes =
+            crate::crp_export::append_articles(&bytes, asset_parts, &bindings.table())?;
         let appended =
             Crp::parse(&appended_bytes).context("Cannot reparse the appended terrain assets")?;
         ensure!(
@@ -1612,7 +1614,12 @@ impl Document {
             }
             articles.push(asset.parts_with(&remap, &bindings.table())?);
         }
-        crate::crp_export::append_articles_and_materials(bytes, articles, new_materials)
+        crate::crp_export::append_articles_and_materials(
+            bytes,
+            articles,
+            new_materials,
+            &bindings.table(),
+        )
     }
 
     fn prepare_object_edit(&self, id: usize, edit: ObjectEdit) -> Result<PreparedObjectEdit> {
@@ -4716,7 +4723,7 @@ pub(crate) mod tests {
             &bindings.table(),
         )
         .unwrap();
-        append_articles(&bytes, vec![parts]).unwrap()
+        append_articles(&bytes, vec![parts], &bindings.table()).unwrap()
     }
 
     /// A one-placement scene per tag, in object order.
