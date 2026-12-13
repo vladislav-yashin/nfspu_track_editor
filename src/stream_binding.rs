@@ -295,7 +295,8 @@ impl StreamBindings {
 }
 
 /// Rejects one staged descriptor that does not correspond to its material's
-/// render method: a slot outside the method's key table, a kind the method does
+/// render method: one that names no slot, has zero length, or names an unknown
+/// stream kind, a slot outside the method's key table, a kind the method does
 /// not bind, or a slot the method binds to another kind.
 fn check_staged_stream(
     article: usize,

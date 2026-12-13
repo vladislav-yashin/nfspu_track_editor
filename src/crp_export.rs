@@ -277,6 +277,10 @@ pub fn static_circuit(
     // Staged indices of the articles whose primitives this call repacks; the
     // copied articles keep descriptors this export did not write.
     let mut rebuilt = Vec::new();
+    // Staged indices of the generated-road articles copied unchanged. Their
+    // descriptors were written by `road_crp` from the `Opaque` template, so
+    // they are verified like the rebuilt ones instead of shipping unchecked.
+    let mut copied_roads = Vec::new();
     for article in crp.articles(&source)? {
         let geometry = crp.article_geometry(&source, &article)?;
         let Some(base) = geometry.base else {
@@ -392,6 +396,8 @@ pub fn static_circuit(
             parts.extend(primitive_parts(&road_primitives, &table)?);
             sort_parts(&mut parts[2..]);
             rebuilt.push(staged_index);
+        } else if road {
+            copied_roads.push(staged_index);
         }
         runs.push(parts);
     }
@@ -484,6 +490,7 @@ pub fn static_circuit(
         &output,
         rebuilt
             .into_iter()
+            .chain(copied_roads)
             .chain(first_visual..articles.len())
             .map(|index| (index, &articles[index])),
     )?;
@@ -2241,6 +2248,54 @@ mod tests {
         let message = reject(fixtures::native_primitive(1, &[(stream_kind::NM, 7)]));
         assert!(message.contains("length 0"), "{message}");
         assert!(message.contains("should have omitted"), "{message}");
+        // A descriptor that names no slot fails before the table lookup.
+        let message = reject(descriptor_primitive(
+            1,
+            &[(stream_kind::UV, nfs_formats::crp::NO_SLOT)],
+        ));
+        assert!(message.contains("UV"), "{message}");
+        assert!(message.contains("names no slot"), "{message}");
+        // A stream kind the exporter never binds is rejected as well.
+        let message = reject(descriptor_primitive(1, &[(0x9000, 0)]));
+        assert!(message.contains("stream kind 0x9000"), "{message}");
+        assert!(message.contains("does not bind"), "{message}");
+    }
+
+    #[test]
+    fn copied_generated_road_streams_are_verified() {
+        use crate::circuit::tests::{oval, raw_road_geometry, road_template};
+        let route = oval();
+        let template = road_template();
+        let road = raw_road_geometry(&route);
+        static_circuit(&road, &template, &route.id, &[], false)
+            .expect("the generator's own road descriptors stage");
+        // `static_circuit` copies the tag-0 "Road N" articles of a generated
+        // circuit unchanged, so their descriptors are only checked if the
+        // copied articles are part of the verified set. Point one copied VT
+        // descriptor at another in-range slot: staging must reject it instead
+        // of shipping it unchecked.
+        let crp = Crp::parse(&road).unwrap();
+        let articles = crp.articles(&road).unwrap();
+        let pr = articles[0]
+            .parts
+            .iter()
+            .find(|entry| entry.is_part(tags::PR))
+            .unwrap();
+        let record =
+            PrimitiveRecord::parse(crp.entry_data(&road, pr).unwrap(), pr.data_offset()).unwrap();
+        let stream = record
+            .streams
+            .iter()
+            .position(|stream| stream.kind == stream_kind::VT)
+            .unwrap();
+        let mut corrupted = road.clone();
+        write_u32(&mut corrupted, pr.data_offset() + 48 + stream * 16, 10);
+        let error = format!(
+            "{:#}",
+            static_circuit(&corrupted, &template, &route.id, &[], false).unwrap_err()
+        );
+        assert!(error.contains("Staged article 0 primitive 0"), "{error}");
+        assert!(error.contains("binds the VT stream to slot 11"), "{error}");
     }
 
     #[test]
