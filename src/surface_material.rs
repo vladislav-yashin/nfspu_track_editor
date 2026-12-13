@@ -291,6 +291,21 @@ pub struct SurfaceRun {
     pub polygons: Vec<usize>,
 }
 
+/// One material record referenced by an edited surface article.
+///
+/// The record is copied from the effective source snapshot, or from a planned
+/// material copy. `slot` is the material reference stored in the output
+/// geometry; serialization maps it again when other private assets already
+/// appended identical records.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceMaterialRecord {
+    pub slot: u16,
+    pub texture: String,
+    pub kind: u8,
+    pub count: u32,
+    pub data: Vec<u8>,
+}
+
 /// Result of one local texture assignment.
 ///
 /// `mesh` and `geometry` are absent for a no-op, so an unchanged request never
@@ -306,6 +321,10 @@ pub struct SurfaceAssignment {
     pub changed_faces: usize,
     pub runs: Vec<SurfaceRun>,
     pub material_copies: Vec<SurfaceMaterialCopy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset: Option<crate::mesh_edit::MeshAssetSummary>,
+    #[serde(skip)]
+    pub material_records: Vec<SurfaceMaterialRecord>,
     #[serde(skip)]
     pub mesh: Option<DecodedMesh>,
     #[serde(skip)]
@@ -336,10 +355,79 @@ pub struct SurfaceUvEdit {
     pub mesh_id: usize,
     pub changed: bool,
     pub changed_corners: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asset: Option<crate::mesh_edit::MeshAssetSummary>,
+    #[serde(skip)]
+    pub material_records: Vec<SurfaceMaterialRecord>,
     #[serde(skip)]
     pub mesh: Option<DecodedMesh>,
     #[serde(skip)]
     pub geometry: Option<ArticleGeometry>,
+}
+
+/// Checks that a decoded placement still matches the source article it was
+/// inspected from.
+///
+/// The document builds [`SurfaceSource`] and the placement from one geometry
+/// snapshot. Verifying every writable corner before a write closes the
+/// remaining desynchronization path: positions and corner UVs are compared bit
+/// for bit, so a stale or differently sourced placement is rejected instead of
+/// being partially rewritten. Meshes the surface writer would reject for an
+/// unsupported UV layout are skipped; the write path reports that layout
+/// separately. This is an internal invariant, not a user-facing request error.
+pub fn verify_source_snapshot(source: &SurfaceSource<'_>, placement: &PlacementMesh) -> Result<()> {
+    let articles = source
+        .crp
+        .articles(source.bytes)
+        .context("Cannot list the CRP articles of the effective track geometry")?;
+    for mesh in &placement.meshes {
+        // Layouts the surface layer cannot write are rejected later with a
+        // specific diagnostic; they do not need a corner check here.
+        if mesh.write_blocker().is_some() {
+            continue;
+        }
+        let article = articles.get(mesh.article_index).ok_or_else(|| {
+            SurfaceError::for_mesh(
+                "internal_error",
+                placement,
+                mesh,
+                "article",
+                format!(
+                    "Mesh {} references CRP article {}, which is outside the {} source articles",
+                    mesh.mesh_id,
+                    mesh.article_index,
+                    articles.len()
+                ),
+            )
+        })?;
+        let geometry = source
+            .crp
+            .article_geometry(source.bytes, article)
+            .context("Cannot decode the source geometry of a placement")?;
+        uv_corner_addresses(placement, mesh, &geometry)?;
+    }
+    Ok(())
+}
+
+/// Document-layer entry points for local surface edits.
+///
+/// The surface module owns resolution, partitioning and UV rewriting. The
+/// document implementation owns private copy-on-write assets, history and the
+/// effective texture/material bindings; the MCP layer reaches the same methods
+/// through this trait.
+pub trait SurfaceEditDocument {
+    fn assign_texture(
+        &mut self,
+        object_id: usize,
+        target: SurfaceTarget,
+        texture: &str,
+    ) -> Result<SurfaceAssignment>;
+    fn edit_uv(
+        &mut self,
+        object_id: usize,
+        mesh_id: usize,
+        edits: &[UvEdit],
+    ) -> Result<SurfaceUvEdit>;
 }
 
 /// Resolves one existing or pending track texture name.
@@ -414,6 +502,8 @@ pub fn assign_texture(
             changed_faces: 0,
             runs: Vec::new(),
             material_copies: Vec::new(),
+            asset: None,
+            material_records: Vec::new(),
             mesh: None,
             geometry: None,
         });
@@ -455,6 +545,7 @@ pub fn assign_texture(
         &material_plan,
         &texture,
     )?;
+    let material_records = collect_material_records(source, &geometry, &material_plan.copies)?;
 
     Ok(SurfaceAssignment {
         object_id: placement.object_id,
@@ -465,6 +556,8 @@ pub fn assign_texture(
         changed_faces: changing.len(),
         runs,
         material_copies: material_plan.copies,
+        asset: None,
+        material_records,
         mesh: Some(updated),
         geometry: Some(geometry),
     })
@@ -1080,6 +1173,54 @@ fn build_output(
     Ok((geometry, updated))
 }
 
+fn collect_material_records(
+    source: &SurfaceSource<'_>,
+    geometry: &ArticleGeometry,
+    copies: &[SurfaceMaterialCopy],
+) -> Result<Vec<SurfaceMaterialRecord>> {
+    let slots: BTreeSet<u16> = geometry
+        .primitives
+        .iter()
+        .map(|primitive| primitive.material)
+        .collect();
+    slots
+        .into_iter()
+        .map(|slot| {
+            if let Some(copy) = copies.iter().find(|copy| copy.slot == slot) {
+                return Ok(SurfaceMaterialRecord {
+                    slot,
+                    texture: copy.texture.clone(),
+                    kind: copy.kind,
+                    count: copy.count,
+                    data: copy.data.clone(),
+                });
+            }
+            let entry = material_entry(source, slot).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Edited surface geometry references material {slot}, but the CRP material table has no matching record"
+                )
+            })?;
+            let record = source
+                .crp
+                .entry_data(source.bytes, entry)
+                .context("Cannot read the source CRP material record")?
+                .to_vec();
+            let texture = source
+                .materials
+                .get(usize::from(slot))
+                .map(Material::texture_name)
+                .unwrap_or_default();
+            Ok(SurfaceMaterialRecord {
+                slot,
+                texture,
+                kind: entry.kind_byte(),
+                count: entry.b(),
+                data: record,
+            })
+        })
+        .collect()
+}
+
 fn fourcc(name: &str) -> Option<[u8; 4]> {
     name.as_bytes().try_into().ok()
 }
@@ -1157,6 +1298,8 @@ pub fn edit_uv(
             mesh_id: mesh.mesh_id,
             changed: false,
             changed_corners: 0,
+            asset: None,
+            material_records: Vec::new(),
             mesh: None,
             geometry: None,
         });
@@ -1189,6 +1332,7 @@ pub fn edit_uv(
     let plans = plan_uv_primitives(placement, mesh, &article, &changes)?;
     check_uv_budgets(source, placement, mesh, &article, &plans)?;
     let geometry = build_uv_geometry(&article, &plans)?;
+    let material_records = collect_material_records(source, &geometry, &[])?;
 
     let mut updated = mesh.clone();
     for edit in &changing {
@@ -1203,6 +1347,8 @@ pub fn edit_uv(
         mesh_id: mesh.mesh_id,
         changed: true,
         changed_corners: changing.len(),
+        asset: None,
+        material_records,
         mesh: Some(updated),
         geometry: Some(geometry),
     })
@@ -3472,6 +3618,68 @@ mod tests {
         assert_eq!(error.limit, Some("vertices"));
         assert_eq!(error.max, Some(MAX_PRIMITIVE_VERTICES as u64));
         assert_eq!(error.found, Some(256));
+        assert_eq!(bytes, snapshot);
+    }
+
+    #[test]
+    fn source_snapshot_verification_compares_corner_uvs() {
+        let bytes = circuit(
+            vec![library_parts(b"TS30", &[two_triangle_primitive()])],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let mut placement = placement_of(b"TS30", &bytes);
+        verify_source_snapshot(&source, &placement).unwrap();
+
+        placement.meshes[0].polygons[0].uvs.as_mut().unwrap()[1][0] += 0.25;
+        let error = surface_error(verify_source_snapshot(&source, &placement).unwrap_err());
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("corner_uvs"));
+        assert_eq!(error.polygon_id, Some(0));
+        assert_eq!(bytes, snapshot);
+    }
+
+    #[test]
+    fn uv_edit_batch_cap_accepts_the_last_batch_and_rejects_the_next() {
+        // One primitive per triangle keeps every changed corner within the
+        // per-primitive UV budget while the batch still reaches 4,096 edits.
+        let primitives = vec![triangle_primitive(0, 1); MAX_UV_EDITS / CORNERS_PER_POLYGON];
+        assert_eq!(primitives.len() * CORNERS_PER_POLYGON, MAX_UV_EDITS - 1);
+        let mut primitives = primitives;
+        primitives.push(triangle_primitive(0, 1));
+        let bytes = circuit(
+            vec![library_parts(b"TS31", &primitives)],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let placement = placement_of(b"TS31", &bytes);
+
+        let edits = |count: usize| {
+            (0..count)
+                .map(|index| UvEdit {
+                    polygon_id: index / CORNERS_PER_POLYGON,
+                    corner: index % CORNERS_PER_POLYGON,
+                    uv: [index as f32, 0.5],
+                })
+                .collect::<Vec<_>>()
+        };
+        let accepted = edit_uv(&source, &placement, 0, &edits(MAX_UV_EDITS)).unwrap();
+        assert!(accepted.changed);
+        assert_eq!(accepted.changed_corners, MAX_UV_EDITS);
+        assert_eq!(bytes, snapshot);
+
+        let error =
+            surface_error(edit_uv(&source, &placement, 0, &edits(MAX_UV_EDITS + 1)).unwrap_err());
+        assert_eq!(error.code, "limit_exceeded");
+        assert_eq!(error.limit, Some("edits"));
+        assert_eq!(error.max, Some(MAX_UV_EDITS as u64));
+        assert_eq!(error.found, Some(MAX_UV_EDITS as u64 + 1));
         assert_eq!(bytes, snapshot);
     }
 }

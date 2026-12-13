@@ -17,9 +17,10 @@ use crate::{
     collision_probe,
     file_transaction::{self, PendingWrite},
     import::TrackFiles,
-    mesh_edit::{self, MeshOperation, PrivateMeshAsset},
+    mesh_edit::{self, MeshOperation, PrivateMaterialRecord, PrivateMeshAsset},
     object_import::{self, Asset, Bindings, Prepared},
     objects::{LibraryAsset, MeshKey, Object, ObjectScale, ObjectTransform, ScaleError, Transform},
+    surface_material::{self, SurfaceMaterialRecord, SurfaceTarget, SurfaceUvEdit, UvEdit},
     textures::{Replacements, TextureCatalog, TexturePixels, TexturePreview, TextureState},
     track_geometry,
     track_loader::InstalledPackage,
@@ -91,12 +92,13 @@ enum Edit {
     Clone {
         placements: Vec<(usize, ObjectTransform)>,
     },
-    /// One mesh edit with its copy-on-write private asset version.
+    /// One private asset edit with its copy-on-write version.
     ///
-    /// `before` and `after` carry both the SCN binding and the exact asset
-    /// value, so undo restores the original article identity and redo restores
-    /// the modified geometry. A version is only dropped once no placement
-    /// record can be revived onto its tag.
+    /// A mesh edit changes geometry; a surface edit changes material bindings
+    /// or corner UVs. `before` and `after` carry both the SCN binding and the
+    /// exact asset value, so undo restores the original article identity and
+    /// redo restores the modified article. A version is only dropped once no
+    /// placement record can be revived onto its tag.
     Mesh {
         object_id: usize,
         before: MeshBinding,
@@ -104,8 +106,9 @@ enum Edit {
     },
 }
 
-/// One side of a mesh-edit history entry: the placement's SCN source and the
-/// private asset version active under that tag, if this edit introduced one.
+/// One side of a private-asset history entry: the placement's SCN source and
+/// the private asset version active under that tag, if this edit introduced
+/// one.
 #[derive(Clone)]
 struct MeshBinding {
     source: MeshKey,
@@ -346,6 +349,13 @@ struct PreparedEdges {
     edit: collision_edges::EdgeEdit,
     affected: Vec<usize>,
     changed: bool,
+}
+
+/// One validated surface article waiting to become a private asset version.
+struct SurfaceArticle<'a> {
+    mesh: &'a mesh_edit::DecodedMesh,
+    geometry: nfs_formats::crp::ArticleGeometry,
+    records: &'a [SurfaceMaterialRecord],
 }
 
 #[derive(Serialize)]
@@ -882,6 +892,22 @@ impl Document {
                 .map(|index| catalog.state(index, self.replacements.get(&index).map(Arc::as_ref)))
                 .collect());
         }
+        // A private asset owns its material binding set. Reading it directly
+        // keeps texture discovery coherent after a surface edit retargets the
+        // placement away from the shared source article; undo removes the
+        // asset and falls back to the source mapping below.
+        if let (MeshKey::Scn(tag), Some(catalog)) = (object.source, &self.textures)
+            && let Some(asset) = self.mesh_assets.get(&tag)
+        {
+            let indices: std::collections::BTreeSet<_> = asset
+                .material_textures()
+                .filter_map(|name| catalog.index(name).ok())
+                .collect();
+            return Ok(indices
+                .into_iter()
+                .map(|index| catalog.state(index, self.replacements.get(&index).map(Arc::as_ref)))
+                .collect());
+        }
         Ok(self
             .textures
             .iter()
@@ -1113,6 +1139,219 @@ impl Document {
         })
     }
 
+    /// Assigns one resolved track texture to a whole placed visual or one
+    /// polygon as one undoable edit.
+    ///
+    /// The source is the same effective geometry `inspect_mesh` decodes, and
+    /// every decoded corner is verified against that snapshot before the
+    /// surface layer runs. The first effective write isolates the target into
+    /// a private article; later writes reuse that tag with a new immutable
+    /// version. Material copies are stored with the asset and appended only
+    /// when no byte-identical record already exists, so sibling placements and
+    /// other users of the source records stay unchanged.
+    pub(crate) fn assign_texture(
+        &mut self,
+        object_id: usize,
+        target: SurfaceTarget,
+        texture: &str,
+    ) -> Result<surface_material::SurfaceAssignment> {
+        ensure!(
+            self.files.object_scene.is_some() && self.object_scene.is_some(),
+            "This track has no editable forward scene"
+        );
+        let bytes = self.gameplay_geometry_bytes()?;
+        let crp = Crp::parse(&bytes).context("Cannot parse the effective track geometry")?;
+        let (source_key, mut assignment) = {
+            let object = self.object(object_id).ok_or_else(|| {
+                mesh_edit::MeshError::invalid_object(
+                    object_id,
+                    format!("Object {object_id} does not exist"),
+                )
+            })?;
+            let placement = mesh_edit::decode_placement(&crp, &bytes, object)?;
+            let source = surface_material::SurfaceSource::new(&crp, &bytes)?;
+            surface_material::verify_source_snapshot(&source, &placement)?;
+            let catalog = self
+                .textures
+                .as_ref()
+                .context("No track texture archive is loaded")?;
+            let assignment = surface_material::assign_texture(
+                &source,
+                &placement,
+                catalog,
+                &self.replacements,
+                target,
+                texture,
+            )?;
+            (object.source, assignment)
+        };
+        if !assignment.changed {
+            return Ok(assignment);
+        }
+        let geometry = assignment
+            .geometry
+            .take()
+            .context("An effective texture assignment has no output geometry")?;
+        let mesh = assignment
+            .mesh
+            .take()
+            .context("An effective texture assignment has no decoded mesh")?;
+        assignment.asset = Some(self.publish_surface_asset(
+            object_id,
+            source_key,
+            &crp,
+            &bytes,
+            SurfaceArticle {
+                mesh: &mesh,
+                geometry,
+                records: &assignment.material_records,
+            },
+        )?);
+        Ok(assignment)
+    }
+
+    /// Rewrites corner UVs of one placed visual as one undoable edit.
+    ///
+    /// Corner addresses and shared UV-index separation match mesh inspection.
+    /// Only UV streams change, so material records, texture pixels and physics
+    /// flags stay untouched. The snapshot check rejects a stale or differently
+    /// sourced placement before any article is built.
+    pub(crate) fn edit_uv(
+        &mut self,
+        object_id: usize,
+        mesh_id: usize,
+        edits: &[UvEdit],
+    ) -> Result<SurfaceUvEdit> {
+        ensure!(
+            self.files.object_scene.is_some() && self.object_scene.is_some(),
+            "This track has no editable forward scene"
+        );
+        let bytes = self.gameplay_geometry_bytes()?;
+        let crp = Crp::parse(&bytes).context("Cannot parse the effective track geometry")?;
+        let (source_key, mut uv_edit) = {
+            let object = self.object(object_id).ok_or_else(|| {
+                mesh_edit::MeshError::invalid_object(
+                    object_id,
+                    format!("Object {object_id} does not exist"),
+                )
+            })?;
+            let placement = mesh_edit::decode_placement(&crp, &bytes, object)?;
+            let source = surface_material::SurfaceSource::new(&crp, &bytes)?;
+            surface_material::verify_source_snapshot(&source, &placement)?;
+            let uv_edit = surface_material::edit_uv(&source, &placement, mesh_id, edits)?;
+            (object.source, uv_edit)
+        };
+        if !uv_edit.changed {
+            return Ok(uv_edit);
+        }
+        let geometry = uv_edit
+            .geometry
+            .take()
+            .context("An effective UV edit has no output geometry")?;
+        let mesh = uv_edit
+            .mesh
+            .take()
+            .context("An effective UV edit has no decoded mesh")?;
+        uv_edit.asset = Some(self.publish_surface_asset(
+            object_id,
+            source_key,
+            &crp,
+            &bytes,
+            SurfaceArticle {
+                mesh: &mesh,
+                geometry,
+                records: &uv_edit.material_records,
+            },
+        )?);
+        Ok(uv_edit)
+    }
+
+    /// Stores one validated surface article as a private asset version and
+    /// retargets only the addressed placement.
+    ///
+    /// The candidate is serialized against the current effective geometry
+    /// before the commit, so an article or material budget failure leaves the
+    /// document, revision and history untouched.
+    fn publish_surface_asset(
+        &mut self,
+        object_id: usize,
+        source: MeshKey,
+        crp: &Crp,
+        bytes: &[u8],
+        article: SurfaceArticle<'_>,
+    ) -> Result<mesh_edit::MeshAssetSummary> {
+        let tag = match source {
+            MeshKey::Scn(tag)
+                if self.mesh_assets.contains_key(&tag)
+                    && !self.mesh_tag_shared_by_other_placement(tag, object_id) =>
+            {
+                tag
+            }
+            _ => self.allocate_private_mesh_tag(crp, bytes)?,
+        };
+        let article_count = crp.articles(bytes)?.len();
+        ensure!(
+            article_count < usize::from(u16::MAX),
+            "Track CRP has no room for another private article"
+        );
+        let materials = article
+            .records
+            .iter()
+            .map(|record| {
+                (
+                    record.slot,
+                    PrivateMaterialRecord {
+                        texture: record.texture.clone(),
+                        kind: record.kind,
+                        count: record.count,
+                        data: record.data.clone(),
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let asset = Arc::new(PrivateMeshAsset::from_surface(
+            article.mesh,
+            tag,
+            article.geometry,
+            materials,
+        )?);
+        let before_asset = self.mesh_assets.get(&tag).cloned();
+        if matches!(source, MeshKey::Scn(source_tag) if source_tag == tag) {
+            ensure!(
+                before_asset.is_some(),
+                "The active private mesh asset disappeared"
+            );
+        } else {
+            ensure!(
+                before_asset.is_none(),
+                "The allocated private tag is already active"
+            );
+        }
+        let mut candidate = self.mesh_assets.clone();
+        candidate.insert(tag, asset.clone());
+        Self::append_mesh_assets_from(&candidate, bytes)?;
+        let before = MeshBinding {
+            source,
+            asset: before_asset,
+        };
+        let after = MeshBinding {
+            source: MeshKey::Scn(tag),
+            asset: Some(asset.clone()),
+        };
+        self.commit(Edit::Mesh {
+            object_id,
+            before,
+            after,
+        });
+        Ok(mesh_edit::MeshAssetSummary {
+            tag,
+            name: asset.name().to_owned(),
+            vertices: asset.vertices(),
+            polygons: asset.polygons(),
+            primitives: asset.primitives(),
+        })
+    }
+
     /// Allocates a four-character tag in the imported-visual namespace that is
     /// unused by every article, library asset, import, private version and
     /// placement in the current document.
@@ -1145,15 +1384,67 @@ impl Document {
     }
 
     fn append_mesh_assets(&self, bytes: &[u8]) -> Result<Vec<u8>> {
-        if self.mesh_assets.is_empty() {
+        Self::append_mesh_assets_from(&self.mesh_assets, bytes)
+    }
+
+    /// Appends every active private article and the material records it needs.
+    ///
+    /// Material slots are remapped by raw record bytes, so an identical source
+    /// or previously appended record is reused and only genuinely new rows are
+    /// appended. Article primitives are rewritten with the effective slots;
+    /// source articles, source material payloads and pipeline flags are never
+    /// modified.
+    fn append_mesh_assets_from(
+        assets: &BTreeMap<u32, Arc<PrivateMeshAsset>>,
+        bytes: &[u8],
+    ) -> Result<Vec<u8>> {
+        if assets.is_empty() {
             return Ok(bytes.to_vec());
         }
-        let parts = self
-            .mesh_assets
-            .values()
-            .map(|asset| asset.parts())
-            .collect::<Result<Vec<_>>>()?;
-        crate::crp_export::append_articles(bytes, parts)
+        let source = nfs_formats::refpack::maybe_decompress(bytes)?;
+        let crp = Crp::parse(&source).context("Cannot parse the effective track geometry")?;
+        let mut materials: Vec<Vec<u8>> = crp
+            .material_entries
+            .iter()
+            .filter(|entry| entry.is_part(tags::MT))
+            .map(|entry| Ok(crp.entry_data(&source, entry)?.to_vec()))
+            .collect::<Result<_>>()?;
+        let mut new_materials = Vec::new();
+        let mut articles = Vec::with_capacity(assets.len());
+        for asset in assets.values() {
+            let mut remap = BTreeMap::new();
+            for (&slot, record) in asset.material_records() {
+                let index = if let Some(index) = materials
+                    .iter()
+                    .position(|data| data.as_slice() == record.data.as_slice())
+                {
+                    index
+                } else {
+                    let index = materials.len();
+                    ensure!(
+                        index <= usize::from(u16::MAX),
+                        "Track CRP exceeds 65,536 materials"
+                    );
+                    materials.push(record.data.clone());
+                    new_materials.push(
+                        crate::crp_export::NewPart::part(
+                            tags::MT,
+                            u16::try_from(index).context("Material slot is not addressable")?,
+                            record.count,
+                            record.data.clone(),
+                        )
+                        .with_metadata(record.kind, record.count),
+                    );
+                    index
+                };
+                remap.insert(
+                    slot,
+                    u16::try_from(index).context("Material slot is not addressable")?,
+                );
+            }
+            articles.push(asset.parts_with(&remap)?);
+        }
+        crate::crp_export::append_articles_and_materials(bytes, articles, new_materials)
     }
 
     fn prepare_object_edit(&self, id: usize, edit: ObjectEdit) -> Result<PreparedObjectEdit> {
@@ -2914,9 +3205,10 @@ impl Document {
                 .push("Stage the regenerated circuit to save its changes".to_owned());
             return report;
         }
-        // A mesh edit appends a private article and retargets one SCN record.
-        // Publish both resources together through staging instead of rewriting
-        // the source installation around still-pending geometry.
+        // A mesh or surface edit appends a private article (and may append
+        // material rows) and retargets one SCN record. Publish both resources
+        // together through staging instead of rewriting the source installation
+        // around still-pending geometry.
         if self.mesh_assets_changed() {
             report
                 .failed
@@ -3056,6 +3348,26 @@ impl Document {
         self.saved_mesh_assets = self.mesh_assets.clone();
         report.saved = paths;
         report
+    }
+}
+
+impl surface_material::SurfaceEditDocument for Document {
+    fn assign_texture(
+        &mut self,
+        object_id: usize,
+        target: SurfaceTarget,
+        texture: &str,
+    ) -> Result<surface_material::SurfaceAssignment> {
+        Document::assign_texture(self, object_id, target, texture)
+    }
+
+    fn edit_uv(
+        &mut self,
+        object_id: usize,
+        mesh_id: usize,
+        edits: &[UvEdit],
+    ) -> Result<SurfaceUvEdit> {
+        Document::edit_uv(self, object_id, mesh_id, edits)
     }
 }
 
@@ -3620,6 +3932,177 @@ pub(crate) mod tests {
         document.load_objects(objects, Some(scene.into_bytes()), geometry);
         document.set_objects_mode(true);
         document
+    }
+
+    const SURFACE_TAG: u32 = 1213419078;
+
+    fn surface_material_bytes(texture: &[u8; 4]) -> Vec<u8> {
+        let mut material = vec![0; 76];
+        material[..4].copy_from_slice(&3u32.to_le_bytes());
+        material[4..8].copy_from_slice(&4u32.to_le_bytes());
+        material[16..22].copy_from_slice(b"Opaque");
+        material[40..44].copy_from_slice(texture);
+        material[68..72].copy_from_slice(&1u32.to_le_bytes());
+        material[72..76].copy_from_slice(&1u32.to_le_bytes());
+        material
+    }
+
+    fn surface_geometry(texture: &[u8; 4]) -> Vec<u8> {
+        use crate::crp_export::{NewPart, primitive_parts, sort_parts, write_circuit};
+        use nfs_formats::crp::{Primitive, prim_type, tags};
+
+        let mut base = vec![0; 112];
+        base[..4].copy_from_slice(&0x8000_u32.to_le_bytes());
+        base[68..72].copy_from_slice(&SURFACE_TAG.to_le_bytes());
+        let primitive = Primitive {
+            lod: 0,
+            prim_type: prim_type::LIST,
+            flags: 0x0202,
+            material: 0,
+            key_hi: 0x1234,
+            sphere: [0.0; 4],
+            positions: vec![
+                [0.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 0.0, 2.0],
+                [2.0, 0.0, 2.0],
+            ],
+            normals: Vec::new(),
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            colors: vec![u32::MAX; 6],
+            vertex_indices: vec![0, 1, 2, 1, 3, 2],
+            uv_indices: vec![0, 1, 2, 2, 3, 3],
+            vt_first: 0,
+        };
+        let mut parts = vec![
+            NewPart::level(tags::BASE, base),
+            NewPart::level(tags::NAME, b"Surface fixture\0".to_vec()),
+            NewPart::part(
+                tags::TR,
+                0,
+                1,
+                crate::crp_export::floats(glam::Mat4::IDENTITY.to_cols_array()),
+            ),
+        ];
+        parts.extend(primitive_parts(&[primitive]).unwrap());
+        sort_parts(&mut parts[2..]);
+        write_circuit(
+            vec![parts],
+            vec![NewPart::part(
+                tags::MT,
+                0,
+                1,
+                surface_material_bytes(texture),
+            )],
+        )
+        .unwrap()
+    }
+
+    fn surface_scene() -> String {
+        format!(
+            "GEOM_ELEMENT 5\r\n1 2 3\r\n1 0 0 0 1 0 0 0 1\r\n0 {SURFACE_TAG} 0 0 -1 1 1 100 100 100\r\nLeft\r\n\r\nGEOM_ELEMENT 5\r\n4 5 6\r\n1 0 0 0 1 0 0 0 1\r\n0 {SURFACE_TAG} 0 0 -1 1 1 100 100 100\r\nRight\r\n"
+        )
+    }
+
+    /// Two placements sharing one textured library article plus the standard
+    /// track texture catalogue, so texture discovery and shared material rows
+    /// can be compared before and after a local surface edit.
+    fn surface_fixture(root: &Path) -> Document {
+        let mut document = document(root);
+        let scene = surface_scene();
+        let geometry = surface_geometry(b"base");
+        let mut objects = Vec::new();
+        crate::objects::read_scn(scene.as_bytes(), &mut objects).unwrap();
+        document.load_objects(objects, Some(scene.as_bytes().to_vec()), geometry.clone());
+        document.load_textures(crate::textures::test_support::catalog());
+        document.set_objects_mode(true);
+        write_track_resources(&document, &geometry, &scene);
+        document
+    }
+
+    fn library_payloads(bytes: &[u8]) -> Vec<Vec<Vec<u8>>> {
+        let crp = Crp::parse(bytes).unwrap();
+        crp.articles(bytes)
+            .unwrap()
+            .iter()
+            .map(|article| {
+                article
+                    .parts
+                    .iter()
+                    .map(|entry| {
+                        bytes[entry.data_offset()..entry.data_offset() + entry.data_len()].to_vec()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn material_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let crp = Crp::parse(bytes).unwrap();
+        crp.material_entries
+            .iter()
+            .filter(|entry| entry.is_part(tags::MT))
+            .map(|entry| crp.entry_data(bytes, entry).unwrap().to_vec())
+            .collect()
+    }
+
+    fn material_flags(bytes: &[u8]) -> Vec<(u32, u32, String, [u32; 2])> {
+        let crp = Crp::parse(bytes).unwrap();
+        crp.materials(bytes)
+            .unwrap()
+            .into_iter()
+            .map(|material| {
+                (
+                    material.flags,
+                    material.class,
+                    material.render_method,
+                    material.address,
+                )
+            })
+            .collect()
+    }
+
+    fn texture_names(document: &Document, object_id: usize) -> Vec<String> {
+        document
+            .object_textures(object_id)
+            .unwrap()
+            .into_iter()
+            .map(|texture| texture.name.to_owned())
+            .collect()
+    }
+
+    fn surface_error(error: anyhow::Error) -> crate::surface_material::SurfaceError {
+        error
+            .downcast::<crate::surface_material::SurfaceError>()
+            .unwrap()
+    }
+
+    /// Compares the drawable content of a placement before and after a private
+    /// article is appended. Appending shifts internal part indices such as
+    /// `vertex_part`, but positions, corners, materials and polygon order must
+    /// stay identical.
+    fn assert_same_surface(actual: &mesh_edit::PlacementMesh, expected: &mesh_edit::PlacementMesh) {
+        assert_eq!(actual.object_id, expected.object_id);
+        assert_eq!(actual.asset_tag, expected.asset_tag);
+        assert_eq!(actual.meshes.len(), expected.meshes.len());
+        for (actual, expected) in actual.meshes.iter().zip(&expected.meshes) {
+            assert_eq!(actual.name, expected.name);
+            assert_eq!(actual.tag, expected.tag);
+            assert_eq!(actual.materials, expected.materials);
+            assert_eq!(
+                actual
+                    .vertices
+                    .iter()
+                    .map(|vertex| { (vertex.vertex_id, vertex.position, vertex.source_index,) })
+                    .collect::<Vec<_>>(),
+                expected
+                    .vertices
+                    .iter()
+                    .map(|vertex| { (vertex.vertex_id, vertex.position, vertex.source_index,) })
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(actual.polygons, expected.polygons);
+        }
     }
 
     /// The shared mesh article plus `extra` empty article runs, so a fixture
@@ -4930,6 +5413,477 @@ pub(crate) mod tests {
         assert_eq!(redone_contents[&fsh_path], staged_contents[&fsh_path]);
         assert_eq!(tree_fingerprint(source.path()), source_hashes);
         assert_eq!(tree_contents(source.path()), source_contents);
+    }
+
+    #[test]
+    fn surface_assignment_rebinds_only_the_target_and_undo_restores_exact_bytes() {
+        let source = tempfile::tempdir().unwrap();
+        let mut document = surface_fixture(source.path());
+        let scene_before = document.scene_bytes().unwrap();
+        let geometry_before = document.gameplay_geometry_bytes().unwrap();
+        let fsh_before = document.texture_bytes(false).unwrap();
+        let articles_before = library_payloads(&geometry_before);
+        let materials_before = material_payloads(&geometry_before);
+        let flags_before = material_flags(&geometry_before);
+        let target_before = document.inspect_mesh(0).unwrap();
+        let sibling_before = document.inspect_mesh(1).unwrap();
+        let target_textures_before = texture_names(&document, 0);
+        let sibling_textures_before = texture_names(&document, 1);
+        let preview_before = document.texture_preview("othr").unwrap().rgba.to_vec();
+        assert_eq!(target_textures_before, ["base", "othr"]);
+        assert_eq!(sibling_textures_before, target_textures_before);
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.revision(), 0);
+
+        let assignment = document
+            .assign_texture(0, SurfaceTarget::Placement, "othr")
+            .unwrap();
+        assert!(assignment.changed);
+        assert_eq!(assignment.changed_faces, 2);
+        assert_eq!(assignment.texture.name, "othr");
+        assert_eq!(assignment.material_copies.len(), 1);
+        let tag = assignment.asset.as_ref().unwrap().tag;
+        assert_ne!(tag, SURFACE_TAG);
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        assert_eq!(
+            document.object(1).unwrap().source,
+            MeshKey::Scn(SURFACE_TAG)
+        );
+        assert_eq!(document.revision(), 1);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert!(document.has_unsaved_changes());
+
+        let scene_after = document.scene_bytes().unwrap();
+        let geometry_after = document.gameplay_geometry_bytes().unwrap();
+        assert_eq!(document.texture_bytes(false).unwrap(), fsh_before);
+        assert!(document.replacements().is_empty());
+        assert_eq!(
+            document.texture_preview("othr").unwrap().rgba,
+            preview_before
+        );
+
+        // The shared source article and its material row stay byte-identical;
+        // only the target's private article and one copied material row grow
+        // the effective geometry.
+        let articles_after = library_payloads(&geometry_after);
+        assert_eq!(articles_after.len(), articles_before.len() + 1);
+        assert_eq!(
+            &articles_after[..articles_before.len()],
+            &articles_before[..]
+        );
+        let materials_after = material_payloads(&geometry_after);
+        assert_eq!(materials_after.len(), materials_before.len() + 1);
+        assert_eq!(
+            &materials_after[..materials_before.len()],
+            &materials_before[..]
+        );
+        let copied = &materials_after[materials_before.len()];
+        assert_eq!(&copied[..40], &materials_before[0][..40]);
+        assert_eq!(&copied[40..44], b"othr");
+        assert_eq!(&copied[44..], &materials_before[0][44..]);
+        let flags_after = material_flags(&geometry_after);
+        assert_eq!(
+            &flags_after[..flags_before.len()],
+            &flags_before[..],
+            "source material flags must not change"
+        );
+        assert_eq!(flags_after[flags_before.len()], flags_before[0]);
+
+        // A sibling placement keeps its source tag, article bytes and texture
+        // discovery. The target reads its new binding from the private asset.
+        let sibling_after = document.inspect_mesh(1).unwrap();
+        assert_same_surface(&sibling_after, &sibling_before);
+        assert_eq!(texture_names(&document, 1), sibling_textures_before);
+        let target_after = document.inspect_mesh(0).unwrap();
+        assert_eq!(target_after.asset_tag, tag);
+        assert!(
+            target_after.meshes[0]
+                .materials
+                .values()
+                .all(|name| name.as_deref() == Some("othr"))
+        );
+        assert_eq!(
+            target_after.meshes[0]
+                .polygons
+                .iter()
+                .map(|polygon| polygon.uvs)
+                .collect::<Vec<_>>(),
+            target_before.meshes[0]
+                .polygons
+                .iter()
+                .map(|polygon| polygon.uvs)
+                .collect::<Vec<_>>(),
+            "a texture assignment must preserve every corner UV"
+        );
+        assert_eq!(texture_names(&document, 0), ["othr"]);
+        assert!(!document.gameplay.changed());
+        assert!(!document.has_edge_changes());
+
+        // A surface edit changes a resource pair and must be published through
+        // Stage, so in-place Save rejects without touching the document.
+        let report = document.save_changes();
+        assert!(report.saved.is_empty());
+        assert!(
+            report
+                .failed
+                .iter()
+                .any(|message| message.contains("Stage track")),
+            "{:?}",
+            report.failed
+        );
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), geometry_after);
+
+        document.undo();
+        assert_eq!(document.revision(), 2);
+        assert_eq!(document.history_lengths(), (0, 1));
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(
+            document.object(0).unwrap().source,
+            MeshKey::Scn(SURFACE_TAG)
+        );
+        assert_eq!(document.scene_bytes().unwrap(), scene_before);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), geometry_before);
+        assert_eq!(document.texture_bytes(false).unwrap(), fsh_before);
+        assert_same_surface(&document.inspect_mesh(0).unwrap(), &target_before);
+        assert_eq!(texture_names(&document, 0), target_textures_before);
+        assert!(document.mesh_assets.is_empty());
+
+        document.redo();
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        assert_eq!(document.scene_bytes().unwrap(), scene_after);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), geometry_after);
+        assert_eq!(texture_names(&document, 0), ["othr"]);
+        assert_same_surface(&sibling_after, &document.inspect_mesh(1).unwrap());
+    }
+
+    #[test]
+    fn polygon_assignment_changes_one_face_and_reuses_existing_material_records() {
+        let source = tempfile::tempdir().unwrap();
+        let mut document = surface_fixture(source.path());
+        let geometry_before = document.gameplay_geometry_bytes().unwrap();
+        let materials_before = material_payloads(&geometry_before);
+        let sibling_before = document.inspect_mesh(1).unwrap();
+
+        let assignment = document
+            .assign_texture(
+                0,
+                SurfaceTarget::Polygon {
+                    mesh_id: 0,
+                    polygon_id: 0,
+                },
+                "othr",
+            )
+            .unwrap();
+        assert!(assignment.changed);
+        assert_eq!(assignment.changed_faces, 1);
+        let first_tag = assignment.asset.as_ref().unwrap().tag;
+        let mesh = &document.inspect_mesh(0).unwrap().meshes[0];
+        assert_eq!(mesh.polygons.len(), 2);
+        assert_eq!(
+            mesh.materials
+                .get(&mesh.polygons[0].material)
+                .and_then(Option::as_deref),
+            Some("othr")
+        );
+        assert_eq!(
+            mesh.materials
+                .get(&mesh.polygons[1].material)
+                .and_then(Option::as_deref),
+            Some("base")
+        );
+        assert_eq!(texture_names(&document, 0), ["base", "othr"]);
+        assert_same_surface(&document.inspect_mesh(1).unwrap(), &sibling_before);
+
+        // A second placement requesting the same texture reuses the record
+        // appended by the first assignment instead of duplicating it.
+        let second = document
+            .assign_texture(1, SurfaceTarget::Placement, "othr")
+            .unwrap();
+        let second_tag = second.asset.as_ref().unwrap().tag;
+        assert_ne!(second_tag, first_tag);
+        let geometry_after = document.gameplay_geometry_bytes().unwrap();
+        assert_eq!(
+            material_payloads(&geometry_after).len(),
+            materials_before.len() + 1
+        );
+        assert_eq!(
+            &material_payloads(&geometry_after)[..materials_before.len()],
+            &materials_before[..]
+        );
+        assert_eq!(texture_names(&document, 1), ["othr"]);
+        assert_eq!(document.history_lengths(), (2, 0));
+    }
+
+    #[test]
+    fn uv_edit_preserves_materials_pixels_and_gameplay_flags() {
+        let source = tempfile::tempdir().unwrap();
+        let mut document = surface_fixture(source.path());
+        let scene_before = document.scene_bytes().unwrap();
+        let geometry_before = document.gameplay_geometry_bytes().unwrap();
+        let fsh_before = document.texture_bytes(false).unwrap();
+        let materials_before = material_payloads(&geometry_before);
+        let flags_before = material_flags(&geometry_before);
+        let target_before = document.inspect_mesh(0).unwrap();
+        let sibling_before = document.inspect_mesh(1).unwrap();
+        let textures_before = texture_names(&document, 0);
+
+        let edit = UvEdit {
+            polygon_id: 1,
+            corner: 1,
+            uv: [1.5, 0.25],
+        };
+        let result = document.edit_uv(0, 0, &[edit]).unwrap();
+        assert!(result.changed);
+        assert_eq!(result.changed_corners, 1);
+        let tag = result.asset.as_ref().unwrap().tag;
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        assert_eq!(document.revision(), 1);
+        assert_eq!(document.history_lengths(), (1, 0));
+        assert!(document.has_unsaved_changes());
+
+        let geometry_after = document.gameplay_geometry_bytes().unwrap();
+        let target_after = document.inspect_mesh(0).unwrap();
+        assert_eq!(
+            target_after.meshes[0].polygons[1].uvs.unwrap()[1],
+            [1.5, 0.25]
+        );
+        assert_eq!(
+            target_after.meshes[0].polygons[1].uvs.unwrap()[0],
+            target_before.meshes[0].polygons[1].uvs.unwrap()[0]
+        );
+        assert_eq!(
+            target_after.meshes[0].polygons[1].uvs.unwrap()[2],
+            target_before.meshes[0].polygons[1].uvs.unwrap()[2]
+        );
+        assert_eq!(
+            target_after.meshes[0].polygons[0].uvs,
+            target_before.meshes[0].polygons[0].uvs
+        );
+        assert_same_surface(&document.inspect_mesh(1).unwrap(), &sibling_before);
+        assert_eq!(material_payloads(&geometry_after), materials_before);
+        assert_eq!(material_flags(&geometry_after), flags_before);
+        assert_eq!(document.texture_bytes(false).unwrap(), fsh_before);
+        assert_eq!(texture_names(&document, 0), ["base"]);
+        assert!(!document.gameplay.changed());
+        assert!(!document.has_edge_changes());
+
+        document.undo();
+        assert_eq!(document.scene_bytes().unwrap(), scene_before);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), geometry_before);
+        assert_eq!(document.texture_bytes(false).unwrap(), fsh_before);
+        assert_same_surface(&document.inspect_mesh(0).unwrap(), &target_before);
+        assert_eq!(texture_names(&document, 0), textures_before);
+        assert!(!document.has_unsaved_changes());
+
+        document.redo();
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), geometry_after);
+        assert_same_surface(&document.inspect_mesh(0).unwrap(), &target_after);
+    }
+
+    #[test]
+    fn no_op_and_rejected_surface_edits_leave_state_and_history_untouched() {
+        use crate::textures::test_support::encode_png;
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = surface_fixture(source.path());
+        let geometry_before = document.gameplay_geometry_bytes().unwrap();
+        let scene_before = document.scene_bytes().unwrap();
+        let fsh_before = document.texture_bytes(false).unwrap();
+        let current = document.inspect_mesh(0).unwrap().meshes[0].polygons[0]
+            .uvs
+            .unwrap()[0];
+
+        let no_op = document
+            .assign_texture(0, SurfaceTarget::Placement, "base")
+            .unwrap();
+        assert!(!no_op.changed);
+        assert_eq!(no_op.changed_faces, 0);
+        assert!(no_op.asset.is_none());
+        let no_op_uv = document
+            .edit_uv(
+                0,
+                0,
+                &[UvEdit {
+                    polygon_id: 0,
+                    corner: 0,
+                    uv: current,
+                }],
+            )
+            .unwrap();
+        assert!(!no_op_uv.changed);
+        assert!(no_op_uv.asset.is_none());
+        assert_eq!(document.revision(), 0);
+        assert_eq!(document.history_lengths(), (0, 0));
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), geometry_before);
+        assert_eq!(document.scene_bytes().unwrap(), scene_before);
+        assert!(document.mesh_assets.is_empty());
+
+        let unknown = surface_error(
+            document
+                .assign_texture(0, SurfaceTarget::Placement, "zzzz")
+                .unwrap_err(),
+        );
+        assert_eq!(unknown.code, "unknown_texture");
+        let stale = surface_error(
+            document
+                .assign_texture(
+                    0,
+                    SurfaceTarget::Polygon {
+                        mesh_id: 7,
+                        polygon_id: 0,
+                    },
+                    "othr",
+                )
+                .unwrap_err(),
+        );
+        assert_eq!(stale.code, "invalid_reference");
+        assert_eq!(stale.mesh_id, Some(7));
+        assert_eq!(document.revision(), 0);
+        assert_eq!(document.history_lengths(), (0, 0));
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), geometry_before);
+
+        // Pending pixel replacements raise the alpha capability of a texture;
+        // an opaque material then rejects the assignment without side effects.
+        document
+            .replace_texture("othr", &encode_png(2, 2, [255, 0, 0, 64]))
+            .unwrap();
+        let revision = document.revision();
+        let history = document.history_lengths();
+        let scene = document.scene_bytes().unwrap();
+        let geometry = document.gameplay_geometry_bytes().unwrap();
+        let fsh = document.texture_bytes(false).unwrap();
+        let alpha = surface_error(
+            document
+                .assign_texture(0, SurfaceTarget::Placement, "othr")
+                .unwrap_err(),
+        );
+        assert_eq!(alpha.code, "incompatible_texture");
+        assert_eq!(alpha.reason, Some("alpha"));
+        assert_eq!(alpha.texture.as_deref(), Some("othr"));
+        assert_eq!(document.revision(), revision);
+        assert_eq!(document.history_lengths(), history);
+        assert_eq!(document.scene_bytes().unwrap(), scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), geometry);
+        assert_eq!(document.texture_bytes(false).unwrap(), fsh);
+        assert!(document.mesh_assets.is_empty());
+        document.undo();
+        assert!(!document.has_unsaved_changes());
+        assert_eq!(document.texture_bytes(false).unwrap(), fsh_before);
+    }
+
+    #[test]
+    fn surface_edit_reuses_a_mesh_private_tag_and_undo_restores_the_mesh_version() {
+        use crate::mesh_edit::{MeshOperation, MeshVertexMove};
+
+        let source = tempfile::tempdir().unwrap();
+        let mut document = surface_fixture(source.path());
+        let geometry_before = document.gameplay_geometry_bytes().unwrap();
+        let mesh_edit = document
+            .edit_mesh(
+                0,
+                0,
+                &[MeshOperation::MoveVertex(MeshVertexMove {
+                    vertex_id: 1,
+                    position: [3.0, 0.0, 0.0],
+                })],
+            )
+            .unwrap();
+        let tag = mesh_edit.asset.as_ref().unwrap().tag;
+        let mesh_scene = document.scene_bytes().unwrap();
+        let mesh_geometry = document.gameplay_geometry_bytes().unwrap();
+
+        let assignment = document
+            .assign_texture(
+                0,
+                SurfaceTarget::Polygon {
+                    mesh_id: 0,
+                    polygon_id: 0,
+                },
+                "othr",
+            )
+            .unwrap();
+        assert_eq!(assignment.asset.as_ref().unwrap().tag, tag);
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        assert_eq!(document.history_lengths(), (2, 0));
+        let surface_geometry = document.gameplay_geometry_bytes().unwrap();
+        assert_ne!(surface_geometry, mesh_geometry);
+        assert_eq!(
+            document.mesh_assets[&tag].material_records().len(),
+            2,
+            "the surface version keeps the reused source record and its copy"
+        );
+
+        document.undo();
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        assert_eq!(document.scene_bytes().unwrap(), mesh_scene);
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), mesh_geometry);
+        assert_eq!(
+            document.inspect_mesh(0).unwrap().meshes[0].vertices[1].position,
+            Vec3::new(3.0, 0.0, 0.0)
+        );
+
+        document.undo();
+        assert_eq!(
+            document.object(0).unwrap().source,
+            MeshKey::Scn(SURFACE_TAG)
+        );
+        assert_eq!(document.gameplay_geometry_bytes().unwrap(), geometry_before);
+        assert!(document.mesh_assets.is_empty());
+    }
+
+    #[test]
+    fn surface_edits_compose_with_the_existing_stage_gates() {
+        let source = tempfile::tempdir().unwrap();
+        let mut document = surface_fixture(source.path());
+        let files_before = tree_contents(source.path());
+
+        let first = document
+            .assign_texture(0, SurfaceTarget::Placement, "othr")
+            .unwrap();
+        let tag = first.asset.as_ref().unwrap().tag;
+        let scaled = document.scale_object(0, [2.0, 2.0, 2.0]).unwrap();
+        assert!(scaled.changed);
+        assert!(document.has_pending_staged_object_edits());
+        let report = document.save_changes();
+        assert!(report.saved.is_empty());
+        assert!(
+            report
+                .failed
+                .iter()
+                .any(|message| message.contains("Stage track")),
+            "{:?}",
+            report.failed
+        );
+
+        // Undoing the object gate still leaves the surface change pending.
+        document.undo();
+        assert!(!document.has_pending_staged_object_edits());
+        assert!(document.has_unsaved_changes());
+        assert!(
+            document
+                .save_changes()
+                .failed
+                .iter()
+                .any(|message| message.contains("Stage track"))
+        );
+
+        // Once the surface version is undone, the document is clean and Save
+        // has nothing to publish.
+        document.undo();
+        assert_eq!(
+            document.object(0).unwrap().source,
+            MeshKey::Scn(SURFACE_TAG)
+        );
+        assert!(!document.has_unsaved_changes());
+        let report = document.save_changes();
+        assert!(report.saved.is_empty() && report.failed.is_empty());
+        document.redo();
+        assert_eq!(document.object(0).unwrap().source, MeshKey::Scn(tag));
+        assert!(document.has_unsaved_changes());
+        assert_eq!(tree_contents(source.path()), files_before);
     }
 
     #[test]

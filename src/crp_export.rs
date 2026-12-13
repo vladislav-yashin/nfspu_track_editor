@@ -1316,7 +1316,22 @@ pub(crate) fn private_article_parts(
 }
 
 pub(crate) fn append_articles(original: &[u8], articles: Vec<Vec<NewPart>>) -> Result<Vec<u8>> {
-    if articles.is_empty() {
+    append_articles_and_materials(original, articles, Vec::new())
+}
+
+/// Appends private library articles and the material records they reference.
+///
+/// Existing article and material payloads are copied unchanged; only the entry
+/// tables and following data move. New material slots continue the current
+/// table, so a shared source record is never rewritten. Both budgets are
+/// checked before the output is assembled, and every appended article and
+/// material is decoded again before the result is returned.
+pub(crate) fn append_articles_and_materials(
+    original: &[u8],
+    articles: Vec<Vec<NewPart>>,
+    materials: Vec<NewPart>,
+) -> Result<Vec<u8>> {
+    if articles.is_empty() && materials.is_empty() {
         return Ok(original.to_vec());
     }
     let source = maybe_decompress(original)?;
@@ -1326,10 +1341,26 @@ pub(crate) fn append_articles(original: &[u8], articles: Vec<Vec<NewPart>>) -> R
         existing.len() + articles.len() <= usize::from(u16::MAX),
         "Track CRP exceeds 65,535 articles"
     );
+    let material_count = crp
+        .material_entries
+        .iter()
+        .filter(|entry| entry.is_part(tags::MT))
+        .count();
+    ensure!(
+        material_count + materials.len() <= usize::from(u16::MAX) + 1,
+        "Track CRP exceeds 65,536 materials"
+    );
     let level_growth = articles.len() * 16;
+    let material_growth = materials.len() * 16;
     let part_growth = articles.iter().map(Vec::len).sum::<usize>() * 16;
-    let (mut output, _, table_end) =
-        grow_tables(&source, &crp, &existing, level_growth, 0, part_growth)?;
+    let (mut output, materials_end, table_end) = grow_tables(
+        &source,
+        &crp,
+        &existing,
+        level_growth,
+        material_growth,
+        part_growth,
+    )?;
     let count = crp
         .header_a
         .checked_add(
@@ -1339,7 +1370,15 @@ pub(crate) fn append_articles(original: &[u8], articles: Vec<Vec<NewPart>>) -> R
         )
         .context("Too many CRP articles")?;
     write_u32(&mut output, 4, count);
-    let mut run = table_end + level_growth;
+    let material_header = crp
+        .header_b
+        .checked_add(u32::try_from(materials.len())?)
+        .context("Too many CRP materials")?;
+    write_u32(&mut output, 8, material_header);
+    for (index, material) in materials.into_iter().enumerate() {
+        material.write(&mut output, materials_end + level_growth + index * 16)?;
+    }
+    let mut run = table_end + level_growth + material_growth;
     for (index, parts) in articles.into_iter().enumerate() {
         let offset = 16 + crp.level.len() * 16 + index * 16;
         output[offset..offset + 4].copy_from_slice(b"itrA");
@@ -1360,6 +1399,11 @@ pub(crate) fn append_articles(original: &[u8], articles: Vec<Vec<NewPart>>) -> R
     ensure!(
         staged_articles.len() == existing.len() + level_growth / 16,
         "Appended CRP articles did not round-trip"
+    );
+    let staged_materials = staged.materials(&output)?;
+    ensure!(
+        staged_materials.len() == material_count + material_growth / 16,
+        "Appended CRP materials did not round-trip"
     );
     for article in &staged_articles[existing.len()..] {
         let geometry = staged.article_geometry(&output, article)?;
