@@ -820,6 +820,26 @@ fn import_material_templates(
     if modes.contains(&AlphaMode::Opaque) {
         templates.insert(AlphaMode::Opaque, opaque_material_index(materials)?);
     }
+    if modes.contains(&AlphaMode::Blend) {
+        let methods = crp.render_methods(source)?;
+        let bindings = StreamBindings::resolve(crp, source)?;
+        // Do not guess from texture opacity, method name or the MASK template.
+        // A regular, culled, straight-alpha pass is required: GLB double-sided
+        // faces are already paired in geometry. Reject a biased/additive,
+        // non-culling or multi-pass fallback rather than doubling opacity.
+        let index = materials
+            .iter()
+            .enumerate()
+            .filter(|(_, material)| {
+                material.texture.iter().all(u8::is_ascii_graphic)
+                    && crate::import::crp_alpha_mode(&methods,material) == AlphaMode::Blend
+                    && bindings.slots(&material.render_method).is_ok()
+            })
+            .min_by_key(|(_, m)| m.render_method != "FullAmbient")
+            .map(|(index, _)| index)
+            .context("Track has no compatible single-pass straight-alpha BLEND material with proven streams")?;
+        templates.insert(AlphaMode::Blend, index);
+    }
     if modes.contains(&AlphaMode::Mask) {
         let methods = crp.render_methods(source)?;
         // The track renderer enables alpha testing for these texture passes.
@@ -1982,6 +2002,10 @@ mod tests {
 
     /// A `MASK` GLB asset with positions, UVs, normals and vertex colours.
     fn masked_asset() -> std::sync::Arc<crate::object_import::Asset> {
+        alpha_asset("MASK")
+    }
+
+    fn alpha_asset(mode: &str) -> std::sync::Arc<crate::object_import::Asset> {
         use crate::object_import::{
             Bindings, Prepared,
             tests::{fixture, with_texture},
@@ -1990,7 +2014,7 @@ mod tests {
 
         let bytes = fixture(|document, bin| {
             with_texture(document, bin, 3, [10, 20, 30, 255]);
-            document["materials"][0]["alphaMode"] = serde_json::json!("MASK");
+            document["materials"][0]["alphaMode"] = serde_json::json!(mode);
             let start = bin.len();
             for _ in 0..3 {
                 bin.extend([0.0f32, 1.0, 0.0].into_iter().flat_map(f32::to_le_bytes));
@@ -2067,6 +2091,56 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert!(runs[0].1.iter().all(|draw| draw.colors.is_empty()));
         assert!(runs[0].0.iter().all(|part| part.tag[2..] != *b"fd"));
+    }
+
+    #[test]
+    fn first_blend_uses_declared_slots_and_rejects_nonstandard_passes() {
+        let keys = &fixtures::FULL_AMBIENT_KEYS;
+        let mut method = cutout_method("FullAmbient", keys, 0);
+        // One active STATE and one texture op, not merely a method with a familiar name.
+        for i in 1..keys.len() {
+            fixtures::write_u32(
+                &mut method.data,
+                44 + i * 16 + 4,
+                if i == 1 { 4 } else { 3 },
+            );
+        }
+        let source = |method| {
+            fixtures::circuit(
+                vec![fixtures::method("Opaque", &fixtures::OPAQUE_OPS), method],
+                vec![
+                    fixtures::material(0, "Opaque", 0),
+                    fixtures::textured_material(1, "FullAmbient", 0, b"cutx"),
+                ],
+                vec![vec![fixtures::native_primitive(
+                    0,
+                    &fixtures::OPAQUE_STREAMS,
+                )]],
+            )
+        };
+        let asset = alpha_asset("BLEND");
+        let output = append_assets(&source(method.clone()), std::slice::from_ref(&asset)).unwrap();
+        let (crp, _, materials, geometry) = staged_asset(&output, 1);
+        SourceBindings::resolve(&crp, &output).unwrap();
+        assert!(!geometry.primitives.is_empty());
+        for primitive in geometry.primitives {
+            assert_eq!(
+                materials[usize::from(primitive.material)].render_method,
+                "FullAmbient"
+            );
+            assert!(!primitive.positions.is_empty() && !primitive.uvs.is_empty());
+            assert!(primitive.colors.is_empty());
+        }
+        let mut untextured = method.clone();
+        fixtures::write_u32(&mut untextured.data, 44 + 16 + 4, 3);
+        fixtures::write_u32(&mut method.data, 44 + keys.len() * 32 + 8, 1);
+        for bad in [method, untextured] {
+            let err = append_assets(&source(bad), std::slice::from_ref(&asset)).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("straight-alpha BLEND"),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]

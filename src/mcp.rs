@@ -12800,7 +12800,7 @@ mod tests {
             rejected["message"]
                 .as_str()
                 .unwrap()
-                .contains("Alpha-blend (BLEND) materials are unsupported")
+                .contains("straight-alpha BLEND material")
         );
         fs::write(&path, crate::object_import::tests::mip_fixture(7, true)).unwrap();
         let mut bad = request.clone();
@@ -13253,7 +13253,7 @@ mod tests {
         let reopened = Installation::discover(staged).unwrap().load(&id).unwrap();
         assert!(!reopened.geometry.world.is_empty());
         assert!(
-            matches!(reopened.materials[index], SurfaceMaterial::Textured(surface) if surface.blend && surface.address == [0, 1])
+            matches!(reopened.materials[index], SurfaceMaterial::Textured(surface) if surface.alpha_mode != crate::object_import::AlphaMode::Opaque && surface.address == [0, 1])
         );
         assert!(
             reopened
@@ -14262,9 +14262,34 @@ mod tests {
         };
         let current = tool(2, "get_editor_context", json!({}));
         let mut revision = current["revision"].as_u64().unwrap();
+        let mut has_blend = false;
         for (i, path) in
             std::env::split_paths(&std::env::var_os("TRACK_EDITOR_TEST_GLBS").unwrap()).enumerate()
         {
+            let inspection = tool(
+                50000 + i as u32,
+                "inspect_object_import_path",
+                json!({"document_id":current["document_id"],"expected_revision":revision,"glb_path":path}),
+            );
+            assert_eq!(inspection["revision"], revision);
+            let materials = inspection["materials"].as_array().unwrap();
+            let blended = materials
+                .iter()
+                .filter(|m| m["alpha_mode"] == "BLEND")
+                .count();
+            println!(
+                "Inspected {} materials, {blended} BLEND, revision {revision}",
+                materials.len()
+            );
+            let warns = |value: &serde_json::Value| {
+                value["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| d["code"] == "track_alpha_blend")
+            };
+            assert_eq!(warns(&inspection), blended != 0);
+            has_blend |= blended != 0;
             let imported = tool(
                 3 + i as u32,
                 "import_object_path",
@@ -14275,6 +14300,7 @@ mod tests {
             );
             revision += 1;
             assert_eq!(imported["revision"], revision, "{imported}");
+            assert_eq!(warns(&imported), blended != 0);
             let groups = imported["asset_tags"].as_array().unwrap().len();
             println!(
                 "Imported {revision}, groups {groups}, mip bytes {}, windows {}",
@@ -14322,6 +14348,15 @@ mod tests {
             }),
         );
         assert_eq!(result["code"], "exported", "{result}");
+        assert_eq!(result["validation"]["publishable"], true);
+        assert_eq!(
+            result["validation"]["codes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("track_alpha_blend")),
+            has_blend
+        );
+        println!("Validation: {}", result["validation"]);
         let archive = PathBuf::from(result["archive"].as_str().unwrap());
         assert!(fs::metadata(&archive).unwrap().len() > 0);
         println!("Staged {}", archive.display());

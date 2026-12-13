@@ -70,7 +70,10 @@ pub struct Material {
 pub enum AlphaMode {
     Opaque,
     Mask,
+    Blend,
 }
+
+pub const BLEND_WARNING: &str = "BLEND uses straight source alpha. Track rendering can discard low alpha (<=10/255), write depth and change draw order. Check overlapping surfaces in the target renderer; package validation does not certify visual parity.";
 
 #[derive(Debug)]
 struct EmbeddedImage<'a> {
@@ -374,6 +377,29 @@ fn decode_model(bytes: &[u8], input: Input, check: &dyn Fn() -> Result<()>) -> R
             );
             corner_count += index_count;
             let reader = primitive.reader(|_| Some(blob));
+            // The straight-alpha target may have no DF channel. A texture cannot
+            // represent a varying vertex alpha, so never flatten it silently.
+            if model.materials[&slot].alpha_mode == AlphaMode::Blend
+                && let Some(colors) = primitive.get(&Semantic::Colors(0))
+                && colors.dimensions() == Dimensions::Vec4
+            {
+                check_accessor(
+                    &colors,
+                    Dimensions::Vec4,
+                    &[DataType::U8, DataType::U16, DataType::F32],
+                    true,
+                    blob,
+                )?;
+                ensure!(
+                    colors.count() == count
+                        && reader
+                            .read_colors(0)
+                            .context("Invalid COLOR_0 data")?
+                            .into_rgba_f32()
+                            .all(|color| color[3] == 1.0),
+                    "Material {slot}: BLEND with per-vertex alpha cannot be represented by the track profile"
+                );
+            }
             let positions = reader.read_positions().context("Invalid POSITION data")?;
             let mut normals = reader.read_normals();
             let mut uvs = reader.read_tex_coords(0).map(|uv| uv.into_f32());
@@ -439,6 +465,16 @@ fn decode_model(bytes: &[u8], input: Input, check: &dyn Fn() -> Result<()>) -> R
         model.diagnostics.push(Diagnostic {
             code: "omitted_vertex_colors",
             message: "glTF vertex colors were omitted".into(),
+        });
+    }
+    if model
+        .materials
+        .values()
+        .any(|m| m.alpha_mode == AlphaMode::Blend)
+    {
+        model.diagnostics.push(Diagnostic {
+            code: "track_alpha_blend",
+            message: BLEND_WARNING.into(),
         });
     }
     Prepared::from_model(model, images, mip_limit, check)
@@ -525,9 +561,7 @@ fn convert_material(material: &gltf::Material<'_>, slot: usize) -> Result<Materi
     let alpha_mode = match material.alpha_mode() {
         gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
         gltf::material::AlphaMode::Mask => AlphaMode::Mask,
-        gltf::material::AlphaMode::Blend => {
-            anyhow::bail!("Alpha-blend (BLEND) materials are unsupported (material {slot})")
-        }
+        gltf::material::AlphaMode::Blend => AlphaMode::Blend,
     };
     let pbr = material.pbr_metallic_roughness();
     let [r, g, b, alpha_factor] = pbr.base_color_factor();
@@ -1059,13 +1093,103 @@ pub mod tests {
         });
         let prepared = Prepared::new(&bytes).unwrap();
         assert_eq!(prepared.model.materials[&1].alpha_mode, AlphaMode::Mask);
-        assert_eq!(&prepared.images[&0].mips[0][..4], [10, 20, 30, 0]);
-        assert_eq!(prepared.images[&0].mips[0][7], 255);
-        assert_eq!(prepared.images[&0].mips[1][3], 128);
+        let pixels = &prepared.images[&TextureUse::Embedded(0)];
+        assert_eq!(&pixels.mips[0][..4], [10, 20, 30, 0]);
+        assert_eq!(pixels.mips[0][7], 255);
+        assert_eq!(pixels.mips[1][3], 128);
         let blend = fixture(|document, _| document["materials"][0]["alphaMode"] = json!("BLEND"));
+        let prepared = Arc::new(Prepared::new(&blend).unwrap());
+        assert_eq!(prepared.model.materials[&1].alpha_mode, AlphaMode::Blend);
         assert!(
-            format!("{:#}", Prepared::new(&blend).unwrap_err())
-                .contains("Alpha-blend (BLEND) materials are unsupported")
+            prepared
+                .model
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "track_alpha_blend")
+        );
+        let asset = prepared
+            .assign(*b"tint", &Bindings::new(), &mut Default::default())
+            .unwrap();
+        assert_eq!(
+            asset.textures.values().next().unwrap().mips[0],
+            [124, 149, 170, 255]
+        );
+        assert_eq!(asset.materials[&1].color, u32::MAX);
+    }
+
+    #[test]
+    fn rejects_blend_with_unrepresentable_vertex_opacity() {
+        let bytes = fixture(|doc, bin| {
+            doc["materials"][0]["alphaMode"] = json!("BLEND");
+            let offset = bin.len();
+            bin.extend(
+                [1.0f32, 1.0, 1.0, 0.5]
+                    .repeat(3)
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes),
+            );
+            doc["buffers"][0]["byteLength"] = json!(bin.len());
+            doc["bufferViews"].as_array_mut().unwrap().push(json!({
+                "buffer":0, "byteOffset":offset, "byteLength":48}));
+            doc["accessors"].as_array_mut().unwrap().push(json!({
+                "bufferView":1,"componentType":5126,"count":3,"type":"VEC4"}));
+            doc["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"] = json!(1);
+        });
+        let error = Prepared::new(&bytes).unwrap_err();
+        assert!(format!("{error:#}").contains("per-vertex alpha"));
+    }
+
+    #[test]
+    fn one_shared_image_keeps_opaque_mask_and_straight_alpha_distinct() {
+        let bytes = fixture(|doc, bin| {
+            with_texture(doc, bin, 3, [100, 50, 12, 100]);
+            let primitive = doc["meshes"][0]["primitives"][0].clone();
+            let modes = ["OPAQUE", "MASK", "BLEND", "BLEND"];
+            doc["materials"] = json!(
+                modes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, mode)| json!({
+                        "alphaMode":mode, "pbrMetallicRoughness":{
+                            "baseColorTexture":{"index":0},
+                            "baseColorFactor":[1,1,1,if i==3 {0.5} else {1.0}]}
+                    }))
+                    .collect::<Vec<_>>()
+            );
+            doc["meshes"][0]["primitives"] = json!(
+                (0..modes.len())
+                    .map(|i| {
+                        let mut p = primitive.clone();
+                        p["material"] = json!(i);
+                        p
+                    })
+                    .collect::<Vec<_>>()
+            );
+        });
+        let prepared = Arc::new(Prepared::new(&bytes).unwrap());
+        let asset = prepared
+            .assign(*b"test", &Bindings::new(), &mut Default::default())
+            .unwrap();
+        assert_eq!(asset.textures.len(), 3);
+        assert_eq!(asset.materials[&2].texture, asset.materials[&3].texture);
+        let pixels = |i| &asset.textures[&asset.materials[&i].texture].mips;
+        assert_eq!(&pixels(1)[0][..4], &[100, 50, 12, 255]);
+        assert_eq!(&pixels(2)[0][..4], &[100, 50, 12, 100]);
+        assert_eq!(&pixels(3)[0][..4], &[100, 50, 12, 100]);
+        assert_eq!(&pixels(4)[0][..4], &[100, 50, 12, 50]);
+        assert_eq!(pixels(4)[0][7], 128);
+        assert_eq!(pixels(4)[1][3], 89);
+        assert_eq!(asset.materials[&4].color, u32::MAX);
+        assert_eq!(asset.materials[&2].alpha_mode, AlphaMode::Mask);
+        assert_eq!(asset.materials[&3].alpha_mode, AlphaMode::Blend);
+        assert!(
+            prepared
+                .assign(
+                    *b"test",
+                    &Bindings::from([(4, "some".into())]),
+                    &mut Default::default()
+                )
+                .is_err()
         );
     }
 
@@ -1339,7 +1463,62 @@ impl Default for SplitOptions {
 enum TextureUse {
     BaseColor,
     Embedded(usize),
+    Opaque(usize),
+    Modulated(Option<usize>, [u32; 4]),
     Track(String),
+}
+
+impl Material {
+    // FullAmbient has no diffuse stream. Bake BLEND's glTF factor into the
+    // image, including a one-pixel image for untextured materials. The key
+    // distinguishes incompatible uses of the same source across split groups.
+    pub fn requires_baked_factor(&self) -> bool {
+        self.alpha_mode == AlphaMode::Blend
+            && (self.base_color != [1.0; 3] || self.alpha_factor != 1.0)
+    }
+
+    fn local_texture(&self) -> TextureUse {
+        if self.requires_baked_factor() {
+            let [r, g, b] = self.base_color;
+            return TextureUse::Modulated(
+                self.image,
+                [r, g, b, self.alpha_factor].map(f32::to_bits),
+            );
+        }
+        match (self.image, self.alpha_mode) {
+            (Some(i), AlphaMode::Opaque) => TextureUse::Opaque(i),
+            (Some(i), _) => TextureUse::Embedded(i),
+            (None, _) => TextureUse::BaseColor,
+        }
+    }
+}
+
+fn srgb_byte(linear: f32) -> u8 {
+    let srgb = if linear <= 0.0031308 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    (srgb * 255.0).round() as u8
+}
+
+fn apply_factor(rgba: &mut [u8], factor: [u32; 4]) {
+    let factor = factor.map(f32::from_bits);
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        for (byte, scale) in pixel[..3].iter_mut().zip(factor) {
+            if scale == 1.0 {
+                continue;
+            }
+            let v = f32::from(*byte) / 255.0;
+            let linear = if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            };
+            *byte = srgb_byte(linear * scale);
+        }
+        pixel[3] = (f32::from(pixel[3]) * factor[3]).round() as u8;
+    }
 }
 
 #[derive(Clone, Default)]
@@ -1564,10 +1743,8 @@ impl Model {
                 let material = &self.materials[&part.material];
                 let texture = if let Some(name) = bindings.get(&part.material) {
                     TextureUse::Track(name.clone())
-                } else if let Some(image) = material.image {
-                    TextureUse::Embedded(image)
                 } else {
-                    TextureUse::BaseColor
+                    material.local_texture()
                 };
                 usage.textures.insert(texture);
             }
@@ -1598,7 +1775,7 @@ impl Model {
             || self
                 .materials
                 .values()
-                .any(|m| m.image.is_some() || m.alpha_mode == AlphaMode::Mask)
+                .any(|m| m.image.is_some() || m.alpha_mode != AlphaMode::Opaque)
         {
             // Transparent texels can matter even on a nominally opaque binding.
             // Costs are monotone, so taking the longest fitting prefix minimizes
@@ -1699,7 +1876,7 @@ impl Model {
 #[derive(Debug)]
 pub struct Prepared {
     pub model: Model,
-    images: BTreeMap<usize, Arc<TexturePixels>>,
+    images: BTreeMap<TextureUse, Arc<TexturePixels>>,
     pub mip_bytes: usize,
     pub image_windows: usize,
 }
@@ -1756,15 +1933,32 @@ impl Prepared {
         let mut windows = Vec::new();
         let mut window = Vec::new();
         let mut window_bytes = 0;
-        let mut mip_bytes = 0;
+        let mut uses = BTreeMap::<usize, BTreeSet<TextureUse>>::new();
+        let mut solids = BTreeSet::new();
+        for material in model.materials.values() {
+            let key = material.local_texture();
+            if let Some(index) = material.image {
+                uses.entry(index).or_default().insert(key);
+            } else if matches!(key, TextureUse::Modulated(..)) {
+                solids.insert(key);
+            }
+        }
+        let mut mip_bytes = solids.len() * 4;
+        ensure!(
+            mip_bytes <= limit,
+            "Solid color images exceed the mip limit"
+        );
         // Check all dimensions and the aggregate cost before the first full decode.
         for (index, source) in sources {
             check()?;
             let cost = source
                 .mip_bytes()
                 .with_context(|| format!("Invalid embedded image {index}"))?;
+            let retained = cost
+                .checked_mul(uses[&index].len())
+                .context("Texture variant size overflow")?;
             ensure!(
-                cost <= limit - mip_bytes,
+                retained <= limit - mip_bytes,
                 "Decoded image mips exceed {} MiB at embedded image {index}",
                 limit >> 20
             );
@@ -1774,25 +1968,46 @@ impl Prepared {
             }
             window.push((index, source));
             window_bytes += cost;
-            mip_bytes += cost;
+            mip_bytes += retained;
         }
         if !window.is_empty() {
             windows.push(window);
         }
         let image_windows = windows.len();
-        let masked_images: BTreeSet<_> = model
-            .materials
-            .values()
-            .filter(|material| material.alpha_mode == AlphaMode::Mask)
-            .filter_map(|material| material.image)
-            .collect();
         for window in windows {
             let mut budget = MAX_IMAGE_BYTES;
             for (index, source) in window {
                 check()?;
-                let image = decode_image(&source, &mut budget, masked_images.contains(&index))
+                let variants = &uses[&index];
+                let keep_alpha = variants
+                    .iter()
+                    .any(|key| !matches!(key, TextureUse::Opaque(_)));
+                let image = decode_image(&source, &mut budget, keep_alpha)
                     .with_context(|| format!("Invalid embedded image {index}"))?;
-                images.insert(index, Arc::new(image));
+                let image = Arc::new(image);
+                for key in variants {
+                    check()?;
+                    let pixels = match key {
+                        TextureUse::Modulated(_, _) | TextureUse::Opaque(_) if keep_alpha => {
+                            let mut rgba = image.mips[0].clone();
+                            if let TextureUse::Modulated(_, factor) = key {
+                                apply_factor(&mut rgba, *factor);
+                            } else {
+                                for pixel in rgba.as_chunks_mut::<4>().0 {
+                                    pixel[3] = 255;
+                                }
+                            }
+                            Arc::new(TexturePixels::new(
+                                image.width,
+                                image.height,
+                                rgba,
+                                image.mips.len() as u32,
+                            ))
+                        }
+                        _ => image.clone(),
+                    };
+                    images.insert(key.clone(), pixels);
+                }
             }
         }
         check()?;
@@ -1835,10 +2050,17 @@ impl Prepared {
                 "Unknown material slot {slot}"
             );
             ensure!(
+                !matches!(
+                    self.model.materials[&slot].local_texture(),
+                    TextureUse::Modulated(..)
+                ),
+                "Material {slot}: a non-white BLEND factor cannot be baked into an explicit track binding"
+            );
+            ensure!(
                 catalog.binding_is_compatible(
                     name,
                     replacements,
-                    self.model.materials[&slot].alpha_mode == AlphaMode::Mask
+                    self.model.materials[&slot].alpha_mode != AlphaMode::Opaque
                 ),
                 "Texture {name:?} is unavailable or has incompatible alpha"
             );
@@ -1887,7 +2109,7 @@ impl Prepared {
         parts: Vec<usize>,
         bindings: &Bindings,
         names: &mut BTreeSet<[u8; 4]>,
-        assigned: &mut BTreeMap<Option<usize>, [u8; 4]>,
+        assigned: &mut BTreeMap<TextureUse, [u8; 4]>,
     ) -> Result<Asset> {
         let mut textures = BTreeMap::new();
         let mut materials = BTreeMap::new();
@@ -1897,29 +2119,36 @@ impl Prepared {
             .collect();
         for slot in used_slots {
             let material = &self.model.materials[&slot];
+            let key = material.local_texture();
             let texture = if let Some(name) = bindings.get(&slot) {
+                ensure!(
+                    !matches!(key, TextureUse::Modulated(..)),
+                    "Cannot override a modulated BLEND image"
+                );
                 <[u8; 4]>::try_from(name.as_bytes()).context("Expected a four-byte texture name")?
-            } else if let Some(&name) = assigned.get(&material.image) {
+            } else if let Some(&name) = assigned.get(&key) {
                 name
             } else {
                 let name = allocate_name(b'i', |value| names.contains(&value))?;
                 names.insert(name);
-                let pixels = material.image.map_or_else(
-                    || Arc::new(TexturePixels::new(1, 1, vec![255; 4], 1)),
-                    |index| self.images[&index].clone(),
-                );
+                let pixels = if material.image.is_some() {
+                    self.images[&key].clone()
+                } else {
+                    let mut rgba = vec![255; 4];
+                    if let TextureUse::Modulated(_, factor) = key {
+                        apply_factor(&mut rgba, factor);
+                    }
+                    Arc::new(TexturePixels::new(1, 1, rgba, 1))
+                };
                 textures.insert(name, pixels);
-                assigned.insert(material.image, name);
+                assigned.insert(key, name);
                 name
             };
-            let [r, g, b] = material.base_color.map(|linear| {
-                let srgb = if linear <= 0.0031308 {
-                    linear * 12.92
-                } else {
-                    1.055 * linear.powf(1.0 / 2.4) - 0.055
-                };
-                (srgb * 255.0).round() as u8
-            });
+            let [r, g, b] = if material.alpha_mode == AlphaMode::Blend {
+                [255; 3] // already in the texture; never multiply twice
+            } else {
+                material.base_color.map(srgb_byte)
+            };
             let alpha = if material.alpha_mode == AlphaMode::Mask {
                 material.alpha_factor
             } else {

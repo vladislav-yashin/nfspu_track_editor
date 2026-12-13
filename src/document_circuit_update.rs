@@ -8,7 +8,7 @@ use crate::{
     track_geometry, validation,
 };
 use anyhow::{Context, Result, ensure};
-use nfs_assets::track::{TrackGeometry, render_states};
+use nfs_assets::track::TrackGeometry;
 use nfs_formats::{
     crp::{Crp, Material},
     refpack::maybe_decompress,
@@ -49,7 +49,7 @@ pub(crate) struct CircuitRoad {
     pub(super) generated: BTreeSet<usize>,
     pub(crate) original_generated: BTreeSet<usize>,
     pub(crate) display: TrackGeometry,
-    pub(crate) materials: Vec<(Material, bool)>,
+    pub(crate) materials: Vec<(Material, crate::object_import::AlphaMode)>,
 }
 
 pub(super) struct RoadState {
@@ -260,9 +260,8 @@ impl Document {
             .materials(&geometry)?
             .into_iter()
             .map(|material| {
-                let blend = render_states(&methods, &material)
-                    .map_or(material.render_method != "Opaque", |states| states[1] == 2);
-                (material, blend)
+                let alpha = crate::import::crp_alpha_mode(&methods, &material);
+                (material, alpha)
             })
             .collect();
         let generated = generated.into_keys().collect();

@@ -249,16 +249,19 @@ impl Editor {
                         .show(ui, |ui| {
                             for (&slot, material) in &draft.prepared.model.materials {
                                 ui.horizontal(|ui| {
-                                    let cutout = material.alpha_mode == object_import::AlphaMode::Mask;
-                                    let mode = if cutout { "MASK" } else { "OPAQUE" };
+                                    let mode = match material.alpha_mode {
+                                        object_import::AlphaMode::Opaque => "OPAQUE",
+                                        object_import::AlphaMode::Mask => "MASK",
+                                        object_import::AlphaMode::Blend => "BLEND",
+                                    };
                                     ui.label(format!("{} · {mode}", material.name));
-                                    let bindings = &bindings[usize::from(cutout)];
+                                    let bindings = &bindings[usize::from(material.alpha_mode != object_import::AlphaMode::Opaque)];
                                     let default = if material.image.is_some() {
                                         "Embedded image"
                                     } else {
                                         "Base color"
                                     };
-                                    let can_bind = draft
+                                    let can_bind = !material.requires_baked_factor() && draft
                                         .prepared
                                         .model
                                         .parts

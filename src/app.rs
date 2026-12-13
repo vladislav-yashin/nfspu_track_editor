@@ -9,7 +9,7 @@ use crate::{
         OpenTrackTarget, SharedDocument, UiCommand, UiCommandKind, UiFailure, ViewportRequest,
     },
     mesh_edit::PrivateMeshAsset,
-    object_import::{self, Asset},
+    object_import::Asset,
     objects::{MeshKey, Transform},
     settings::Settings,
     textures::{TexturePixels, TexturePreview, read_png},
@@ -302,7 +302,7 @@ impl RenderTrack {
                 road.materials
                     .iter()
                     .skip(materials.len())
-                    .map(|(material, blend)| SurfaceMaterial::resolve(material, *blend, &images)),
+                    .map(|(material, alpha)| SurfaceMaterial::resolve(material, *alpha, &images)),
             );
         }
         let mut textures = Vec::new();
@@ -344,7 +344,7 @@ impl RenderTrack {
                 materials.push(SurfaceMaterial::Textured(SurfaceTexture {
                     image,
                     address: material.address,
-                    blend: material.alpha_mode == object_import::AlphaMode::Mask,
+                    alpha_mode: material.alpha_mode,
                 }));
             }
             articles.push(asset.article(|slot| slots[&slot]));

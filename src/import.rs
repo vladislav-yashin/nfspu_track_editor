@@ -1,6 +1,6 @@
 use crate::{
-    collision_edges::CollisionEdges, objects::MeshKey, textures::TextureCatalog,
-    track_loader::InstalledPackage,
+    collision_edges::CollisionEdges, object_import::AlphaMode, objects::MeshKey,
+    textures::TextureCatalog, track_loader::InstalledPackage,
 };
 use anyhow::{Context, Result, ensure};
 use nfs_assets::{
@@ -8,7 +8,11 @@ use nfs_assets::{
     texture::TextureImage,
     track::{ArticleMeshes, TrackAssets, TrackGeometry, render_states},
 };
-use nfs_formats::{career::parse_track_table, crp::Material, scn::Scene};
+use nfs_formats::{
+    career::parse_track_table,
+    crp::{Material, RenderMethod, layer_class},
+    scn::Scene,
+};
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -397,7 +401,7 @@ pub struct Track {
 pub struct SurfaceTexture {
     pub image: usize,
     pub address: [u32; 2],
-    pub blend: bool,
+    pub alpha_mode: AlphaMode,
 }
 
 #[derive(Clone)]
@@ -407,14 +411,46 @@ pub enum SurfaceMaterial {
     MissingTexture(String),
 }
 
+/// A CRP carries render states, not a glTF mode tag. Only use the continuous
+/// alpha preview for proven regular passes, never for a name alone. Keep the
+/// previous cutout behavior on other blended, biased or ambiguous surfaces.
+pub(crate) fn crp_alpha_mode(methods: &[RenderMethod], material: &Material) -> AlphaMode {
+    const TEXTURE_LAYER: u32 = 4;
+    let states = render_states(methods, material);
+    if !states.map_or(material.render_method != "Opaque", |s| s[1] == 2) {
+        return AlphaMode::Opaque;
+    }
+    if material.class == 4
+        && matches!(material.render_method.as_str(), "FullAmbient" | "Normal")
+        && states == Some([1, 2, 0, 1, 0, -1])
+        && let Some(method) = methods.iter().find(|m| m.name == material.render_method)
+        && method.passes.len() == 1
+    {
+        let count = |class| {
+            method
+                .built_ops(0, material.op_mask)
+                .filter(|op| op.class == class)
+                .count()
+        };
+        if count(layer_class::STATE) == 1 && count(TEXTURE_LAYER) == 1 {
+            return AlphaMode::Blend;
+        }
+    }
+    AlphaMode::Mask
+}
+
 impl SurfaceMaterial {
-    pub(crate) fn resolve(material: &Material, blend: bool, images: &HashMap<&str, usize>) -> Self {
+    pub(crate) fn resolve(
+        material: &Material,
+        alpha_mode: AlphaMode,
+        images: &HashMap<&str, usize>,
+    ) -> Self {
         let name = material.texture_name();
         if let Some(&image) = images.get(name.as_str()) {
             Self::Textured(SurfaceTexture {
                 image,
                 address: material.address,
-                blend,
+                alpha_mode,
             })
         } else if material.texture.iter().all(u8::is_ascii_graphic) {
             Self::MissingTexture(name)
@@ -531,9 +567,7 @@ impl Track {
         let materials: Vec<_> = materials
             .iter()
             .map(|material| {
-                let blend = render_states(&methods, material)
-                    .map_or(material.render_method != "Opaque", |states| states[1] == 2);
-                SurfaceMaterial::resolve(material, blend, &images)
+                SurfaceMaterial::resolve(material, crp_alpha_mode(&methods, material), &images)
             })
             .collect();
         let fsh = fs::read(root.join(&files.fsh))

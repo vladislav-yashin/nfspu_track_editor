@@ -3086,13 +3086,31 @@ impl Document {
             collision: None,
             visual: None,
         };
-        let report = if distributable {
+        let mut report = if distributable {
             crate::validation::validate_distributable(snapshot.path(), &self.files.id)
         } else {
             crate::validation::validate(&input)
         };
+        self.add_blend_warning(&mut report);
         crate::validation::write_report(snapshot.path(), &report)?;
         Ok(StagedTrack { snapshot, report })
+    }
+
+    fn add_blend_warning(&self, report: &mut crate::validation::ValidationReport) {
+        if self
+            .imports
+            .iter()
+            .flat_map(|asset| asset.materials.values())
+            .any(|material| material.alpha_mode == object_import::AlphaMode::Blend)
+        {
+            report
+                .diagnostics
+                .push(crate::validation::Diagnostic::warning(
+                    "track_alpha_blend",
+                    object_import::BLEND_WARNING,
+                ));
+            report.warning_count += 1;
+        }
     }
 
     fn prepare_installed_export(
@@ -3156,7 +3174,8 @@ impl Document {
                     .with_context(|| format!("Cannot copy package file {name}"))?;
             }
         }
-        let report = crate::validation::validate_distributable(snapshot.path(), &self.files.id);
+        let mut report = crate::validation::validate_distributable(snapshot.path(), &self.files.id);
+        self.add_blend_warning(&mut report);
         Ok(StagedTrack { snapshot, report })
     }
 
@@ -7833,7 +7852,7 @@ pub(crate) mod tests {
             ["base", "othr"]
         );
         assert_eq!(textured[0].address, textured[1].address);
-        assert_eq!(textured[0].blend, textured[1].blend);
+        assert_eq!(textured[0].alpha_mode, textured[1].alpha_mode);
         assert_ne!(textured[0].image, textured[1].image);
 
         let mut reopened = load_document(reopened_track);

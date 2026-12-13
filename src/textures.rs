@@ -531,7 +531,7 @@ pub mod test_support {
             SurfaceMaterial::Textured(SurfaceTexture {
                 image,
                 address: [0, 0],
-                blend: true,
+                alpha_mode: crate::object_import::AlphaMode::Mask,
             })
         });
         let materials = [

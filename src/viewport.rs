@@ -1,5 +1,6 @@
 use crate::{
     import::{SurfaceMaterial, SurfaceTexture},
+    object_import::AlphaMode,
     objects::MeshKey,
     textures::{Replacements, TexturePixels},
 };
@@ -30,6 +31,7 @@ struct Vertex {
 
 struct Batch {
     surface: Option<SurfaceTexture>,
+    blend_center: Option<Vec3>,
     count: i32,
     offset: i32,
 }
@@ -38,6 +40,7 @@ struct Batch {
 struct Geometry {
     vertices: Vec<Vertex>,
     indices: BTreeMap<Option<SurfaceTexture>, Vec<u32>>,
+    transparent: Vec<(SurfaceTexture, Vec<u32>, Vec3)>,
     missing: BTreeSet<String>,
 }
 
@@ -55,6 +58,12 @@ impl DrawInstance {
             selected: false,
         }
     }
+}
+
+// OpenGL NDC grows with distance. Stable ordering preserves equal-depth
+// source runs, including adjacent duplicate materials and split assets.
+fn sort_transparent<T, U>(draws: &mut [(f32, T, U)]) {
+    draws.sort_by(|a, b| b.0.total_cmp(&a.0));
 }
 
 fn accent_array(accent: egui::Color32) -> [f32; 3] {
@@ -139,7 +148,13 @@ impl Preview {
             geometry.append(article, materials, vertex_tint)?;
             let mut batches = Vec::new();
             let mut picked = Vec::new();
-            for (surface, batch_indices) in std::mem::take(&mut geometry.indices) {
+            let solid = std::mem::take(&mut geometry.indices)
+                .into_iter()
+                .map(|(surface, indices)| (surface, indices, None));
+            let transparent = std::mem::take(&mut geometry.transparent)
+                .into_iter()
+                .map(|(surface, indices, center)| (Some(surface), indices, Some(center)));
+            for (surface, batch_indices, blend_center) in solid.chain(transparent) {
                 for triangle in batch_indices.as_chunks::<3>().0 {
                     let vertex =
                         |index: u32| Vec3::from(geometry.vertices[index as usize].position);
@@ -151,6 +166,7 @@ impl Preview {
                 }
                 batches.push(Batch {
                     surface,
+                    blend_center,
                     count: i32::try_from(batch_indices.len())?,
                     offset: i32::try_from(indices.len() * size_of::<u32>())?,
                 });
@@ -357,10 +373,7 @@ impl Preview {
             gl.uniform_3_f32_slice(Some(&self.selection_accent), &accent);
             gl.bind_vertex_array(Some(self.vao));
             gl.active_texture(glow::TEXTURE0);
-            for instance in instances {
-                let Some(batches) = self.meshes.get(&instance.mesh) else {
-                    continue;
-                };
+            let bind_instance = |instance: &DrawInstance| {
                 let model = instance.model;
                 gl.uniform_1_i32(Some(&self.selected_instance), i32::from(instance.selected));
                 gl.uniform_matrix_4_f32_slice(Some(&self.model), false, &model.to_cols_array());
@@ -369,39 +382,105 @@ impl Preview {
                     false,
                     &model.inverse().transpose().to_cols_array(),
                 );
-                for batch in batches {
-                    let mode = if let Some(surface) = batch.surface {
-                        let (texture, alpha) = replacements.get(&surface.image).map_or_else(
-                            || {
-                                let (handle, alpha, _) = self.textures[&surface.image];
-                                (handle, alpha)
-                            },
-                            |(image, handle)| (*handle, image.has_alpha),
-                        );
-                        gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-                        for (axis, address) in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T]
-                            .into_iter()
-                            .zip(surface.address)
-                        {
-                            let wrap = match address {
-                                0 => glow::CLAMP_TO_EDGE,
-                                2 => glow::MIRRORED_REPEAT,
-                                _ => glow::REPEAT,
-                            };
-                            gl.tex_parameter_i32(glow::TEXTURE_2D, axis, wrap as i32);
-                        }
-                        if surface.blend && alpha { 2 } else { 1 }
-                    } else {
-                        0
-                    };
-                    gl.uniform_1_i32(Some(&self.texture_mode), mode);
-                    gl.draw_elements(
-                        glow::TRIANGLES,
-                        batch.count,
-                        glow::UNSIGNED_INT,
-                        batch.offset,
+            };
+            let draw = |batch: &Batch| {
+                let mode = if let Some(surface) = batch.surface {
+                    let (texture, alpha) = replacements.get(&surface.image).map_or_else(
+                        || {
+                            let (handle, alpha, _) = self.textures[&surface.image];
+                            (handle, alpha)
+                        },
+                        |(image, handle)| (*handle, image.has_alpha),
                     );
+                    gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                    for (axis, address) in [glow::TEXTURE_WRAP_S, glow::TEXTURE_WRAP_T]
+                        .into_iter()
+                        .zip(surface.address)
+                    {
+                        let wrap = match address {
+                            0 => glow::CLAMP_TO_EDGE,
+                            2 => glow::MIRRORED_REPEAT,
+                            _ => glow::REPEAT,
+                        };
+                        gl.tex_parameter_i32(glow::TEXTURE_2D, axis, wrap as i32);
+                    }
+                    match surface.alpha_mode {
+                        AlphaMode::Blend => 3,
+                        AlphaMode::Mask if alpha => 2,
+                        _ => 1,
+                    }
+                } else {
+                    0
+                };
+                gl.uniform_1_i32(Some(&self.texture_mode), mode);
+                gl.draw_elements(
+                    glow::TRIANGLES,
+                    batch.count,
+                    glow::UNSIGNED_INT,
+                    batch.offset,
+                );
+            };
+            let mut transparent = Vec::new();
+            for instance in instances {
+                let Some(batches) = self.meshes.get(&instance.mesh) else {
+                    continue;
+                };
+                bind_instance(instance);
+                for batch in batches {
+                    if let Some(center) = batch.blend_center {
+                        let depth = (view_projection * instance.model).project_point3(center).z;
+                        transparent.push((depth, instance, batch));
+                    } else {
+                        draw(batch);
+                    }
                 }
+            }
+            if !transparent.is_empty() {
+                sort_transparent(&mut transparent);
+                // Restore the blend parameters and face state too: the same
+                // draw path is used by egui and isolated MCP framebuffers.
+                let saved = [
+                    glow::BLEND_SRC_RGB,
+                    glow::BLEND_DST_RGB,
+                    glow::BLEND_SRC_ALPHA,
+                    glow::BLEND_DST_ALPHA,
+                    glow::BLEND_EQUATION_RGB,
+                    glow::BLEND_EQUATION_ALPHA,
+                    glow::FRONT_FACE,
+                    glow::CULL_FACE_MODE,
+                ]
+                .map(|name| gl.get_parameter_i32(name) as u32);
+                let was_culling = glow::HasContext::is_enabled(gl, glow::CULL_FACE);
+                gl.enable(glow::BLEND);
+                gl.blend_equation(glow::FUNC_ADD);
+                gl.blend_func_separate(
+                    glow::SRC_ALPHA,
+                    glow::ONE_MINUS_SRC_ALPHA,
+                    glow::ONE,
+                    glow::ONE_MINUS_SRC_ALPHA,
+                );
+                gl.depth_mask(false);
+                gl.enable(glow::CULL_FACE);
+                gl.cull_face(glow::BACK);
+                // article_parts has already converted CRP clockwise triangles
+                // to CCW. Cull the reversed side of each double-sided pair.
+                for (_, instance, batch) in transparent {
+                    gl.front_face(if instance.model.determinant() < 0.0 {
+                        glow::CW
+                    } else {
+                        glow::CCW
+                    });
+                    bind_instance(instance);
+                    draw(batch);
+                }
+                gl.front_face(saved[6]);
+                gl.cull_face(saved[7]);
+                if !was_culling {
+                    gl.disable(glow::CULL_FACE);
+                }
+                gl.blend_func_separate(saved[0], saved[1], saved[2], saved[3]);
+                gl.blend_equation_separate(saved[4], saved[5]);
+                gl.disable(glow::BLEND);
             }
             gl.bind_texture(glow::TEXTURE_2D, None);
             gl.bind_vertex_array(None);
@@ -1106,10 +1185,15 @@ impl Geometry {
                     },
                     uv: vertex.uv,
                 }));
-            self.indices
-                .entry(surface)
-                .or_default()
-                .extend(part.mesh.indices.iter().map(|index| base + index));
+            let indices = part.mesh.indices.iter().map(|index| base + index);
+            if let Some(texture) = surface.filter(|s| s.alpha_mode == AlphaMode::Blend) {
+                // Keep one range per transparent part, in input order. A global
+                // material bucket would silently permute intersecting surfaces.
+                self.transparent
+                    .push((texture, indices.collect(), Vec3::from(part.centre)));
+            } else {
+                self.indices.entry(surface).or_default().extend(indices);
+            }
         }
         Ok(())
     }
@@ -1268,7 +1352,7 @@ unsafe fn create_program(gl: &glow::Context) -> Result<glow::Program> {
                 }
                 vec3 rgb = shade * texel.rgb;
                 if (selected_instance) rgb = mix(rgb, selection_accent, 0.35);
-                pixel = vec4(rgb, 1.0);
+                pixel = vec4(rgb, texture_mode == 3 ? texel.a : 1.0);
             }
         "#,
         ),
@@ -1530,6 +1614,71 @@ pub fn project_unclipped(position: [f32; 3], matrix: Mat4, rect: egui::Rect) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_alpha_preview_keeps_transparent_runs_out_of_solid_buckets() {
+        use crate::object_import::{Bindings, Prepared, tests::fixture};
+        use serde_json::json;
+        use std::sync::Arc;
+        let bytes = fixture(|doc, _| {
+            doc["materials"] =
+                json!([{},{"alphaMode":"MASK"},{"alphaMode":"BLEND"},{"alphaMode":"BLEND"}]);
+            doc["meshes"][0]["primitives"] = json!(
+                [0, 2, 1, 3, 2]
+                    .into_iter()
+                    .map(|slot| json!({
+                        "attributes":{"POSITION":0},"material":slot
+                    }))
+                    .collect::<Vec<_>>()
+            );
+        });
+        let prepared = Arc::new(Prepared::new(&bytes).unwrap());
+        let asset = prepared
+            .assign(*b"runs", &Bindings::new(), &mut Default::default())
+            .unwrap();
+        let article = asset.article(|i| (i - 1) as u16);
+        let materials = asset
+            .materials
+            .iter()
+            .map(|(slot, m)| {
+                SurfaceMaterial::Textured(SurfaceTexture {
+                    image: *slot,
+                    address: m.address,
+                    alpha_mode: m.alpha_mode,
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut geometry = Geometry::default();
+        geometry.append(&article, &materials, true).unwrap();
+        assert_eq!(geometry.indices.len(), 2);
+        assert!(
+            geometry
+                .indices
+                .keys()
+                .all(|s| s.unwrap().alpha_mode != AlphaMode::Blend)
+        );
+        assert_eq!(
+            geometry
+                .transparent
+                .iter()
+                .map(|(surface, _, _)| surface.image)
+                .collect::<Vec<_>>(),
+            [3, 4, 3, 3, 4, 3]
+        );
+    }
+
+    #[test]
+    fn transparent_pass_sorts_far_to_near_with_stable_ties() {
+        let mut draws = [
+            (0.2, "A", 0),
+            (0.8, "B", 1),
+            (0.8, "A", 2),
+            (0.8, "B", 3),
+            (-0.4, "B", 4),
+        ];
+        sort_transparent(&mut draws);
+        assert_eq!(draws.map(|(_, _, i)| i), [1, 2, 3, 0, 4]);
+    }
 
     #[test]
     fn isolated_framing_fits_the_complete_model_and_is_repeatable() {
