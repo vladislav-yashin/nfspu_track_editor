@@ -7,4 +7,5 @@
 
 - [x] 2.1 Validate specs, formatting, clippy, tests and a locked release build.
 - [x] 2.2 Stage a large mixed package through MCP and compare scene and gameplay data.
-- [ ] 2.3 Verify live gameplay, visibility, camera changes and track switching separately.
+- [x] 2.3 Verify a live drive on the large mixed circuit in Enhanced with accelerated main and mirror rendering.
+- [ ] 2.4 Check full-lap visibility, camera transitions and track switching on the exact new export; verify the second engine separately.
