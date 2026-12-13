@@ -98,15 +98,23 @@ Choose **Save changes** to write the imported library article, its texture entri
 
 ### Render methods and stream bindings
 
-Every primitive the editor writes names its vertex streams — positions (`VT`), normals (`NM`), texture coordinates (`UV`) and vertex colours (`DF`) — by the slots of its material's render method: the sorted, distinct op keys of the material's `RMth` record. The slot of each kind comes from the track's own native primitives that already use that method, so an imported object, a private mesh or a cutout clone uses the same layout as the shipped track. `Opaque` keeps its previous slots, so exporting such a track produces the same primitive bytes as before.
+Every primitive the editor writes names its vertex streams - positions (`VT`), normals (`NM`), texture coordinates (`UV`) and vertex colours (`DF`) - by the slots of its material's render method: the sorted, distinct op keys of the material's `RMth` record. Direct evidence from the track's own primitives takes priority. For a declared cutout template with no native draws, the exporter can locate verified semantic keys from other methods in that template's own table. It never copies another method's slot numbers or fills in partial or conflicting native evidence. `Opaque` keeps its previous stream layout.
 
 Saving or staging fails instead of writing a track whose streams cannot be verified:
 
-- A method with no consistent native evidence for its `VT` and `UV` streams reports `Render method "<name>" has no usable stream binding` and names the reason, such as inconsistent native examples or a slot outside the method's key table.
+- A method with no unambiguous binding for its `VT` and `UV` streams reports `Render method "<name>" has no usable stream binding` and names the reason, such as inconsistent native examples or a slot outside the method's key table.
 - A primitive that needs a stream its material's method cannot bind, while the material's render states consume that stream, reports `Primitive <n> carries a <kind> stream, but its material <index> ... has no <kind> stream slot`. A stream the method cannot bind is omitted only when the material does not consume it; `MASK` cutouts on a `FullAmbient` template keep their texture and alpha and drop vertex colours, as shipped cutouts do.
 - After writing, the editor parses the staged articles back and checks every new descriptor against its material's key table. A slot outside that table, a kind the method does not bind, or a slot that belongs to another kind fails with `Staged article <a> primitive <p> uses material <m> ...` plus the expected and actual slot. A descriptor that names no slot, one of zero length, or one of a stream kind the exporter does not bind fails as well. No package is written.
 
 Generated circuit roads always use the `Opaque` template, so a road-only circuit can resolve that method without native scenery. Imported and private articles never count as binding evidence.
+
+### Local visibility of imported circuit scenery
+
+Staging a generated circuit bakes each imported placement into static articles. Position and UV indices are packed independently by exact value. Diffuse data stays per corner when bound. The exporter keeps complete triangles, adjacent doubled faces and their original order, including for materials with non-opaque texture mips. It does not sort triangles by material or distance.
+
+Draws hold at most 252 corners. A compact draw with at least 72 corners ends before a new face would take its horizontal span beyond 256 metres. Already dispersed runs remain bounded by the corner limit rather than becoming one draw per distant triangle. Up to eight consecutive draws share an article. Compact articles stay within a 512 metre horizontal span; dispersed windows are kept separate from compact detail. These are packing targets, not engine limits or clip distances. Each article's visibility box uses only the referenced world-space vertices plus a two-metre margin on each side. Its centre and enclosing radius are recomputed. Generated collision and routes are not repartitioned.
+
+For an optional local integration check, set `TRACK_EDITOR_CIRCUIT_FIXTURE` to an isolated generated circuit with an imported visual road, `TRACK_EDITOR_TEST_GLBS` to a platform-separated list of local GLB paths positioned at the world origin, and `TRACK_EDITOR_IMPORT_STAGE` to a separate empty staging directory. Run `cargo test --locked spatial_track_import_and_export_over_http -- --ignored --nocapture`. This opens a private MCP endpoint, imports the files in order, and writes a validated Enhanced ZIP without installing it. A live race remains a separate check.
 
 ### Replace shared track textures
 

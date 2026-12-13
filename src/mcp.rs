@@ -14101,6 +14101,68 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires isolated circuit staging data, an installation template and one or more local GLBs"]
+    fn spatial_track_import_and_export_over_http() {
+        use crate::circuit;
+        use std::{fs, path::PathBuf};
+        let var = |key| PathBuf::from(std::env::var_os(key).unwrap());
+        let source = var("TRACK_EDITOR_CIRCUIT_FIXTURE");
+        let parent = var("TRACK_EDITOR_IMPORT_STAGE");
+        let (installation, id) = circuit::open_package(&source).unwrap();
+        let track = installation.load(&id).unwrap();
+        let mut document =
+            Document::new(track.root, track.files, track.camera_bytes, &track.scene).unwrap();
+        document.load_objects(track.objects, track.object_scene, track.track_geometry);
+        document.edges = track.edges;
+        document.load_assets(track.assets);
+        document.load_textures(track.texture_catalog);
+        let active = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(active.clone(), Default::default(), None).unwrap();
+        let call = connect_with_timeout(&endpoint, Duration::from_secs(600));
+        let tool = |id, name, arguments| {
+            let result = call(id, "tools/call", json!({"name":name,"arguments":arguments}));
+            let response = &result["result"];
+            assert!(
+                response["isError"] != true && response["structuredContent"].is_object(),
+                "{name}: {result}"
+            );
+            response["structuredContent"].clone()
+        };
+        let current = tool(2, "get_editor_context", json!({}));
+        let mut revision = current["revision"].as_u64().unwrap();
+        for (i, path) in
+            std::env::split_paths(&std::env::var_os("TRACK_EDITOR_TEST_GLBS").unwrap()).enumerate()
+        {
+            let imported = tool(
+                3 + i as u32,
+                "import_object_path",
+                json!({
+                    "document_id":current["document_id"],"expected_revision":revision,
+                    "position":[0,0,0],"glb_path":path
+                }),
+            );
+            revision += 1;
+            assert_eq!(imported["revision"], revision, "{imported}");
+            println!(
+                "Imported {revision}, groups {}",
+                imported["asset_tags"].as_array().unwrap().len()
+            );
+        }
+        let result = tool(
+            1000,
+            "export_enhanced_package",
+            json!({
+                "document_id":current["document_id"],"expected_revision":revision,
+                "staging_directory":parent,"name":id,"version":"spatial-test","track_type":"circuit",
+            }),
+        );
+        assert_eq!(result["code"], "exported", "{result}");
+        let archive = PathBuf::from(result["archive"].as_str().unwrap());
+        assert!(fs::metadata(&archive).unwrap().len() > 0);
+        println!("Staged {}", archive.display());
+    }
+
+    #[test]
     #[ignore = "requires isolated Alps game data and an on-disk GLB fixture"]
     fn installed_alps_import_through_mcp() {
         use crate::{import::Installation, object_import::fsh_names, objects::MeshKey};

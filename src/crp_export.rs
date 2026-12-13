@@ -15,6 +15,9 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod spatial;
+use spatial::static_runs;
+
 const IMPORTED_BASE_FLAGS: u32 = 0x8650;
 const STATIC_VISUAL_NAME: &str = "Circuit model ";
 const GENERATED_VISUAL_NAME: &str = "Circuit surface ";
@@ -355,7 +358,7 @@ pub fn static_circuit(
             let base_entry = article
                 .level(tags::BASE)
                 .context("Missing generated road Base record")?;
-            static_runs(
+            generated_surface_runs(
                 crp.entry_data(&source, base_entry)?,
                 &format!("{GENERATED_VISUAL_NAME}{}", geometry.name),
                 &display,
@@ -497,7 +500,7 @@ pub fn static_circuit(
     Ok((output, placements.into_keys().collect()))
 }
 
-fn static_runs(
+fn generated_surface_runs(
     source_base: &[u8],
     asset_name: &str,
     primitives: &[Primitive],
