@@ -102,7 +102,7 @@ Select a CRP or SCN object and scroll to **Textures** in the inspector. Click a 
 
 Choose **Replace PNG…** for an entry in the track's FSH. Use a single-image PNG up to 1 MiB at the original dimensions or larger with exactly the same aspect ratio. For example, a 128 × 64 texture accepts a 256 × 128 replacement. Each side is limited to 2048 pixels or its original size if larger. FSH entries with attachments can have a lower limit due to the archive format. Saving and staging keep the replacement dimensions and build a full mip chain for them; the editor never resamples a texture to a smaller size.
 
-The inspector shows the current dimensions, and the replacement appears on every surface that uses the entry. **Undo** and **Redo** work for replacements made in the editor or through MCP.
+The inspector shows the current dimensions, and the replacement appears on every surface that uses the entry. **Undo** and **Redo** work for replacements made in the editor or through MCP. To retarget one placement or one triangle instead of every user of an entry, use the local `assign_texture` and `edit_uv` tools described under [Assign a local texture and edit UV corners](#assign-a-local-texture-and-edit-uv-corners).
 
 Choose **Save changes** to write the edited FSH to `GameData/Track` in the installation from which you opened the track. If any changed resource changed on disk since it was opened or last saved, the editor reports the conflict, writes nothing, and keeps the edit in memory. To restore a previous texture on disk, use **Undo** and then **Save changes**.
 
@@ -674,6 +674,227 @@ Errors are structured. `code` identifies the failure and the remaining fields id
 | `invalid_mesh_edit` | The document could not prepare its geometry or private asset, for example because it has no editable forward scene. |
 
 Every error leaves the revision, history, selection, dirty state, assets and files unchanged.
+
+### Assign a local texture and edit UV corners
+
+`assign_texture` changes which existing track texture one placed visual samples, and `edit_uv` rewrites absolute UV0 coordinates on individual polygon corners. Both tools are local to the addressed forward-scene placement. They copy a material record or UV stream into a private copy-on-write article and retarget only that placement's SCN record; they never change an FSH entry, an existing material record or another placement. To recolor every user of a texture, call `replace_track_texture` instead.
+
+Read `list_objects` for `document_id`, `revision` and `object_id`, then `edit_mesh` for `mesh_id`, `polygon_id` and corner order. IDs are revision-scoped: after any edit, undo or redo, inspect again and use the new revision. Both tools create exactly one Undo entry per effective batch and return `conflict` for a stale document or revision. A rejected batch leaves revision, history, selection, dirty state, assets and bytes unchanged.
+
+`assign_texture` takes the placement ID, an exact four-character texture name and one explicit target. `target.kind` is `placement` for every triangle of the placement, or `polygon` with the inspected `mesh_id` and `polygon_id` for one triangle. The name must resolve in the current FSH catalogue or a pending import. The examples assume a freshly opened track at revision 0 and a placement whose visual has two triangles; names, tags, indices and counts vary by track.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 0,
+  "object_id": 0,
+  "texture_name": "othr",
+  "target": {"kind": "placement"}
+}
+```
+
+```json
+{
+  "document_id": "<document-id>",
+  "track_id": "coastal",
+  "revision": 1,
+  "object_id": 0,
+  "mesh_id": 0,
+  "target": {"kind": "placement"},
+  "texture": {"name": "othr", "index": 1, "has_alpha": false},
+  "changed": true,
+  "changed_faces": 2,
+  "runs": [
+    {
+      "source_primitive": 0,
+      "material": 1,
+      "first_triangle": 0,
+      "triangles": 2,
+      "polygons": [0, 1]
+    }
+  ],
+  "material_copies": [{"slot": 1, "source_slot": 0, "texture": "othr"}],
+  "asset": {
+    "tag": 808464457,
+    "name": "Surface fixture",
+    "vertices": 4,
+    "polygons": 2,
+    "primitives": 1
+  },
+  "limits": {
+    "max_uv_edits": 4096,
+    "max_primitives": 4096,
+    "max_material_slots": 65536,
+    "max_primitive_vertices": 255,
+    "max_primitive_uvs": 255,
+    "max_primitive_corners": 4096,
+    "corners_per_polygon": 3
+  }
+}
+```
+
+A polygon target copies only the material record used by that triangle and changes its texture FourCC. Faces outside the target keep their slot; a primitive run is split only where the material changes, so winding, triangle order and draw order are preserved. Identical records are reused byte for byte, including records appended by an earlier edit, so a later request can add no material row at all.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 1,
+  "object_id": 0,
+  "texture_name": "base",
+  "target": {"kind": "polygon", "mesh_id": 0, "polygon_id": 0}
+}
+```
+
+```json
+{
+  "document_id": "<document-id>",
+  "track_id": "coastal",
+  "revision": 2,
+  "object_id": 0,
+  "mesh_id": 0,
+  "target": {"kind": "polygon", "mesh_id": 0, "polygon_id": 0},
+  "texture": {"name": "base", "index": 0, "has_alpha": false},
+  "changed": true,
+  "changed_faces": 1,
+  "runs": [
+    {
+      "source_primitive": 0,
+      "material": 0,
+      "first_triangle": 0,
+      "triangles": 1,
+      "polygons": [0]
+    },
+    {
+      "source_primitive": 0,
+      "material": 1,
+      "first_triangle": 1,
+      "triangles": 1,
+      "polygons": [1]
+    }
+  ],
+  "material_copies": [],
+  "asset": {
+    "tag": 808464457,
+    "name": "Surface fixture",
+    "vertices": 6,
+    "polygons": 2,
+    "primitives": 2
+  },
+  "limits": {
+    "max_uv_edits": 4096,
+    "max_primitives": 4096,
+    "max_material_slots": 65536,
+    "max_primitive_vertices": 255,
+    "max_primitive_uvs": 255,
+    "max_primitive_corners": 4096,
+    "corners_per_polygon": 3
+  }
+}
+```
+
+`edit_uv` takes `object_id`, `mesh_id` and a bounded `edits` list. Each edit names a polygon ID and an ordered corner 0 through 2 from an `edit_mesh` inspection at `expected_revision`, plus an absolute `uv` pair. Corner addressing is exactly the `edit_mesh` corner order. Values outside `[0, 1]` are kept, so a repeating material keeps its tiling coordinates. When the changed corner shares its UV index with another corner, the UV stream gains an entry for the changed corner only; positions, normal indices and every other corner keep their values. The tool never generates UVs and does not change material records or texture pixels.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 2,
+  "object_id": 0,
+  "mesh_id": 0,
+  "edits": [
+    {"polygon_id": 1, "corner": 1, "uv": [1.5, 0.25]}
+  ]
+}
+```
+
+```json
+{
+  "document_id": "<document-id>",
+  "track_id": "coastal",
+  "revision": 3,
+  "object_id": 0,
+  "mesh_id": 0,
+  "changed": true,
+  "changed_corners": 1,
+  "asset": {
+    "tag": 808464457,
+    "name": "Surface fixture",
+    "vertices": 6,
+    "polygons": 2,
+    "primitives": 2
+  },
+  "limits": {
+    "max_uv_edits": 4096,
+    "max_primitives": 4096,
+    "max_material_slots": 65536,
+    "max_primitive_vertices": 255,
+    "max_primitive_uvs": 255,
+    "max_primitive_corners": 4096,
+    "corners_per_polygon": 3
+  }
+}
+```
+
+A batch whose values already match the inspected revision is a no-op. It returns `changed: false`, `changed_corners: 0`, the same revision and no history entry. Repeating the request above returns:
+
+```json
+{
+  "document_id": "<document-id>",
+  "track_id": "coastal",
+  "revision": 3,
+  "object_id": 0,
+  "mesh_id": 0,
+  "changed": false,
+  "changed_corners": 0,
+  "limits": {
+    "max_uv_edits": 4096,
+    "max_primitives": 4096,
+    "max_material_slots": 65536,
+    "max_primitive_vertices": 255,
+    "max_primitive_uvs": 255,
+    "max_primitive_corners": 4096,
+    "corners_per_polygon": 3
+  }
+}
+```
+
+The response reports the new `revision`, `changed`, the affected face or corner count, and `asset` with the private tag and counts when an effective edit created or versioned one. `runs` lists the resulting contiguous triangle runs with their source primitive, material slot, first triangle and original polygon IDs; `material_copies` lists only new records. The private tag is allocated for this track and stays with the placement across later edits, so the sample value is illustrative.
+
+Only placements that decode to a single visual mesh are addressable. A placement that decodes to several meshes returns `unsupported_layout` with `reason: "multiple_meshes"` before any material or budget work and changes nothing. A polygon target whose `mesh_id` does not name the placement's mesh returns `invalid_reference` with `reason: "mesh_id"`.
+
+Alpha policy: a texture whose effective pixels contain transparency, whether from the archive or a pending pixel replacement, may only be assigned to a material whose render states enable blending. An opaque material rejects it with `incompatible_texture` and `reason: "alpha"`. A target material without a printable texture reference returns `incompatible_texture` with `reason: "untextured"`.
+
+Undo restores the exact previous scene and geometry bytes and redo reinstates the edited private version. A surface edit appends a private article and may append material records, so **Save changes** rejects the whole save with `Pending mesh edits require Stage track`, and **Stage track:** publishes the retargeted forward scene, the private article and any new material rows together. Staging keeps the pending state, and the source installation is never modified.
+
+Limits are checked before any output is built:
+
+| Bound | Response field | Value |
+| --- | --- | --- |
+| UV edits per batch | `max_uv_edits` | 4096 |
+| Split primitive runs per private asset | `max_primitives` | 4096 |
+| Material slots in the effective track geometry | `max_material_slots` | 65,536 |
+| Positions addressed by one split run | `max_primitive_vertices` | 255 |
+| UV entries in one split run | `max_primitive_uvs` | 255 |
+| Corners in one split run | `max_primitive_corners` | 4096 |
+
+Every response repeats these bounds in `limits`. Errors are structured. `code` identifies the failure, and the remaining fields identify the failed target, material or limit when they apply: `object_id`, `mesh_id`, `polygon_id`, `corner`, `article_index`, `primitive_index`, `material`, `texture`, `reason`, `limit`, `max` and `found`.
+
+| `code` | Meaning |
+| --- | --- |
+| `conflict` | The document ID or revision is stale, or no document is open. Checked before every target rejection. |
+| `invalid_texture` | The name is not exactly four printable graphic characters. |
+| `unknown_texture` | The name is not in the current FSH catalogue or a pending import. |
+| `incompatible_texture` | The texture has alpha on an opaque profile (`reason: "alpha"`), the target material has no printable texture reference (`reason: "untextured"`), or its record cannot be copied (`reason: "material"`). |
+| `invalid_object` | `object_id` does not name a live placement. |
+| `unsupported_target` | The placement addresses a CRP world, physics or retired article. |
+| `missing_mesh` | The placement's visual tag has no matching library article. |
+| `unsupported_layout` | The article is animated, multi-LOD, non-identity or non-triangle; its UV layout cannot be packed (`reason: "no_uvs"` or `"mixed_uvs"`); it decodes to several meshes (`reason: "multiple_meshes"`); or a decoded corner does not match the source article (`reason: "primitive_runs"`, `"corner_uvs"` or `"vertex_id"`). `primitive_index` names the offending primitive when it applies. |
+| `invalid_reference` | A mesh, polygon, corner or material is outside the inspected snapshot. `reason` is `mesh_id`, `polygon_id`, `corner_id`, `article` or `material`. |
+| `duplicate_corner` | One polygon corner appears more than once in a batch. |
+| `invalid_uv` | A UV pair is nonfinite. `reason` is `value`. |
+| `empty_mesh` | The placement or mesh has no triangles. |
+| `limit_exceeded` | An edit, primitive, material, vertex, UV or corner budget was exceeded. `limit`, `max` and `found` identify it. |
+| `internal_error` | A decoded placement references an article outside the effective source geometry. |
+| `invalid_surface_edit` | The document could not prepare its geometry or private asset, for example because it has no editable forward scene or no texture archive. |
 
 ### Capture the viewport
 

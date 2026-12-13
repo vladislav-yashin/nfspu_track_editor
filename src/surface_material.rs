@@ -2847,6 +2847,70 @@ mod tests {
         assert_eq!(error.mesh_id, Some(9));
     }
 
+    #[test]
+    fn multi_mesh_and_empty_placements_are_rejected_before_any_edit() {
+        let bytes = circuit(
+            vec![library_parts(b"TS19", &[triangle_primitive(0, 1)])],
+            Vec::new(),
+            &[(b"base", b"Opaque", [0, 0])],
+        );
+        let snapshot = bytes.clone();
+        let crp = Crp::parse(&bytes).unwrap();
+        let source = source_of(&crp, &bytes);
+        let mut placement = placement_of(b"TS19", &bytes);
+        let mut second = placement.meshes[0].clone();
+        second.mesh_id = 1;
+        placement.meshes.push(second);
+        let edit = [UvEdit {
+            polygon_id: 0,
+            corner: 0,
+            uv: [0.5, 0.5],
+        }];
+
+        // The spec's polygon target carries a mesh ID, but a local surface edit
+        // addresses one library article. A multi-mesh placement is rejected
+        // with its own reason instead of silently choosing the first mesh.
+        let error = surface_error(
+            assign_texture(
+                &source,
+                &placement,
+                &catalog(),
+                &Replacements::new(),
+                SurfaceTarget::Placement,
+                "othr",
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("multiple_meshes"));
+        assert_eq!(error.object_id, Some(7));
+        assert_eq!(error.mesh_id, None);
+
+        let error = surface_error(edit_uv(&source, &placement, 0, &edit).unwrap_err());
+        assert_eq!(error.code, "unsupported_layout");
+        assert_eq!(error.reason, Some("multiple_meshes"));
+
+        // A placement with no decoded mesh reports `empty_mesh` from both
+        // tools instead of writing an empty visual.
+        placement.meshes.clear();
+        let error = surface_error(
+            assign_texture(
+                &source,
+                &placement,
+                &catalog(),
+                &Replacements::new(),
+                SurfaceTarget::Placement,
+                "othr",
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(error.code, "empty_mesh");
+        let error = surface_error(edit_uv(&source, &placement, 0, &edit).unwrap_err());
+        assert_eq!(error.code, "empty_mesh");
+
+        assert_eq!(bytes, snapshot);
+    }
+
     fn two_triangle_primitive() -> Primitive {
         let mut primitive = triangle_primitive(0, 2);
         primitive.uvs = vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]];

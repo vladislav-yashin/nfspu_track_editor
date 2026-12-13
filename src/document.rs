@@ -4007,7 +4007,7 @@ pub(crate) mod tests {
     /// Two placements sharing one textured library article plus the standard
     /// track texture catalogue, so texture discovery and shared material rows
     /// can be compared before and after a local surface edit.
-    fn surface_fixture(root: &Path) -> Document {
+    pub(crate) fn surface_fixture(root: &Path) -> Document {
         let mut document = document(root);
         let scene = surface_scene();
         let geometry = surface_geometry(b"base");
