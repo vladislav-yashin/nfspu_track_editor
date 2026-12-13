@@ -721,6 +721,7 @@ impl Document {
             self.can_import_objects(),
             "Open an editable forward scene with track textures"
         );
+        prepared.check_retained_mips(&self.imports)?;
         crate::crp_export::check_import_profile(
             &self.track_geometry,
             prepared.model.materials.values().map(|m| m.alpha_mode),
@@ -770,20 +771,21 @@ impl Document {
         let transform = placement_transform(position, rotation_degrees)?;
         let tag = self.import_tags(1)?[0];
         let asset = prepared.assign(tag, bindings, &mut self.import_texture_names()?)?;
-        let ids = self.commit_import(vec![asset], transform)?;
+        let ids = self.commit_import(vec![asset], transform, &|| Ok(()))?;
         Ok((self.assets.last().unwrap(), ids[0]))
     }
 
     pub fn import_object_groups(
         &mut self,
-        document_id: &str,
-        revision: u64,
+        target: (&str, u64),
         prepared: &Arc<Prepared>,
         bindings: &Bindings,
         options: object_import::SplitOptions,
         transform: Transform,
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<(Vec<u32>, Vec<usize>, object_import::SplitPlan)> {
-        self.check_revision(document_id, revision)?;
+        self.check_revision(target.0, target.1)?;
+        check()?;
         let transform = placement_transform(transform.position, transform.rotation_degrees)?;
         self.check_import(prepared, bindings)?;
         let plan = prepared.model.split_plan(bindings, options)?;
@@ -794,7 +796,7 @@ impl Document {
             bindings,
             &mut self.import_texture_names()?,
         )?;
-        let ids = self.commit_import(assets, transform)?;
+        let ids = self.commit_import(assets, transform, check)?;
         Ok((
             tags.into_iter().map(u32::from_le_bytes).collect(),
             ids,
@@ -824,15 +826,23 @@ impl Document {
             .collect()
     }
 
-    fn commit_import(&mut self, assets: Vec<Asset>, transform: Transform) -> Result<Vec<usize>> {
+    fn commit_import(
+        &mut self,
+        assets: Vec<Asset>,
+        transform: Transform,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Vec<usize>> {
         let assets: Vec<_> = assets.into_iter().map(Arc::new).collect();
         let mut imports = self.imports.clone();
         imports.extend(assets.iter().cloned());
+        check()?;
         crate::crp_export::append_assets(&self.track_geometry, &imports)?;
         let texture_count: usize = self.imports.iter().map(|asset| asset.textures.len()).sum();
         let first_texture = self.textures.as_ref().unwrap().source_count() + texture_count;
         let first_placement = self.objects.len();
         let group = (assets.len() > 1).then_some(first_placement);
+        // Last fallible operation. After this fence publish the complete edit.
+        check()?;
         for asset in &assets {
             let id = self.push_placement(&asset.library, transform);
             self.objects[id].model_group = group;

@@ -205,6 +205,10 @@ impl Editor {
                     let summary = &draft.summary;
                     ui.label(summary.coordinate_conversion);
                     ui.label("Node transforms baked");
+                    if draft.prepared.image_windows > 0 {
+                        ui.label(format!("{:.1} MiB of image mips in {} decode window(s)",
+                            draft.prepared.mip_bytes as f64 / 1048576.0, draft.prepared.image_windows));
+                    }
                     ui.label(format!("Bounds {:?} to {:?}", summary.bounds.min, summary.bounds.max));
                     ui.label(format!("{} vertices · {} triangles · {} parts · {} materials",
                         summary.vertex_count, summary.triangle_count, summary.part_count,
@@ -320,8 +324,7 @@ impl Editor {
                 let mut guard = shared.lock().expect("editor state");
                 let document = guard.as_mut().context("Open a track first")?;
                 let (_, ids, _) = document.import_object_groups(
-                    &draft.document_id,
-                    draft.revision,
+                    (&draft.document_id, draft.revision),
                     &draft.prepared,
                     &draft.bindings,
                     Default::default(),
@@ -329,6 +332,7 @@ impl Editor {
                         position,
                         rotation_degrees: rotation,
                     },
+                    &|| Ok(()),
                 )?;
                 self.select_object(document, Some(ids[0]));
                 Ok(())

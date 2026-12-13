@@ -16,6 +16,7 @@ use std::{
 pub const MAX_GLB_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PATH_GLB_BYTES: usize = 128 * 1024 * 1024;
 const PATH_GEOMETRY_MULTIPLIER: usize = 8;
+const MAX_PATH_VERTICES: usize = 3_145_728;
 const COORDINATE_CONVERSION: &str = "glTF to game XYZ: metres, Y up, axes unchanged";
 
 const MAX_VERTICES: usize = 262_144;
@@ -72,9 +73,9 @@ pub enum AlphaMode {
 }
 
 #[derive(Debug)]
-pub struct EmbeddedImage {
-    pub mime: String,
-    pub bytes: Vec<u8>,
+struct EmbeddedImage<'a> {
+    mime: &'a str,
+    bytes: &'a [u8],
 }
 
 #[derive(Debug)]
@@ -85,7 +86,6 @@ pub struct Model {
     pub parts: Vec<Part>,
     node_parts: Vec<std::ops::Range<usize>>,
     pub materials: BTreeMap<usize, Material>,
-    pub images: BTreeMap<usize, EmbeddedImage>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -104,7 +104,7 @@ fn read_file(path: &Path) -> Result<Vec<u8>> {
         metadata.len() <= MAX_PATH_GLB_BYTES as u64,
         "GLB exceeds the path byte limit"
     );
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(metadata.len() as usize + 1);
     file.by_ref()
         .take((MAX_PATH_GLB_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -129,12 +129,28 @@ fn check_local_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn decode(bytes: &[u8]) -> Result<Model> {
-    ensure!(bytes.len() <= MAX_GLB_BYTES, "GLB exceeds 8 MiB");
-    decode_model(bytes, 1, MAX_GLB_BYTES)
+#[cfg(test)]
+fn decode(bytes: &[u8]) -> Result<Model> {
+    Ok(Prepared::new(bytes)?.model)
 }
 
-fn decode_model(bytes: &[u8], multiplier: usize, image_limit: usize) -> Result<Model> {
+#[derive(Clone, Copy)]
+enum Input {
+    Inline,
+    Path,
+}
+
+fn decode_model(bytes: &[u8], input: Input, check: &dyn Fn() -> Result<()>) -> Result<Prepared> {
+    let (multiplier, vertex_limit, image_limit, mip_limit) = match input {
+        Input::Inline => (1, MAX_VERTICES, MAX_GLB_BYTES, MAX_IMAGE_BYTES),
+        Input::Path => (
+            PATH_GEOMETRY_MULTIPLIER,
+            MAX_PATH_VERTICES,
+            MAX_PATH_GLB_BYTES,
+            MAX_PATH_MIPS,
+        ),
+    };
+    check()?;
     ensure!(
         bytes.len() >= 20
             && &bytes[..8] == b"glTF\x02\0\0\0"
@@ -219,7 +235,6 @@ fn decode_model(bytes: &[u8], multiplier: usize, image_limit: usize) -> Result<M
         parts: Vec::new(),
         node_parts: Vec::new(),
         materials: BTreeMap::new(),
-        images: BTreeMap::new(),
         diagnostics: file
             .extensions_used()
             .map(|name| Diagnostic {
@@ -228,6 +243,7 @@ fn decode_model(bytes: &[u8], multiplier: usize, image_limit: usize) -> Result<M
             })
             .collect(),
     };
+    let mut images = BTreeMap::new();
     let mut stack: Vec<_> = scene.nodes().map(|node| (node, Mat4::IDENTITY)).collect();
     stack.reverse();
     let mut seen = BTreeSet::new();
@@ -257,6 +273,7 @@ fn decode_model(bytes: &[u8], multiplier: usize, image_limit: usize) -> Result<M
         let normal_matrix = linear.inverse().transpose();
         let start = model.parts.len();
         for primitive in mesh.primitives() {
+            check()?;
             omitted_vertex_colors |= primitive.get(&Semantic::Colors(0)).is_some();
             ensure!(
                 primitive.mode() == Mode::Triangles && primitive.morph_targets().len() == 0,
@@ -273,20 +290,20 @@ fn decode_model(bytes: &[u8], multiplier: usize, image_limit: usize) -> Result<M
                 if let Some(info) = material.pbr_metallic_roughness().base_color_texture() {
                     let image = info.texture().source();
                     if let std::collections::btree_map::Entry::Vacant(entry) =
-                        model.images.entry(image.index())
+                        images.entry(image.index())
                     {
                         let gltf::image::Source::View { view, mime_type } = image.source() else {
                             unreachable!("buffer-view images checked above")
                         };
-                        // Views may alias the same input bytes. Bound the aggregate copies.
+                        // Charge aliases too, but borrow the encoded slices instead of cloning them.
                         ensure!(
                             view.length() <= image_limit - image_bytes,
                             "Embedded image views exceed {image_limit} bytes"
                         );
                         image_bytes += view.length();
                         entry.insert(EmbeddedImage {
-                            mime: mime_type.into(),
-                            bytes: blob[view.offset()..view.offset() + view.length()].to_vec(),
+                            mime: mime_type,
+                            bytes: &blob[view.offset()..view.offset() + view.length()],
                         });
                     }
                 }
@@ -300,8 +317,13 @@ fn decode_model(bytes: &[u8], multiplier: usize, image_limit: usize) -> Result<M
                 .context("Missing POSITION")?;
             let count = positions.count();
             ensure!(
-                count <= MAX_VERTICES * multiplier - vertex_count,
-                "Model exceeds the vertex limit"
+                count <= MAX_VERTICES * multiplier,
+                "Primitive exceeds the vertex limit of {}",
+                MAX_VERTICES * multiplier
+            );
+            ensure!(
+                count <= vertex_limit - vertex_count,
+                "Model exceeds the vertex limit of {vertex_limit}"
             );
             vertex_count += count;
             check_accessor(&positions, Dimensions::Vec3, &[DataType::F32], false, blob)?;
@@ -378,7 +400,7 @@ fn decode_model(bytes: &[u8], multiplier: usize, image_limit: usize) -> Result<M
                 });
             }
             ensure!(vertices.len() == count, "POSITION data is incomplete");
-            let mut indices: Vec<_> = match reader.read_indices() {
+            let indices: Vec<_> = match reader.read_indices() {
                 Some(indices) => indices.into_u32().collect(),
                 None if primitive.indices().is_none() => (0..count as u32).collect(),
                 None => anyhow::bail!("Invalid index data"),
@@ -387,29 +409,7 @@ fn decode_model(bytes: &[u8], multiplier: usize, image_limit: usize) -> Result<M
                 indices.len() == index_count && indices.iter().all(|&i| (i as usize) < count),
                 "Triangle index falls outside POSITION data"
             );
-            let sides = if model.materials[&slot].double_sided {
-                2
-            } else {
-                1
-            };
-            if multiplier > 1 && (count > MAX_VERTICES || index_count * sides > MAX_CORNERS) {
-                let axis = spatial_axis(bounds(vertices.iter()));
-                let mut triangles: Vec<_> = indices
-                    .as_chunks::<3>()
-                    .0
-                    .iter()
-                    .map(|tri| {
-                        let key = tri
-                            .iter()
-                            .map(|&i| vertices[i as usize].position[axis])
-                            .sum::<f32>();
-                        (key, [tri[0], tri[1], tri[2]])
-                    })
-                    .collect();
-                triangles.sort_by(|a, b| a.0.total_cmp(&b.0));
-                indices.clear();
-                indices.extend(triangles.into_iter().flat_map(|(_, tri)| tri));
-            }
+            check()?;
             partition(
                 &mut model.parts,
                 part_limit,
@@ -441,7 +441,7 @@ fn decode_model(bytes: &[u8], multiplier: usize, image_limit: usize) -> Result<M
             message: "glTF vertex colors were omitted".into(),
         });
     }
-    Ok(model)
+    Prepared::from_model(model, images, mip_limit, check)
 }
 
 fn check_accessor(
@@ -798,6 +798,150 @@ pub mod tests {
         })
     }
 
+    // Distinct image indices can alias a view. Count them separately, but not
+    // again when the second scene node references the same image indices.
+    pub fn mip_fixture(count: usize, corrupt_last: bool) -> Vec<u8> {
+        fixture(|doc, bin| {
+            with_texture(doc, bin, 3, [0; 4]);
+            let png = crate::textures::test_support::encode_png(1024, 1024, [17, 91, 254, 67]);
+            bin.truncate(60);
+            bin.extend(&png);
+            doc["buffers"][0]["byteLength"] = json!(bin.len());
+            doc["bufferViews"][2]["byteLength"] = json!(png.len());
+            // Same valid IHDR, but no image data, to fail after the first window.
+            doc["bufferViews"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"buffer":0, "byteOffset":60, "byteLength":33}));
+            let primitive = doc["meshes"][0]["primitives"][0].clone();
+            let material = doc["materials"][0].clone();
+            doc["meshes"][0]["primitives"] = json!([]);
+            for name in ["materials", "textures", "images"] {
+                doc[name] = json!([]);
+            }
+            for i in 0..count {
+                let view = if corrupt_last && i + 1 == count { 3 } else { 2 };
+                let mut m = material.clone();
+                m["pbrMetallicRoughness"]["baseColorTexture"]["index"] = json!(i);
+                m["alphaMode"] = json!("MASK");
+                let mut p = primitive.clone();
+                p["material"] = json!(i);
+                doc["meshes"][0]["primitives"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(p);
+                doc["materials"].as_array_mut().unwrap().push(m);
+                doc["textures"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"source":i}));
+                doc["images"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"bufferView":view, "mimeType":"image/png"}));
+            }
+        })
+    }
+
+    #[test]
+    fn image_windows_preserve_native_size_alpha_and_inline_limits() {
+        let bytes = mip_fixture(7, false);
+        assert!(bytes.len() < MAX_GLB_BYTES);
+        assert!(format!("{:#}", Prepared::new(&bytes).unwrap_err()).contains("32 MiB"));
+        let model = decode_model(&bytes, Input::Path, &|| Ok(())).unwrap();
+        assert_eq!(model.image_windows, 2);
+        assert_eq!(model.mip_bytes, 7 * 5_592_404);
+        assert_eq!(model.images.len(), 7);
+        for pixels in model.images.values() {
+            assert_eq!((pixels.width, pixels.height), (1024, 1024));
+            assert_eq!(pixels.mips.len(), 11);
+            assert_eq!(&pixels.mips[0][..4], &[17, 91, 254, 67]);
+            assert_eq!(pixels.mips[10], [17, 91, 254, 67]);
+        }
+        let excessive = mip_fixture(73, false);
+        let error = decode_model(&excessive, Input::Path, &|| Ok(())).unwrap_err();
+        assert!(format!("{error:#}").contains("384 MiB at embedded image 72"));
+    }
+
+    #[test]
+    fn retained_mips_count_shared_models_once_even_across_groups() {
+        let make = |bytes| {
+            let mut p = Prepared::new(&fixture(|_, _| {})).unwrap();
+            // Exercise the arithmetic without allocating half a GiB.
+            p.mip_bytes = bytes;
+            Arc::new(p)
+        };
+        let model = make(MAX_PATH_MIPS);
+        let asset = Arc::new(
+            model
+                .assign(*b"I000", &Bindings::new(), &mut BTreeSet::new())
+                .unwrap(),
+        );
+        let imports = [asset.clone(), asset];
+        make(MAX_DOCUMENT_MIPS - MAX_PATH_MIPS)
+            .check_retained_mips(&imports)
+            .unwrap();
+        assert!(
+            make(MAX_DOCUMENT_MIPS - MAX_PATH_MIPS + 1)
+                .check_retained_mips(&imports)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn splitting_textured_geometry_does_not_sort_source_faces() {
+        let bytes = fixture(|doc, bin| {
+            with_texture(doc, bin, 3, [11, 12, 13, 1]);
+            doc["materials"][0]["alphaMode"] = json!("MASK");
+            doc["materials"][0]["doubleSided"] = json!(true);
+            let start = bin.len().next_multiple_of(4);
+            bin.resize(start, 0);
+            let count = MAX_CORNERS / 2 + 3;
+            for i in 0..count / 3 {
+                // Distinct cyclic starts make an accidental reordering observable.
+                bin.extend((0..3).map(|k| ((i + k) % 3) as u8));
+            }
+            doc["buffers"][0]["byteLength"] = json!(bin.len());
+            doc["bufferViews"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"buffer":0, "byteOffset":start, "byteLength":count}));
+            doc["accessors"].as_array_mut().unwrap().push(
+                json!({"bufferView":3, "componentType":5121, "type":"SCALAR", "count":count}),
+            );
+            doc["meshes"][0]["primitives"][0]["indices"] = json!(2);
+            doc["scenes"][0]["nodes"] = json!([1, 0]);
+        });
+        let data = decode_model(&bytes, Input::Path, &|| Ok(())).unwrap();
+        let plan = data
+            .model
+            .split_plan(&Bindings::new(), Default::default())
+            .unwrap();
+        assert!(plan.groups.len() >= 3);
+        assert!(
+            plan.groups
+                .iter()
+                .flat_map(|g| g.parts.iter().copied())
+                .eq(0..data.model.parts.len())
+        );
+        for node in &data.model.node_parts {
+            let mut i = 0;
+            for id in node.clone() {
+                let part = &data.model.parts[id];
+                for pair in part.indices.as_chunks::<6>().0 {
+                    assert_eq!(&pair[3..], &[pair[0], pair[2], pair[1]]);
+                    assert_eq!(
+                        part.vertices[pair[0] as usize].uv,
+                        [[0.25, 0.5], [0.75, 0.5], [0.25, 1.0]][i % 3]
+                    );
+                    i += 1;
+                }
+                assert_eq!(part.indices.len() % 6, 0);
+            }
+            assert_eq!(i, MAX_CORNERS / 6 + 1);
+        }
+    }
+
     #[test]
     fn bounds_path_reads_and_summarizes_converted_geometry() {
         let root = tempfile::tempdir().unwrap();
@@ -987,8 +1131,8 @@ pub mod tests {
         )).unwrap();
         let decoded = decode_image(
             &EmbeddedImage {
-                mime: "image/jpeg".into(),
-                bytes: jpeg,
+                mime: "image/jpeg",
+                bytes: &jpeg,
             },
             &mut 20,
             false,
@@ -1004,8 +1148,8 @@ pub mod tests {
         assert!(
             decode_image(
                 &EmbeddedImage {
-                    mime: "image/png".into(),
-                    bytes: png.clone()
+                    mime: "image/png",
+                    bytes: &png
                 },
                 &mut 19,
                 false,
@@ -1140,6 +1284,8 @@ use std::{io::Cursor, sync::Arc};
 
 const MAX_IMAGE_DIMENSION: u32 = 1024;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_PATH_MIPS: usize = 384 * 1024 * 1024;
+const MAX_DOCUMENT_MIPS: usize = 512 * 1024 * 1024;
 
 pub type Bindings = BTreeMap<usize, String>;
 
@@ -1448,6 +1594,23 @@ impl Model {
         let mut groups = Vec::new();
         if reasons.is_empty() {
             groups.push(all);
+        } else if !bindings.is_empty()
+            || self
+                .materials
+                .values()
+                .any(|m| m.image.is_some() || m.alpha_mode == AlphaMode::Mask)
+        {
+            // Transparent texels can matter even on a nominally opaque binding.
+            // Costs are monotone, so taking the longest fitting prefix minimizes
+            // group count among plans preserving the source order.
+            groups = self.ordered_groups(bindings, false);
+            // Prefer intact scene nodes when doing so costs no extra assets.
+            if self.node_parts.len() > 1 {
+                let by_node = self.ordered_groups(bindings, true);
+                if by_node.len() == groups.len() {
+                    groups = by_node;
+                }
+            }
         } else {
             let mut units = Vec::new();
             for node in &self.node_parts {
@@ -1506,12 +1669,39 @@ impl Model {
                 .collect(),
         })
     }
+
+    fn ordered_groups(&self, bindings: &Bindings, whole_nodes: bool) -> Vec<GroupUsage> {
+        let mut groups = Vec::new();
+        let mut group = GroupUsage::default();
+        let mut append = |unit: GroupUsage| {
+            if !group.fits(&unit) {
+                groups.push(std::mem::take(&mut group));
+            }
+            group.add(unit);
+        };
+        for node in &self.node_parts {
+            if whole_nodes {
+                let unit = self.usage(node.clone(), bindings);
+                if GroupUsage::default().fits(&unit) {
+                    append(unit);
+                    continue;
+                }
+            }
+            for index in node.clone() {
+                append(self.usage([index], bindings));
+            }
+        }
+        groups.push(group);
+        groups
+    }
 }
 
 #[derive(Debug)]
 pub struct Prepared {
     pub model: Model,
     images: BTreeMap<usize, Arc<TexturePixels>>,
+    pub mip_bytes: usize,
+    pub image_windows: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -1534,15 +1724,19 @@ pub struct Asset {
 
 impl Prepared {
     pub fn new(bytes: &[u8]) -> Result<Self> {
-        Self::from_model(decode(bytes)?)
+        ensure!(bytes.len() <= MAX_GLB_BYTES, "GLB exceeds 8 MiB");
+        decode_model(bytes, Input::Inline, &|| Ok(()))
     }
 
     pub fn from_path(path: &Path) -> Result<Self> {
+        Self::from_path_checked(path, &|| Ok(()))
+    }
+
+    pub fn from_path_checked(path: &Path, check: &dyn Fn() -> Result<()>) -> Result<Self> {
         (|| {
+            check()?;
             let bytes = read_file(path)?;
-            let model = decode_model(&bytes, PATH_GEOMETRY_MULTIPLIER, MAX_PATH_GLB_BYTES)?;
-            drop(bytes);
-            Self::from_model(model)
+            decode_model(&bytes, Input::Path, check)
         })()
         .with_context(|| {
             format!(
@@ -1552,21 +1746,81 @@ impl Prepared {
         })
     }
 
-    fn from_model(mut model: Model) -> Result<Self> {
+    fn from_model(
+        model: Model,
+        sources: BTreeMap<usize, EmbeddedImage<'_>>,
+        limit: usize,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Self> {
         let mut images = BTreeMap::new();
-        let mut budget = MAX_IMAGE_BYTES;
+        let mut windows = Vec::new();
+        let mut window = Vec::new();
+        let mut window_bytes = 0;
+        let mut mip_bytes = 0;
+        // Check all dimensions and the aggregate cost before the first full decode.
+        for (index, source) in sources {
+            check()?;
+            let cost = source
+                .mip_bytes()
+                .with_context(|| format!("Invalid embedded image {index}"))?;
+            ensure!(
+                cost <= limit - mip_bytes,
+                "Decoded image mips exceed {} MiB at embedded image {index}",
+                limit >> 20
+            );
+            if cost > MAX_IMAGE_BYTES - window_bytes {
+                windows.push(std::mem::take(&mut window));
+                window_bytes = 0;
+            }
+            window.push((index, source));
+            window_bytes += cost;
+            mip_bytes += cost;
+        }
+        if !window.is_empty() {
+            windows.push(window);
+        }
+        let image_windows = windows.len();
         let masked_images: BTreeSet<_> = model
             .materials
             .values()
             .filter(|material| material.alpha_mode == AlphaMode::Mask)
             .filter_map(|material| material.image)
             .collect();
-        for (index, source) in std::mem::take(&mut model.images) {
-            let image = decode_image(&source, &mut budget, masked_images.contains(&index))
-                .with_context(|| format!("Invalid embedded image {index}"))?;
-            images.insert(index, Arc::new(image));
+        for window in windows {
+            let mut budget = MAX_IMAGE_BYTES;
+            for (index, source) in window {
+                check()?;
+                let image = decode_image(&source, &mut budget, masked_images.contains(&index))
+                    .with_context(|| format!("Invalid embedded image {index}"))?;
+                images.insert(index, Arc::new(image));
+            }
         }
-        Ok(Self { model, images })
+        check()?;
+        Ok(Self {
+            model,
+            images,
+            mip_bytes,
+            image_windows,
+        })
+    }
+
+    pub fn check_retained_mips(&self, imports: &[Arc<Asset>]) -> Result<()> {
+        // Asset groups share a prepared model, including pixels hidden by explicit
+        // bindings. Count each allocation only once, not once per library asset.
+        let mut seen = BTreeSet::new();
+        let mut remaining = MAX_DOCUMENT_MIPS;
+        for existing in imports
+            .iter()
+            .map(|asset| asset.prepared.as_ref())
+            .chain([self])
+        {
+            if seen.insert(std::ptr::from_ref(existing)) {
+                remaining = remaining
+                    .checked_sub(existing.mip_bytes)
+                    .context("Imported image mips in the active document exceed 512 MiB")?;
+            }
+        }
+        Ok(())
     }
 
     pub fn texture_names(
@@ -1725,36 +1979,57 @@ pub fn fsh_names(bytes: &[u8]) -> Result<BTreeSet<[u8; 4]>> {
         .collect())
 }
 
+impl EmbeddedImage<'_> {
+    fn mip_bytes(&self) -> Result<usize> {
+        let (width, height) = match self.mime {
+            "image/png" => {
+                let mut decoder = png::Decoder::new(Cursor::new(self.bytes));
+                let info = decoder.read_header_info()?;
+                (info.width, info.height)
+            }
+            "image/jpeg" => {
+                let mut decoder = jpeg_decoder::Decoder::new(self.bytes);
+                decoder.set_max_decoding_buffer_size((MAX_IMAGE_DIMENSION as usize).pow(2) * 4);
+                decoder.read_info()?;
+                let info = decoder.info().context("Missing JPEG image header")?;
+                (u32::from(info.width), u32::from(info.height))
+            }
+            _ => anyhow::bail!("Only embedded PNG and JPEG images are supported"),
+        };
+        let mut budget = MAX_IMAGE_BYTES;
+        dimensions(width, height, &mut budget)?;
+        Ok(MAX_IMAGE_BYTES - budget)
+    }
+}
+
+fn dimensions(width: u32, height: u32, budget: &mut usize) -> Result<u32> {
+    ensure!(
+        width > 0 && height > 0 && width <= MAX_IMAGE_DIMENSION && height <= MAX_IMAGE_DIMENSION,
+        "Image dimensions exceed {MAX_IMAGE_DIMENSION} × {MAX_IMAGE_DIMENSION}"
+    );
+    let (mut w, mut h) = (width, height);
+    let mut levels = 0;
+    loop {
+        let size = (w * h * 4) as usize;
+        ensure!(size <= *budget, "Decoded images exceed 32 MiB");
+        *budget -= size;
+        levels += 1;
+        if (w, h) == (1, 1) {
+            break;
+        }
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
+    }
+    Ok(levels)
+}
+
 fn decode_image(
-    image: &EmbeddedImage,
+    image: &EmbeddedImage<'_>,
     budget: &mut usize,
     keep_alpha: bool,
 ) -> Result<TexturePixels> {
-    let dimensions = |width, height, budget: &mut usize| -> Result<u32> {
-        ensure!(
-            width > 0
-                && height > 0
-                && width <= MAX_IMAGE_DIMENSION
-                && height <= MAX_IMAGE_DIMENSION,
-            "Image dimensions exceed {MAX_IMAGE_DIMENSION} × {MAX_IMAGE_DIMENSION}"
-        );
-        let (mut w, mut h) = (width, height);
-        let mut levels = 0;
-        loop {
-            let size = (w * h * 4) as usize;
-            ensure!(size <= *budget, "Decoded images exceed 32 MiB");
-            *budget -= size;
-            levels += 1;
-            if (w, h) == (1, 1) {
-                break;
-            }
-            (w, h) = ((w / 2).max(1), (h / 2).max(1));
-        }
-        Ok(levels)
-    };
-    let (width, height, levels, mut rgba) = match image.mime.as_str() {
+    let (width, height, levels, mut rgba) = match image.mime {
         "image/png" => {
-            let mut decoder = png::Decoder::new(Cursor::new(image.bytes.as_slice()));
+            let mut decoder = png::Decoder::new(Cursor::new(image.bytes));
             let info = decoder.read_header_info()?;
             let (width, height) = (info.width, info.height);
             let levels = dimensions(width, height, budget)?;
@@ -1762,7 +2037,7 @@ fn decode_image(
             (width, height, levels, pixels)
         }
         "image/jpeg" => {
-            let mut decoder = jpeg_decoder::Decoder::new(image.bytes.as_slice());
+            let mut decoder = jpeg_decoder::Decoder::new(image.bytes);
             decoder.set_max_decoding_buffer_size((MAX_IMAGE_DIMENSION as usize).pow(2) * 4);
             decoder.read_info()?;
             let info = decoder.info().context("Missing JPEG image header")?;

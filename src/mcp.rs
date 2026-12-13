@@ -836,6 +836,7 @@ struct EditorTools {
     pending_viewport: PendingViewport,
     pending_asset_preview: PendingAssetPreview,
     geometry_cache: GeometrySnapshotCache,
+    path_import: Arc<Mutex<()>>,
     ui: egui::Context,
     tool_router: ToolRouter<Self>,
 }
@@ -1996,9 +1997,22 @@ fn racing_line_payload(
     }
 }
 
+#[derive(Debug)]
+struct ImportCancelled;
+
+impl std::fmt::Display for ImportCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The local GLB operation was cancelled before publication")
+    }
+}
+
+impl std::error::Error for ImportCancelled {}
+
 fn path_import_error(error: anyhow::Error, path: &std::path::Path) -> CallToolResult {
     CallToolResult::structured_error(json!({
-        "code": if error.is::<EditConflict>() { "conflict" } else { "invalid_import" },
+        "code": if error.is::<EditConflict>() { "conflict" }
+            else if error.is::<ImportCancelled>() { "cancelled" }
+            else { "invalid_import" },
         "message": format!("{error:#}"),
         "glb_path": path,
         "max_glb_bytes": crate::object_import::MAX_PATH_GLB_BYTES,
@@ -2886,18 +2900,78 @@ impl EditorTools {
         }
     }
 
-    fn prepare_path_import(
+    async fn path_import(
         &self,
-        request: &InspectObjectImportPathRequest,
-    ) -> Result<Arc<Prepared>> {
-        {
-            let active = self.document.lock().expect("editor state");
-            active
-                .as_ref()
-                .ok_or(EditConflict)?
-                .check_revision(&request.document_id, request.expected_revision)?;
+        context: RequestContext<rmcp::RoleServer>,
+        request: InspectObjectImportPathRequest,
+        placement: Option<crate::objects::Transform>,
+    ) -> CallToolResult {
+        let token = context.ct.child_token();
+        let _cancel_on_drop = token.clone().drop_guard();
+        let path = request.glb_path.clone();
+        let shared = self.document.clone();
+        let gate = self.path_import.clone();
+        let ui = self.ui.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let check = || {
+                ensure!(!token.is_cancelled(), ImportCancelled);
+                Ok(())
+            };
+            check()?;
+            let _guard = gate
+                .try_lock()
+                .ok()
+                .context("Another local GLB operation is in progress")?;
+            {
+                let active = shared.lock().expect("editor state");
+                active
+                    .as_ref()
+                    .ok_or(EditConflict)?
+                    .check_revision(&request.document_id, request.expected_revision)?;
+            }
+            let prepared = Arc::new(Prepared::from_path_checked(&request.glb_path, &check)?);
+            let mut active = shared.lock().expect("editor state");
+            let document = active.as_mut().ok_or(EditConflict)?;
+            let mut response = if let Some(transform) = placement {
+                let (asset_tags, placement_ids, plan) = document.import_object_groups(
+                    (&request.document_id, request.expected_revision),
+                    &prepared,
+                    &request.texture_bindings,
+                    request.split,
+                    transform,
+                    &check,
+                )?;
+                ui.request_repaint();
+                json!({
+                    "asset_tags": asset_tags,
+                    "placement_ids": placement_ids,
+                    "revision": document.revision(),
+                    "split_plan": plan,
+                    "diagnostics": prepared.model.diagnostics,
+                })
+            } else {
+                document.check_revision(&request.document_id, request.expected_revision)?;
+                document.check_import(&prepared, &request.texture_bindings)?;
+                let plan = prepared
+                    .model
+                    .split_plan(&request.texture_bindings, request.split)?;
+                check()?;
+                let mut summary = inspection(document, &prepared, &request.texture_bindings);
+                summary["split_plan"] = json!(plan);
+                summary["max_glb_bytes"] = json!(crate::object_import::MAX_PATH_GLB_BYTES);
+                summary
+            };
+            response["decoded_mip_bytes"] = json!(prepared.mip_bytes);
+            response["image_windows"] = json!(prepared.image_windows);
+            Ok(response)
+        })
+        .await
+        .context("GLB preparation worker stopped")
+        .and_then(|result| result);
+        match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => path_import_error(error, &path),
         }
-        Ok(Arc::new(Prepared::from_path(&request.glb_path)?))
     }
 
     fn apply_object_edit(&self, target: ObjectTarget, edit: ObjectEdit) -> CallToolResult {
@@ -4218,66 +4292,31 @@ impl EditorTools {
     #[tool(
         description = "Inspect a self-contained local GLB with bounds, materials, and a split plan without editing the active track."
     )]
-    fn inspect_object_import_path(
+    async fn inspect_object_import_path(
         &self,
+        context: RequestContext<rmcp::RoleServer>,
         Parameters(request): Parameters<InspectObjectImportPathRequest>,
     ) -> CallToolResult {
-        let result = (|| {
-            let prepared = self.prepare_path_import(&request)?;
-            let active = self.document.lock().expect("editor state");
-            let document = active.as_ref().ok_or(EditConflict)?;
-            document.check_revision(&request.document_id, request.expected_revision)?;
-            document.check_import(&prepared, &request.texture_bindings)?;
-            let plan = prepared
-                .model
-                .split_plan(&request.texture_bindings, request.split)?;
-            let mut summary = inspection(document, &prepared, &request.texture_bindings);
-            summary["split_plan"] = json!(plan);
-            summary["max_glb_bytes"] = json!(crate::object_import::MAX_PATH_GLB_BYTES);
-            Ok(summary)
-        })();
-        match result {
-            Ok(result) => CallToolResult::structured(result),
-            Err(error) => path_import_error(error, &request.glb_path),
-        }
+        self.path_import(context, request, None).await
     }
 
     #[tool(
         description = "Import a self-contained local GLB as decorative assets with automatic splitting and one Undo step."
     )]
-    fn import_object_path(
+    async fn import_object_path(
         &self,
+        context: RequestContext<rmcp::RoleServer>,
         Parameters(request): Parameters<ImportObjectPathRequest>,
     ) -> CallToolResult {
-        let model = request.model;
-        let result = (|| {
-            let prepared = self.prepare_path_import(&model)?;
-            let mut active = self.document.lock().expect("editor state");
-            let document = active.as_mut().ok_or(EditConflict)?;
-            let (asset_tags, placement_ids, plan) = document.import_object_groups(
-                &model.document_id,
-                model.expected_revision,
-                &prepared,
-                &model.texture_bindings,
-                model.split,
-                crate::objects::Transform {
-                    position: request.position,
-                    rotation_degrees: request.rotation_degrees,
-                },
-            )?;
-            self.ui.request_repaint();
-            Ok(json!({
-                "asset_tags": asset_tags,
-                "placement_ids": placement_ids,
-                "revision": document.revision(),
-                "split_plan": plan,
-                "diagnostics": prepared.model.diagnostics,
-            }))
-        })();
-        match result {
-            Ok(result) => CallToolResult::structured(result),
-            Err(error) => path_import_error(error, &model.glb_path),
-        }
+        self.path_import(
+            context,
+            request.model,
+            Some(crate::objects::Transform {
+                position: request.position,
+                rotation_degrees: request.rotation_degrees,
+            }),
+        )
+        .await
     }
 
     #[tool(
@@ -4570,6 +4609,8 @@ pub struct Endpoint {
     pending_history: PendingHistory,
     pending_viewport: PendingViewport,
     pending_asset_preview: PendingAssetPreview,
+    #[cfg(test)]
+    path_gate: Arc<Mutex<()>>,
 }
 
 impl Endpoint {
@@ -4596,6 +4637,9 @@ impl Endpoint {
         let pending_viewport: PendingViewport = Default::default();
         let pending_asset_preview: PendingAssetPreview = Default::default();
         let geometry_cache: GeometrySnapshotCache = Default::default();
+        let path_import: Arc<Mutex<()>> = Default::default();
+        #[cfg(test)]
+        let path_gate = path_import.clone();
         let requests = pending_ui.clone();
         let history = pending_history.clone();
         let viewport = pending_viewport.clone();
@@ -4609,6 +4653,7 @@ impl Endpoint {
                     pending_viewport: viewport.clone(),
                     pending_asset_preview: asset_preview.clone(),
                     geometry_cache: geometry_cache.clone(),
+                    path_import: path_import.clone(),
                     ui: ui.clone(),
                     tool_router: EditorTools::tool_router(),
                 })
@@ -4632,6 +4677,8 @@ impl Endpoint {
             url: format!("http://{host}/mcp"),
             port: address.port(),
             runtime: Some(runtime),
+            #[cfg(test)]
+            path_gate,
             pending_ui,
             pending_history,
             pending_viewport,
@@ -5950,6 +5997,7 @@ mod tests {
             pending_viewport: Default::default(),
             pending_asset_preview: Default::default(),
             geometry_cache: Default::default(),
+            path_import: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
         };
@@ -8144,6 +8192,7 @@ mod tests {
             pending_viewport: Default::default(),
             pending_asset_preview: Default::default(),
             geometry_cache: Default::default(),
+            path_import: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
         };
@@ -8224,6 +8273,7 @@ mod tests {
             pending_viewport: Default::default(),
             pending_asset_preview: Default::default(),
             geometry_cache: Default::default(),
+            path_import: Default::default(),
             ui: Default::default(),
             tool_router: EditorTools::tool_router(),
         };
@@ -12642,6 +12692,52 @@ mod tests {
         assert!(!document.object_textures(0).unwrap()[0].replaced);
     }
 
+    fn cancel_path_before_decode(endpoint: &Endpoint, active: &SharedDocument, arguments: Value) {
+        let (host, session) = open_session(endpoint, Duration::from_secs(5));
+        // Hold the document read until the worker has its exclusive path permit.
+        // This avoids relying on how long the machine takes to decode the GLB.
+        let guard = active.lock().unwrap();
+        let caller = {
+            let (host, session) = (host.clone(), session.clone());
+            std::thread::spawn(move || {
+                send_http(
+                    &host,
+                    &session,
+                    json!({
+                        "jsonrpc":"2.0", "id":42, "method":"tools/call",
+                        "params":{"name":"import_object_path","arguments":arguments}
+                    }),
+                    Duration::from_secs(3),
+                )
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while endpoint.path_gate.try_lock().is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "GLB worker not started"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        send_http(
+            &host,
+            &session,
+            json!({
+                "jsonrpc":"2.0","method":"notifications/cancelled",
+                "params":{"requestId":42,"reason":"cancel path test"}
+            }),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        drop(guard);
+        let _ = caller.join().unwrap();
+        let _finished = endpoint.path_gate.lock().unwrap();
+        let active = active.lock().unwrap();
+        let doc = active.as_ref().unwrap();
+        assert_eq!(doc.revision(), 0);
+        assert!(doc.imports().is_empty() && !doc.can_undo() && !doc.can_redo());
+    }
+
     #[test]
     fn path_tools_inspect_import_and_stage_a_split_model() {
         use crate::{
@@ -12706,6 +12802,41 @@ mod tests {
                 .unwrap()
                 .contains("Alpha-blend (BLEND) materials are unsupported")
         );
+        fs::write(&path, crate::object_import::tests::mip_fixture(7, true)).unwrap();
+        let mut bad = request.clone();
+        bad["position"] = json!([0, 0, 0]);
+        let error = tool(40, "import_object_path", bad);
+        assert_eq!(error["code"], "invalid_import", "{error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("embedded image 6"),
+            "{error}"
+        );
+        {
+            let mut active = active.lock().unwrap();
+            let doc = active.as_mut().unwrap();
+            // Cancel after the dry-run CRP roundtrip, at the final publish fence.
+            let checks = std::cell::Cell::new(0);
+            let result = doc.import_object_groups(
+                (context["document_id"].as_str().unwrap(), 0),
+                &Arc::new(Prepared::new(&fixture(|_, _| {})).unwrap()),
+                &Bindings::new(),
+                Default::default(),
+                crate::objects::Transform::new([0.0; 3]),
+                &|| {
+                    checks.set(checks.get() + 1);
+                    ensure!(checks.get() != 3, ImportCancelled);
+                    Ok(())
+                },
+            );
+            assert!(result.unwrap_err().is::<ImportCancelled>());
+            assert_eq!(doc.revision(), 0);
+            assert!(!doc.can_undo() && !doc.can_redo());
+            assert_eq!(doc.objects().count(), 0);
+            assert!(doc.imports().is_empty() && doc.assets().is_empty());
+        }
         fs::write(&path, large_fixture(6, 16_000)).unwrap();
         let inspected = tool(5, "inspect_object_import_path", request.clone());
         let prepared = Prepared::from_path(&path).unwrap();
@@ -12729,6 +12860,7 @@ mod tests {
         assert_eq!(tool(7, "list_objects", json!({}))["objects"], json!([]));
         assert!(!active.lock().unwrap().as_ref().unwrap().can_undo());
         request["split"] = json!({"max_groups":2});
+        cancel_path_before_decode(&endpoint, &active, request.clone());
         let imported = tool(8, "import_object_path", request.clone());
         assert_eq!(imported["revision"], 1, "{imported:#}");
         assert_eq!(imported["split_plan"], inspected["split_plan"]);
@@ -14143,10 +14275,43 @@ mod tests {
             );
             revision += 1;
             assert_eq!(imported["revision"], revision, "{imported}");
+            let groups = imported["asset_tags"].as_array().unwrap().len();
             println!(
-                "Imported {revision}, groups {}",
-                imported["asset_tags"].as_array().unwrap().len()
+                "Imported {revision}, groups {groups}, mip bytes {}, windows {}",
+                imported["decoded_mip_bytes"], imported["image_windows"]
             );
+            if std::env::var_os("TRACK_EDITOR_TEST_UNDO").is_some() && i == 0 {
+                let mut active = active.lock().unwrap();
+                let doc = active.as_mut().unwrap();
+                let ids: Vec<usize> =
+                    serde_json::from_value(imported["placement_ids"].clone()).unwrap();
+                let tags: Vec<u32> =
+                    serde_json::from_value(imported["asset_tags"].clone()).unwrap();
+                assert_eq!(ids.len(), groups);
+                let textures = |doc: &Document| {
+                    doc.imports()
+                        .iter()
+                        .flat_map(|x| x.textures.keys().copied())
+                        .collect::<Vec<_>>()
+                };
+                let names = textures(doc);
+                doc.undo();
+                assert!(!doc.can_undo() && doc.imports().is_empty() && textures(doc).is_empty());
+                assert!(ids.iter().all(|&id| doc.object(id).is_none()));
+                doc.redo();
+                assert_eq!(textures(doc), names);
+                assert!(
+                    ids.iter()
+                        .zip(tags)
+                        .all(|(&id, tag)| doc.object(id).unwrap().source
+                            == crate::objects::MeshKey::Scn(tag))
+                );
+                revision = doc.revision();
+                println!(
+                    "Restored {} textures and {groups} groups with a single undo/redo",
+                    names.len()
+                );
+            }
         }
         let result = tool(
             1000,
