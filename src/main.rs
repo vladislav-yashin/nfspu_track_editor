@@ -20,6 +20,7 @@ mod object_import;
 mod objects;
 mod runoff;
 mod settings;
+mod sky;
 // Data-driven stream-slot bindings of the track's render methods: the export
 // packing path resolves every new primitive's slots through them.
 mod stream_binding;

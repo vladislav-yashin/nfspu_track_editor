@@ -925,6 +925,46 @@ struct HistoryTarget {
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct InspectSkyRequest {
+    document_id: String,
+    #[serde(default)]
+    expected_revision: Option<u64>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct SetSkyRequest {
+    document_id: String,
+    expected_revision: u64,
+    source: SkySource,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum SkySource {
+    /// Three regular local files with absolute paths: .fsh, .bin and .txt.
+    Files {
+        textures: PathBuf,
+        geometry: PathBuf,
+        config: PathBuf,
+    },
+    /// A discovered donor. Omit installation to use the active document root.
+    Track {
+        track_id: String,
+        #[serde(default)]
+        installation: Option<PathBuf>,
+    },
+    /// Omit this optional group in exported snapshots.
+    Clear {},
+    /// Follow the source track's original sky policy again.
+    Reset {},
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct ViewportScreenshotRequest {
     /// Optional document ID to check together with expected_revision.
     document_id: Option<String>,
@@ -2908,6 +2948,61 @@ impl EditorTools {
         }
     }
 
+    async fn edit_sky(
+        &self,
+        context: RequestContext<rmcp::RoleServer>,
+        document_id: String,
+        expected_revision: u64,
+        prepare: impl FnOnce(&std::path::Path) -> Result<crate::sky::Selection> + Send + 'static,
+    ) -> CallToolResult {
+        let token = context.ct.child_token();
+        let _cancel_on_drop = token.clone().drop_guard();
+        let shared = self.document.clone();
+        let gate = self.path_import.clone();
+        let ui = self.ui.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let _guard = gate
+                .try_lock()
+                .ok()
+                .context("Another local import is in progress")?;
+            let root = {
+                let active = shared.lock().expect("editor state");
+                let document = active.as_ref().ok_or(EditConflict)?;
+                document.check_revision(&document_id, expected_revision)?;
+                document.sky_snapshot().root
+            };
+            ensure!(!token.is_cancelled(), "Cancelled before sky import");
+            let selection = prepare(&root)?;
+            let (changed, snapshot) = {
+                let mut active = shared.lock().expect("editor state");
+                let document = active.as_mut().ok_or(EditConflict)?;
+                document.check_revision(&document_id, expected_revision)?;
+                ensure!(!token.is_cancelled(), "Cancelled before sky publication");
+                (document.set_sky(selection)?, document.sky_snapshot())
+            };
+            if changed {
+                ui.request_repaint();
+            }
+            let mut response = snapshot.info();
+            response["changed"] = json!(changed);
+            Ok(response)
+        })
+        .await
+        .context("Sky import worker stopped")
+        .and_then(|result| result);
+        match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => texture_error(
+                error,
+                if context.ct.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "invalid_sky"
+                },
+            ),
+        }
+    }
+
     async fn path_import(
         &self,
         context: RequestContext<rmcp::RoleServer>,
@@ -3668,6 +3763,73 @@ impl EditorTools {
     fn get_editor_context(&self) -> CallToolResult {
         let document = self.document.lock().expect("editor state");
         CallToolResult::structured(json!(Document::context(document.as_ref())))
+    }
+
+    #[tool(
+        description = "Inspect the active track's effective sky: absent, inherited, override, cleared or invalid. Returns file sizes and SHA-256 digests, maps, geometry version, tiles and level counts. No blobs or paths. Requires document_id; expected_revision is optional."
+    )]
+    async fn inspect_sky(
+        &self,
+        Parameters(request): Parameters<InspectSkyRequest>,
+    ) -> CallToolResult {
+        let shared = self.document.clone();
+        let gate = self.path_import.clone();
+        let result = tokio::task::spawn_blocking(move || -> Result<Value> {
+            let _guard = gate
+                .try_lock()
+                .ok()
+                .context("Another local import is in progress")?;
+            let snapshot = {
+                let active = shared.lock().expect("editor state");
+                let doc = active.as_ref().ok_or(EditConflict)?;
+                doc.check_revision(
+                    &request.document_id,
+                    request.expected_revision.unwrap_or(doc.revision()),
+                )?;
+                doc.sky_snapshot()
+            };
+            Ok(snapshot.info())
+        })
+        .await
+        .context("Sky inspection worker stopped")
+        .and_then(|result| result);
+        match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => texture_error(error, "cannot_read_sky"),
+        }
+    }
+
+    #[tool(
+        description = "Set the active track's sky in one undoable edit. source.kind=files takes absolute textures (.fsh), geometry (.bin), config (.txt) paths; track takes track_id and optional installation; clear omits the group; reset inherits. In memory only: stage_track or export_enhanced_package to publish."
+    )]
+    async fn set_sky(
+        &self,
+        context: RequestContext<rmcp::RoleServer>,
+        Parameters(request): Parameters<SetSkyRequest>,
+    ) -> CallToolResult {
+        use crate::sky::{Selection, SkyGroup};
+        self.edit_sky(
+            context,
+            request.document_id,
+            request.expected_revision,
+            move |root| {
+                let group = match request.source {
+                    SkySource::Files {
+                        textures,
+                        geometry,
+                        config,
+                    } => SkyGroup::from_files(&textures, &geometry, &config)?,
+                    SkySource::Track {
+                        track_id,
+                        installation,
+                    } => SkyGroup::donor(installation.as_deref().unwrap_or(root), &track_id)?,
+                    SkySource::Clear {} => return Ok(Selection::Cleared),
+                    SkySource::Reset {} => return Ok(Selection::Inherit),
+                };
+                Ok(Selection::Replace(Arc::new(group)))
+            },
+        )
+        .await
     }
 
     #[tool(
@@ -4943,6 +5105,164 @@ mod tests {
                 preference.is_some()
             );
         }
+    }
+
+    #[test]
+    fn sky_edits_round_trip_over_http_without_touching_sources() {
+        use crate::sky::tests::{fixture, write};
+        use std::{fs, path::Path};
+        let source = tempfile::tempdir().unwrap();
+        let donor = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let (input_root, document) = crate::sky::tests::circuit(source.path(), None);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let call = connect(&endpoint);
+        let tool = |id, name, args| {
+            let response = call(id, "tools/call", json!({"name":name,"arguments":args}));
+            assert!(response["result"].is_object(), "{response:#}");
+            response["result"]["structuredContent"].clone()
+        };
+        let doc = tool(2, "get_editor_context", json!({}))["document_id"].clone();
+        let target = |revision| json!({"document_id":doc,"expected_revision":revision});
+        let set = |id, rev, input| {
+            let mut args = target(rev);
+            args["source"] = input;
+            tool(id, "set_sky", args)
+        };
+        let inspect = |id, rev| tool(id, "inspect_sky", target(rev));
+        let export = |id, rev| {
+            let mut args = target(rev);
+            args["staging_directory"] = json!(staging.path());
+            args["name"] = json!("Sky Check");
+            let result = tool(id, "export_enhanced_package", args);
+            assert_eq!(result["code"], "exported", "{result:#}");
+            let zip = fs::read(result["archive"].as_str().unwrap()).unwrap();
+            (result, crate::enhanced_export::tests::unzip(&zip))
+        };
+        assert_eq!(inspect(3, 0)["state"], "absent");
+        let bytes = fixture();
+        let [textures, geometry, config] = write(donor.path(), "example", &bytes);
+        let input = json!({"kind":"files","textures":textures,"geometry":geometry,"config":config});
+        assert_eq!(set(4, 1, input.clone())["code"], "conflict");
+        assert_eq!(
+            tool(5, "inspect_sky", json!({"document_id":"wrong"}))["code"],
+            "conflict"
+        );
+        fs::write(&config, b"BEGIN").unwrap();
+        assert_eq!(set(6, 0, input.clone())["code"], "invalid_sky");
+        assert_eq!(tool(7, "get_editor_context", json!({}))["can_undo"], false);
+        fs::write(&config, &bytes[2]).unwrap();
+        let changed = set(8, 0, input.clone());
+        assert_eq!(changed["state"], "override", "{changed:#}");
+        assert_eq!(changed["revision"], 1);
+        assert_eq!(changed["changed"], true);
+        assert_eq!(changed["resources"]["geometry_version"], 9);
+        assert_eq!(changed["resources"]["layers_by_detail"]["high"], 1);
+        assert_eq!(set(9, 1, input)["changed"], false);
+        assert!(!changed.to_string().contains("example"));
+        // Later edits of an external donor must never change our export.
+        fs::write(&config, b"changed after import").unwrap();
+        let (zip, entries) = export(10, 1);
+        let mut args = target(1);
+        args["staging_directory"] = json!(staging.path());
+        let staged = tool(11, "stage_track", args);
+        assert!(staged.get("code").is_none(), "{staged:#}");
+        let root = Path::new(
+            staged["package"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{staged:#}")),
+        );
+        assert_eq!(staged["validation"]["publishable"], true);
+        assert_eq!(staged["validation"]["error_count"], 0);
+        let reopened = crate::document::tests::reopen_circuit(root, "test_oval");
+        let view = reopened.sky_snapshot().info();
+        assert_eq!(view["state"], "inherited", "{view:#}");
+        assert_eq!(view["resources"], changed["resources"]);
+        let env = crate::import::package_track_path("test_oval", ".env");
+        let env_bytes = fs::read(input_root.join(&env)).unwrap();
+        assert!(!env_bytes.is_empty());
+        assert_eq!(fs::read(root.join(&env)).unwrap(), env_bytes);
+        let env_path = format!(
+            "{}{}",
+            zip["package_path"].as_str().unwrap(),
+            zip["manifest"]["resources"]["environment"]
+                .as_str()
+                .unwrap()
+        );
+        assert_eq!(
+            entries
+                .iter()
+                .find(|(path, _)| path == &env_path)
+                .unwrap()
+                .1,
+            env_bytes
+        );
+
+        for ((key, ext), expected) in [
+            ("sky_textures", "fsh"),
+            ("sky_geometry", "bin"),
+            ("sky_config", "txt"),
+        ]
+        .into_iter()
+        .zip(&bytes)
+        {
+            let name = zip["manifest"]["resources"][key].as_str().unwrap();
+            let path = format!("{}{name}", zip["package_path"].as_str().unwrap());
+            assert_eq!(
+                &entries.iter().find(|(p, _)| p == &path).unwrap().1,
+                expected
+            );
+            let native = crate::circuit::sky_path("test_oval", ext);
+            assert_eq!(&fs::read(root.join(&native)).unwrap(), expected);
+            assert!(!input_root.join(native).exists());
+        }
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 2);
+        assert_eq!(tool(12, "undo", target(1))["revision"], 2);
+        assert_eq!(inspect(13, 2)["state"], "absent");
+        assert_eq!(tool(14, "redo", target(2))["revision"], 3);
+        pump.join().unwrap();
+        assert_eq!(inspect(15, 3)["resources"], changed["resources"]);
+        let cleared = set(16, 3, json!({"kind":"clear"}));
+        assert_eq!(cleared["state"], "cleared");
+        let (zip, entries) = export(17, 4);
+        assert!(
+            !zip["manifest"]["resources"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .any(|k| k.starts_with("sky_"))
+        );
+        assert!(!entries.iter().any(|(name, _)| name.contains("_sky.")));
+        assert_eq!(set(18, 4, json!({"kind":"reset"}))["state"], "absent");
+        assert!(
+            !shared
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .has_unsaved_changes()
+        );
+
+        // Stage track emitted a complete, discoverable native circuit. It can
+        // supply a donor by catalogue ID without interpolating any user path.
+        let track = json!({"kind":"track","track_id":"test_oval","installation":root});
+        let copied = set(19, 5, track);
+        assert_eq!(copied["resources"], changed["resources"], "{copied:#}");
+        assert_eq!(
+            set(
+                20,
+                6,
+                json!({"kind":"track","track_id":"../test_oval","installation":root})
+            )["code"],
+            "invalid_sky"
+        );
+        assert_eq!(inspect(21, 6)["resources"], changed["resources"]);
+        assert_eq!(fs::read(config).unwrap(), b"changed after import");
+        let mut guard = shared.lock().unwrap();
+        let doc = guard.as_mut().unwrap();
+        assert!(doc.has_unsaved_changes());
+        assert!(!doc.save_changes().failed.is_empty());
     }
 
     #[test]

@@ -61,6 +61,10 @@ enum Edit {
     Camera(Move),
     Edges(collision_edges::EdgeEdit),
     Compound(Vec<Edit>),
+    Sky {
+        before: crate::sky::Selection,
+        after: crate::sky::Selection,
+    },
     Gameplay {
         before: Arc<gameplay::GameplayEdits>,
         after: Arc<gameplay::GameplayEdits>,
@@ -399,6 +403,7 @@ pub struct Document {
     circuit_road_generation: u64,
     pub edges: Option<CollisionEdges>,
     gameplay: Arc<gameplay::GameplayEdits>,
+    sky: crate::sky::Selection,
     saved_cameras: Option<Saved<Vec<Position>>>,
     saved_scene: Option<Saved<Vec<Option<ObjectTransform>>>>,
     saved_geometry: Option<Saved<BTreeMap<usize, Option<ObjectTransform>>>>,
@@ -593,6 +598,7 @@ impl Document {
             circuit_road_generation: 0,
             edges: None,
             gameplay: Arc::default(),
+            sky: Default::default(),
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
@@ -666,6 +672,7 @@ impl Document {
             circuit_road_generation: self.circuit_road_generation,
             edges: self.edges.clone(),
             gameplay: Arc::clone(&self.gameplay),
+            sky: self.sky.clone(),
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
@@ -2218,6 +2225,48 @@ impl Document {
         &self.files.id
     }
 
+    pub(crate) fn sky_snapshot(&self) -> crate::sky::Snapshot {
+        crate::sky::Snapshot {
+            root: self.installation.clone(),
+            files: self.files.clone(),
+            selection: self.sky.clone(),
+            document_id: self.id.to_string(),
+            revision: self.revision,
+        }
+    }
+
+    pub(crate) fn set_sky(&mut self, after: crate::sky::Selection) -> Result<bool> {
+        ensure!(
+            self.can_stage_track() || self.can_export_track_loader_package(),
+            "Sky edits require a stageable track or an installed Track Loader package"
+        );
+        if self.sky == after {
+            return Ok(false);
+        }
+        // Each replacement owns one immutable group. Its next edit's 'before'
+        // shares that Arc. Redo is discarded by commit; don't charge it twice.
+        let retained: usize = self
+            .undo
+            .iter()
+            .map(|edit| match edit {
+                Edit::Sky { after, .. } => after.retained_bytes(),
+                _ => 0,
+            })
+            .sum();
+        ensure!(
+            retained + after.retained_bytes() <= crate::sky::HISTORY_BUDGET,
+            "Sky history exceeds 64 MiB; stage and reopen the track first"
+        );
+        if let Some(package) = &self.files.package {
+            package.manifest.clone().with_sky(&after)?;
+        }
+        self.commit(Edit::Sky {
+            before: self.sky.clone(),
+            after,
+        });
+        Ok(true)
+    }
+
     pub fn context(document: Option<&Self>) -> EditorContext<'_> {
         EditorContext {
             document_id: document.map(|document| document.id.to_string()),
@@ -2493,6 +2542,12 @@ impl Document {
                     self.selected_edge = selection;
                 }
             }
+            Edit::Sky {
+                ref before,
+                ref after,
+            } => {
+                self.sky = if forward { after } else { before }.clone();
+            }
             Edit::Gameplay {
                 ref before,
                 ref after,
@@ -2645,7 +2700,10 @@ impl Document {
     /// answer would be meaningless. Use [`WorkingState::differs_from`] before
     /// publishing a prepared batch instead.
     pub fn has_unsaved_changes(&self) -> bool {
-        self.has_in_place_changes() || self.has_edge_changes() || self.gameplay.changed()
+        self.has_in_place_changes()
+            || self.has_edge_changes()
+            || self.gameplay.changed()
+            || self.sky.changed()
     }
 
     /// Compares the state that the batch edit allowlist can change. Revision,
@@ -3030,17 +3088,19 @@ impl Document {
                     paths.push(path);
                 }
             }
-            paths.extend(
-                crate::circuit::SKY_EXTENSIONS
-                    .iter()
-                    .filter_map(|extension| {
-                        let path = crate::circuit::sky_path(&self.files.id, extension);
-                        self.files
-                            .source_path(&path)
-                            .is_some_and(|source| self.installation.join(source).is_file())
-                            .then_some(path)
-                    }),
-            );
+            if !self.sky.changed() {
+                paths.extend(
+                    crate::circuit::SKY_EXTENSIONS
+                        .iter()
+                        .filter_map(|extension| {
+                            let path = crate::circuit::sky_path(&self.files.id, extension);
+                            self.files
+                                .source_path(&path)
+                                .is_some_and(|source| self.installation.join(source).is_file())
+                                .then_some(path)
+                        }),
+                );
+            }
             for path in paths {
                 let source = self
                     .files
@@ -3061,6 +3121,7 @@ impl Document {
             file.write_all(&bytes)?;
             file.sync_all()?;
         }
+        self.sky.stage(snapshot.path(), &self.files.id)?;
         let (validation_slices, validation_prepared) = match &circuit {
             Some(circuit) => (circuit.slices()?, Some(circuit.prepare_gameplay()?)),
             None => (Vec::new(), None),
@@ -3175,6 +3236,13 @@ impl Document {
             add_edit(path, edges.serialize()?)?;
         }
         for (native, name) in package.manifest.files() {
+            if self.sky.changed()
+                && crate::circuit::SKY_EXTENSIONS
+                    .iter()
+                    .any(|ext| crate::circuit::sky_path(&self.files.id, ext) == native)
+            {
+                continue;
+            }
             let relative = package
                 .resource(&native)
                 .with_context(|| format!("Missing package file {name}"))?;
@@ -3188,6 +3256,7 @@ impl Document {
                     .with_context(|| format!("Cannot copy package file {name}"))?;
             }
         }
+        self.sky.stage(snapshot.path(), &self.files.id)?;
         let mut report = crate::validation::validate_distributable(snapshot.path(), &self.files.id);
         self.add_blend_warning(&mut report);
         Ok(StagedTrack {
@@ -3288,7 +3357,7 @@ impl Document {
         let archive = match installed {
             Some(package) => crate::enhanced_export::export_installed(
                 snapshot.path(),
-                package.manifest,
+                package.manifest.with_sky(&self.sky)?,
                 metadata,
                 parent,
                 report,
@@ -3451,6 +3520,12 @@ impl Document {
 
     pub fn save_changes(&mut self) -> SaveReport {
         let mut report = SaveReport::default();
+        if self.sky.changed() {
+            report.failed.push(
+                "Pending sky edits require Stage track or an enhanced package export".to_owned(),
+            );
+            return report;
+        }
         if self.circuit_road.is_some() {
             report
                 .failed

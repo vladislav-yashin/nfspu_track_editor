@@ -1377,6 +1377,37 @@ Through MCP, call `export_enhanced_package` with `document_id`, `expected_revisi
 
 Keep the marker next to the geometry when installing. For `resources.geometry` equal to `road.crp`, the ZIP and package directory use `road.crp.samplers`: exactly 85 ASCII bytes, `NFS5-CRP-SAMPLERS-1 ` (including one trailing space), the lowercase hexadecimal SHA-256 of the final CRP, and a single LF with no BOM. Re-enable the option on each export to regenerate the marker after edits. Omission or false produces the legacy package with no marker. Use a fresh directory when replacing a marked package with an unmarked one: extracting a ZIP over an older copy cannot remove its sidecars. Older loaders can still repeat both axes.
 
+### Inspect, import or clear a sky
+
+Use `get_editor_context` to obtain the active track's `document_id` and `revision`. Call `inspect_sky` with that ID and optionally `expected_revision`. Its `state` is `absent`, `inherited`, `override`, `cleared`, or `invalid` for an incomplete or unsupported source. For a usable sky, `resources` includes each file's byte count and SHA-256, texture names, BIN version, tile grid and counts of usable sky levels by detail. No binary data or donor paths are returned.
+
+Call `set_sky` with the current ID, revision and **one** source. For example, copy a complete sky from a track discovered in an installation:
+
+```json
+{
+  "document_id": "<current-document-id>",
+  "expected_revision": 0,
+  "source": {"kind": "track", "track_id": "alps", "installation": "<absolute-game-root>"}
+}
+```
+
+Omit `installation` to use the document root. For a generated circuit in a separate staging folder, specify the donor game's absolute root. Alternatively provide three absolute local file paths as the source:
+
+```json
+{
+  "kind": "files",
+  "textures": "<absolute-path-to-sky.fsh>",
+  "geometry": "<absolute-path-to-sky.bin>",
+  "config": "<absolute-path-to-sky.txt>"
+}
+```
+
+- `{"kind":"clear"}` omits all three sky resources from the next output; it never deletes files. `{"kind":"reset"}` restores the source track's original export behavior, including declared package filenames.
+- A replacement snapshots validated bytes, not links. Each change increments the revision once and supports `undo` / `redo`. Repeating the same selection returns `changed:false`. Stale requests and failed imports leave history untouched.
+- Publish with `stage_track` or, for generated circuits and installed packages, `export_enhanced_package`. **Save changes** does not write sky edits in place. The optional group is independent of track textures and does not change the gameplay environment (`.env`). Inspection describes the staged selection, not an in-game rendering test.
+- Import accepts the stock sky subset: uncompressed SHPI entries (0x78, 0x7d, 0x7e; up to 256 images, 2048 per axis, 16 MiB per archive), `horz`, a 16×2 ARGB8888 `hzcl` and 16×16 ARGB8888 dome maps; BIN v7/v9 (3,544/29,148 bytes); ASCII, comment-aware BASIC or MULTI level definitions (up to 16 blocks and 64 KiB). The original default sky's unused ADDITIVE trailer is tolerated. Sky replacements retained in the active undo chain are limited to 64 MiB. Untouched inherited resources retain the existing pass-through policy.
+
+
 ### Optional shoulder physics for generated circuits
 
 When the source includes physical surfaces and barriers, add a `collision` object to the existing `export_enhanced_package` arguments:

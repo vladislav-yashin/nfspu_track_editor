@@ -287,6 +287,47 @@ impl Manifest {
         Ok(manifest)
     }
 
+    pub(crate) fn with_sky(mut self, selection: &crate::sky::Selection) -> Result<Self> {
+        use crate::sky::Selection;
+        let resources = &mut self.resources;
+        match selection {
+            Selection::Inherit => {}
+            Selection::Cleared => {
+                resources.sky_textures = None;
+                resources.sky_geometry = None;
+                resources.sky_config = None;
+            }
+            Selection::Replace(_) => {
+                // Preserve installed aliases. ZIP deduplicates shared filenames,
+                // so refuse an alias shared with a non-sky resource.
+                for (field, ext) in [
+                    (&mut resources.sky_textures, "fsh"),
+                    (&mut resources.sky_geometry, "bin"),
+                    (&mut resources.sky_config, "txt"),
+                ] {
+                    field.get_or_insert_with(|| format!("{}_sky.{ext}", self.id));
+                }
+                for sky in [
+                    &self.resources.sky_textures,
+                    &self.resources.sky_geometry,
+                    &self.resources.sky_config,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    ensure!(
+                        self.files()
+                            .filter(|(_, name)| name.eq_ignore_ascii_case(sky))
+                            .count()
+                            == 1,
+                        "A sky filename is shared with another resource"
+                    );
+                }
+            }
+        }
+        Ok(self)
+    }
+
     pub fn metadata(&self) -> Metadata {
         Metadata {
             name: self.name.clone(),
