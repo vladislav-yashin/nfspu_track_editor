@@ -31,3 +31,19 @@ The editor SHALL apply a pending selection before validation and publication of 
 #### Scenario: Explicit edits and reset
 - **WHEN** a replacement is exported, then cleared, then reset
 - **THEN** the respective outputs contain the replacement triple, no triple, and the original source policy, with source files untouched
+
+### Requirement: Generate a new sky in the active document
+
+The editor SHALL expose `create_sky` through the same revision and single-edit contract as importing a complete external triple. It SHALL NOT require a donor, rewrite the gameplay environment or persist the caller's image path.
+
+#### Scenario: Procedural sky
+- **WHEN** the current target is supplied with optional RGB8 zenith and horizon colours and no atlas
+- **THEN** the editor builds and validates a new dry static native sky with procedural haze, a gradient cap and identical weather regions
+
+#### Scenario: Custom horizon atlas
+- **WHEN** the caller supplies an absolute local path to a supported 256×256 8-bit RGB or RGBA PNG of at most 1 MiB
+- **THEN** the horizon uses the native repeating four-by-two tile layout, and export and reopen preserve the entire generated triple
+
+#### Scenario: Invalid creation
+- **WHEN** input RGB values or supplied image data are invalid, oversized or unavailable
+- **THEN** the command fails without falling back to procedural generation or altering the document or history

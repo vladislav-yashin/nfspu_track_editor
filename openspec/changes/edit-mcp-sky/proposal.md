@@ -6,7 +6,8 @@ The enhanced package writer can ship a complete sky group, but MCP cannot inspec
 
 - Add read-only sky inspection and a revision-guarded edit for complete local triples or discovered donor tracks, clearing and resetting the active document.
 - Snapshot accepted bytes and publish them through the existing staging and Track Loader ZIP paths.
-- Do not change the converter, generate sky art, modify an installation, or introduce a new manifest schema.
+- Build an optional dry static native sky from RGB colours and a local horizon atlas.
+- Do not change the converter, gameplay environment, installation, or manifest schema.
 
 ## Impact
 

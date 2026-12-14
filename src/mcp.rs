@@ -926,6 +926,23 @@ struct HistoryTarget {
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
+struct CreateSkyRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// Optional RGB8 (red, green, blue) at the top of the dome.
+    #[serde(default, deserialize_with = "present")]
+    zenith: Option<[u8; 3]>,
+    /// Optional RGB8 at the horizon.
+    #[serde(default, deserialize_with = "present")]
+    horizon: Option<[u8; 3]>,
+    /// Absolute local 256x256 8-bit RGB/RGBA PNG in native 4-by-2 atlas layout.
+    #[serde(default, deserialize_with = "present")]
+    horizon_png_path: Option<PathBuf>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 struct InspectSkyRequest {
     document_id: String,
     #[serde(default)]
@@ -3833,6 +3850,38 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "Create a static dry sky on the active track in one undoable edit. Optional zenith and horizon RGB8 arrays; optional absolute horizon_png_path to a 256x256 8-bit RGB/RGBA PNG (native 4x2 grid, not a panorama; max 1 MiB). Omit all three for the default procedural sky. Changes no gameplay environment or source files. Use stage_track or export_enhanced_package to publish."
+    )]
+    async fn create_sky(
+        &self,
+        context: RequestContext<rmcp::RoleServer>,
+        Parameters(request): Parameters<CreateSkyRequest>,
+    ) -> CallToolResult {
+        use crate::{sky, sky_builder};
+        self.edit_sky(
+            context,
+            request.document_id,
+            request.expected_revision,
+            move |_| {
+                let png = request
+                    .horizon_png_path
+                    .as_deref()
+                    .map(|path| sky::read_local(path, "png", MAX_PNG_BYTES))
+                    .transpose()?;
+                let defaults = sky_builder::Options::default();
+                let (fsh, bin, txt) = sky_builder::build(sky_builder::Options {
+                    zenith: request.zenith.unwrap_or(defaults.zenith),
+                    horizon: request.horizon.unwrap_or(defaults.horizon),
+                    horizon_png: png.as_deref(),
+                })?;
+                let group = sky::SkyGroup::new(fsh, bin, txt)?;
+                Ok(sky::Selection::Replace(Arc::new(group)))
+            },
+        )
+        .await
+    }
+
+    #[tool(
         description = "Capture the next complete active 3D viewport as one inline PNG. Returns document_id, track_id, revision, width and height, and excludes panels and dialogs. Optional document_id and expected_revision are checked together; max_dimension defaults to 1280 and allows 1-2048."
     )]
     async fn get_viewport_screenshot(
@@ -5105,6 +5154,118 @@ mod tests {
                 preference.is_some()
             );
         }
+    }
+
+    #[test]
+    fn create_sky_from_colours_or_atlas_is_undoable_and_reopens_from_the_exported_zip() {
+        use std::{fs, path::Path};
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let install = tempfile::tempdir().unwrap();
+        let (generated, document) = crate::sky::tests::circuit(source.path(), None);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let call = connect(&endpoint);
+        let tool = |id, name, args| {
+            let response = call(id, "tools/call", json!({"name":name,"arguments":args}));
+            assert!(response["result"].is_object(), "{response:#}");
+            response["result"]["structuredContent"].clone()
+        };
+        let doc = tool(2, "get_editor_context", json!({}))["document_id"].clone();
+        let target = |revision| json!({"document_id":doc,"expected_revision":revision});
+        let mut bad = target(0);
+        bad["zenith"] = json!([0, 256, 7]);
+        let error = call(
+            3,
+            "tools/call",
+            json!({"name":"create_sky","arguments":bad}),
+        );
+        assert!(error["error"].is_object() || error["result"]["isError"] == true);
+        let default = tool(4, "create_sky", target(0));
+        assert_eq!(default["state"], "override", "{default:#}");
+        assert_eq!(default["resources"]["tiles"], json!([4, 2]));
+        assert_eq!(
+            default["resources"]["maps"],
+            json!(["horz", "hzcl", "st1a"])
+        );
+        assert_eq!(
+            default["resources"]["layers_by_detail"],
+            json!({"low":0,"medium":1,"high":1,"amazing":0})
+        );
+        assert_eq!(tool(5, "create_sky", target(0))["code"], "conflict");
+        assert_eq!(tool(6, "create_sky", target(1))["changed"], false);
+        let path = staging.path().join("atlas.png");
+        let mut custom = target(1);
+        custom["horizon_png_path"] = json!(path);
+        custom["zenith"] = json!([15, 23, 123]);
+        custom["horizon"] = json!([132, 120, 115]);
+        fs::write(&path, b"not png").unwrap();
+        assert_eq!(tool(7, "create_sky", custom.clone())["code"], "invalid_sky");
+        assert_eq!(
+            tool(8, "inspect_sky", target(1))["resources"],
+            default["resources"]
+        );
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 256, 256);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer
+                .write_image_data(&[1, 2, 3, 200].repeat(256 * 256))
+                .unwrap();
+        }
+        fs::write(&path, &png).unwrap();
+        let result = tool(9, "create_sky", custom);
+        assert_eq!(result["revision"], 2, "{result:#}");
+        assert_ne!(
+            result["resources"]["textures"],
+            default["resources"]["textures"]
+        );
+        let mut args = target(2);
+        args["name"] = json!("Custom Sky");
+        args["staging_directory"] = json!(staging.path());
+        let exported = tool(10, "export_enhanced_package", args);
+        assert_eq!(exported["code"], "exported", "{exported:#}");
+        let zip = fs::read(exported["archive"].as_str().unwrap()).unwrap();
+        for (name, bytes) in crate::enhanced_export::tests::unzip(&zip) {
+            assert!(
+                Path::new(&name)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            );
+            let file = install.path().join(&name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
+        let reopened = crate::document::tests::reopen_circuit(install.path(), "test_oval");
+        assert_eq!(exported["validation"]["publishable"], true);
+        let env = crate::import::package_track_path("test_oval", ".env");
+        let env_dest = install.path().join("CustomTracks/test_oval").join(
+            exported["manifest"]["resources"]["environment"]
+                .as_str()
+                .unwrap(),
+        );
+        assert_eq!(
+            fs::read(generated.join(env)).unwrap(),
+            fs::read(env_dest).unwrap()
+        );
+        let inspected = reopened.sky_snapshot().info();
+        assert_eq!(inspected["state"], "inherited", "{inspected:#}");
+        assert_eq!(inspected["resources"], result["resources"]);
+        let pump = run_history_requests(endpoint.clone(), shared, 2);
+        assert_eq!(tool(11, "undo", target(2))["revision"], 3);
+        assert_eq!(
+            tool(12, "inspect_sky", target(3))["resources"],
+            default["resources"]
+        );
+        assert_eq!(tool(13, "redo", target(3))["revision"], 4);
+        pump.join().unwrap();
+        assert_eq!(
+            tool(14, "inspect_sky", target(4))["resources"],
+            result["resources"]
+        );
+        assert_eq!(fs::read(path).unwrap(), png);
     }
 
     #[test]

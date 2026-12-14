@@ -1407,6 +1407,11 @@ Omit `installation` to use the document root. For a generated circuit in a separ
 - Publish with `stage_track` or, for generated circuits and installed packages, `export_enhanced_package`. **Save changes** does not write sky edits in place. The optional group is independent of track textures and does not change the gameplay environment (`.env`). Inspection describes the staged selection, not an in-game rendering test.
 - Import accepts the stock sky subset: uncompressed SHPI entries (0x78, 0x7d, 0x7e; up to 256 images, 2048 per axis, 16 MiB per archive), `horz`, a 16×2 ARGB8888 `hzcl` and 16×16 ARGB8888 dome maps; BIN v7/v9 (3,544/29,148 bytes); ASCII, comment-aware BASIC or MULTI level definitions (up to 16 blocks and 64 KiB). The original default sky's unused ADDITIVE trailer is tolerated. Sky replacements retained in the active undo chain are limited to 64 MiB. Untouched inherited resources retain the existing pass-through policy.
 
+### Create a sky without a donor
+
+Call `create_sky` with the current `document_id` and `expected_revision` for the default procedural sky. Optional `zenith` and `horizon` are integer RGB triples (0–255). You can also supply `horizon_png_path`: an absolute path on the editor machine to a 256×256 8-bit RGB/RGBA PNG up to 1 MiB. This is a native 4×2 **tile atlas** covering 180° twice, not a 360° panorama or cubemap. Invalid input fails without silently switching to generated art.
+
+The resulting sky is dry and static, with identical visual weather regions and a gradient dome at Medium and High detail. Low/off has no dome. It does not change `.env` or gameplay weather. The same inspection, undo/redo and staging rules apply as for `set_sky`. See [Creating a native sky](SKY_BUILDER.md) for examples, exact tile order and limitations.
 
 ### Optional shoulder physics for generated circuits
 
