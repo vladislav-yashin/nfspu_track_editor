@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs,
@@ -34,7 +35,7 @@ pub enum TrackType {
     Sprint,
 }
 
-/// Author-supplied manifest metadata.
+/// Author-supplied manifest metadata and per-export options.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Metadata {
     pub name: String,
@@ -42,6 +43,8 @@ pub struct Metadata {
     pub author: Option<String>,
     pub track_type: Option<TrackType>,
     pub accelerate_rendering: Option<bool>,
+    /// Opt in per export. Never serialized into the strict schema 1 manifest.
+    pub preserve_texture_addressing: bool,
 }
 
 impl Metadata {
@@ -56,6 +59,7 @@ impl Metadata {
             author: None,
             track_type: None,
             accelerate_rendering: None,
+            preserve_texture_addressing: false,
         }
     }
 
@@ -290,6 +294,7 @@ impl Manifest {
             author: self.author.clone(),
             track_type: self.track_type,
             accelerate_rendering: self.accelerate_rendering,
+            preserve_texture_addressing: false,
         }
     }
 
@@ -396,6 +401,11 @@ fn readme(id: &str, metadata: &Metadata, large_textures: bool) -> String {
     } else {
         ""
     };
+    let sampler_requirement = if metadata.preserve_texture_addressing {
+        "- For per-material clamp/repeat addressing in accelerated rendering, use a\n  loader supporting NFS5-CRP-SAMPLERS-1. Keep the .samplers file next to\n  its matching geometry. Older loaders may repeat both texture axes.\n"
+    } else {
+        ""
+    };
     let large_texture_requirement = if large_textures {
         "- A loader build with single-archive HD texture support from\n  nfs5_track_loader's prototype-external-track-backend work or a later\n  compatible release. The track texture archive is larger than 64 MiB.\n"
     } else {
@@ -422,7 +432,7 @@ fn readme(id: &str, metadata: &Metadata, large_textures: bool) -> String {
          - A loader build that supports custom track package schema {SCHEMA} and serves\n\
            the racing_line_forward and racing_line_backward resources this package\n\
            declares, next to the geometry, textures, edges and start scenes.\n\
-         {track_type_requirement}{acceleration_requirement}{large_texture_requirement}\n\
+         {track_type_requirement}{acceleration_requirement}{large_texture_requirement}{sampler_requirement}\n\
          Installation\n\
          ------------\n\
          1. Close the game.\n\
@@ -437,6 +447,18 @@ fn readme(id: &str, metadata: &Metadata, large_textures: bool) -> String {
     )
 }
 
+/// Bind the material address fields to these exact bytes, not a document ID.
+fn sampler_marker(geometry: Sha256) -> String {
+    use std::fmt::Write as _;
+    let mut marker = String::with_capacity(85);
+    marker.push_str("NFS5-CRP-SAMPLERS-1 ");
+    for byte in geometry.finalize() {
+        write!(&mut marker, "{byte:02x}").expect("writing to a String");
+    }
+    marker.push('\n');
+    marker
+}
+
 pub(crate) fn write_directory(
     staged: &Path,
     id: &str,
@@ -447,6 +469,24 @@ pub(crate) fn write_directory(
     for (native, name) in manifest.files() {
         fs::copy(staged.join(&native), directory.join(name))
             .with_context(|| format!("Cannot package {}", native.display()))?;
+    }
+    if metadata.preserve_texture_addressing {
+        let name = &manifest.resources.geometry;
+        let mut file = fs::File::open(directory.join(name))?;
+        let mut geometry = Sha256::new();
+        let mut buffer = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            geometry.update(&buffer[..n]);
+        }
+        fs::write(
+            directory.join(format!("{name}.samplers")),
+            sampler_marker(geometry),
+        )
+        .context("Cannot write the geometry sampler marker")?;
     }
     let large_textures =
         fs::metadata(directory.join(&manifest.resources.textures))?.len() > CIRCUIT_TEXTURE_BUDGET;
@@ -473,6 +513,7 @@ pub fn export(
     write_archive(
         &staged,
         &manifest(id, metadata, &staged)?,
+        metadata,
         parent,
         validation,
     )
@@ -489,6 +530,7 @@ pub(crate) fn export_installed(
     write_archive(
         staged,
         &manifest.with_metadata(metadata),
+        metadata,
         parent,
         validation,
     )
@@ -497,6 +539,7 @@ pub(crate) fn export_installed(
 fn write_archive(
     staged: &Path,
     manifest: &Manifest,
+    metadata: &Metadata,
     parent: &Path,
     validation: crate::validation::ValidationReport,
 ) -> Result<Export> {
@@ -533,7 +576,7 @@ fn write_archive(
     };
     zip.add(
         &format!("{package}/{readme_name}"),
-        readme(id, &manifest.metadata(), large_textures).as_bytes(),
+        readme(id, metadata, large_textures).as_bytes(),
     )
     .context("Cannot write the package README")?;
     zip.add(&format!("{package}/{MANIFEST}"), &manifest_bytes)
@@ -545,13 +588,23 @@ fn write_archive(
             continue;
         }
         let path = staged.join(native);
-        zip.add_file(&format!("{package}/{name}"), &path)
+        let mut sampler = (metadata.preserve_texture_addressing
+            && name == manifest.resources.geometry)
+            .then(Sha256::new);
+        zip.add_file(&format!("{package}/{name}"), &path, sampler.as_mut())
             .with_context(|| {
                 format!(
                     "The staged package is missing required resource {}",
                     path.display()
                 )
             })?;
+        if let Some(hash) = sampler {
+            zip.add(
+                &format!("{package}/{name}.samplers"),
+                sampler_marker(hash).as_bytes(),
+            )
+            .context("Cannot archive the geometry sampler marker")?;
+        }
     }
     let mut writer = zip.finish().context("Cannot finish the package archive")?;
     writer.flush().context("Cannot flush the package archive")?;
@@ -605,7 +658,7 @@ impl<W: Write> ZipWriter<W> {
 
     /// Add a file without holding it in memory. The first pass computes the
     /// CRC and the second copies the bytes, both through a fixed-size buffer.
-    fn add_file(&mut self, name: &str, path: &Path) -> Result<()> {
+    fn add_file(&mut self, name: &str, path: &Path, mut hash: Option<&mut Sha256>) -> Result<()> {
         let mut file =
             fs::File::open(path).with_context(|| format!("Cannot read {}", path.display()))?;
         let length = file
@@ -642,6 +695,10 @@ impl<W: Write> ZipWriter<W> {
             }
             state = crc32_update(state, &buffer[..read]);
             self.writer.write_all(&buffer[..read])?;
+            // Hash the final stream sent to the ZIP, not the CRC pre-pass.
+            if let Some(digest) = hash.as_mut() {
+                digest.update(&buffer[..read]);
+            }
             total += read as u64;
         }
         ensure!(
@@ -847,6 +904,7 @@ pub(crate) mod tests {
             author: Some("Circuit Author".to_owned()),
             track_type: None,
             accelerate_rendering: None,
+            preserve_texture_addressing: false,
         }
     }
 
@@ -892,6 +950,120 @@ pub(crate) mod tests {
     #[test]
     fn crc32_matches_the_reference_value() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn sampler_marker_matches_the_shipped_crp_in_zip_and_published_directory() {
+        let staged = staged();
+        let parent = tempfile::tempdir().unwrap();
+        let crp = staged.path().join(TRACK_DIR).join("test_oval.crp");
+        // SHA-256 reference vector longer than a streaming buffer.
+        fs::write(&crp, vec![b'a'; 1_000_000]).unwrap();
+        fs::write(crp.with_extension("crp.samplers"), b"stale").unwrap();
+        let expected = b"NFS5-CRP-SAMPLERS-1 cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0\n";
+        const MARKER: &str = "test_oval.crp.samplers";
+        for enabled in [false, true] {
+            let mut options = metadata("Test Oval");
+            options.preserve_texture_addressing = enabled;
+            let pending = tempfile::tempdir_in(parent.path()).unwrap();
+            write_directory(staged.path(), "test_oval", &options, pending.path()).unwrap();
+            let root = parent.path().join(format!("published-{enabled}"));
+            let dest = root.join(PACKAGE_ROOT).join("test_oval");
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            crate::file_transaction::publish_snapshot(pending.path(), &dest).unwrap();
+            let reopened = crate::import::Installation::discover(&root).unwrap();
+            assert!(reopened.track("test_oval").is_some());
+            let dir_manifest = fs::read_to_string(dest.join(MANIFEST)).unwrap();
+            Manifest::parse(&dir_manifest).unwrap();
+            let archive = export(
+                staged.path(),
+                "test_oval",
+                &options,
+                parent.path(),
+                report(),
+            )
+            .unwrap();
+            assert_eq!(archive.manifest["schema"], 1);
+            let entries = unzip(&fs::read(archive.archive).unwrap());
+            assert_eq!(entries.len(), fs::read_dir(&dest).unwrap().count());
+            for (path, bytes) in entries {
+                let file = path.strip_prefix("CustomTracks/test_oval/").unwrap();
+                assert_eq!(bytes, fs::read(dest.join(file)).unwrap(), "{file}");
+            }
+            assert_eq!(
+                fs::read(&crp).unwrap(),
+                fs::read(dest.join("test_oval.crp")).unwrap()
+            );
+            assert_eq!(dest.join(MARKER).exists(), enabled);
+            assert_eq!(
+                fs::read_to_string(dest.join(README))
+                    .unwrap()
+                    .contains("NFS5-CRP-SAMPLERS-1"),
+                enabled
+            );
+            if enabled {
+                assert_eq!(fs::read(dest.join(MARKER)).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires TRACK_EDITOR_TEST_CRP with a known-good adjacent .samplers marker"]
+    fn sampler_marker_matches_external_loader_fixture() {
+        let crp = PathBuf::from(std::env::var_os("TRACK_EDITOR_TEST_CRP").unwrap());
+        let mut marker_path = crp.as_os_str().to_owned();
+        marker_path.push(".samplers");
+        let expected = fs::read(marker_path).unwrap();
+        assert_eq!(expected.len(), 85);
+        let staged = staged();
+        let parent = tempfile::tempdir().unwrap();
+        let mut options = metadata("Test Oval");
+        options.preserve_texture_addressing = true;
+        fs::copy(crp, staged.path().join(TRACK_DIR).join("test_oval.crp")).unwrap();
+        write_directory(staged.path(), "test_oval", &options, parent.path()).unwrap();
+        assert_eq!(
+            fs::read(parent.path().join("test_oval.crp.samplers")).unwrap(),
+            expected
+        );
+        let archive = export(
+            staged.path(),
+            "test_oval",
+            &options,
+            parent.path(),
+            report(),
+        )
+        .unwrap();
+        let entries = unzip(&fs::read(archive.archive).unwrap());
+        let entry = entries
+            .iter()
+            .find(|(name, _)| name == "CustomTracks/test_oval/test_oval.crp.samplers")
+            .unwrap();
+        assert_eq!(entry.1, expected);
+    }
+
+    #[test]
+    fn installed_sampler_marker_uses_the_declared_name_and_final_snapshot() {
+        let staged = staged();
+        let parent = tempfile::tempdir().unwrap();
+        let mut options = metadata("Test Oval");
+        options.preserve_texture_addressing = true;
+        let mut source = manifest("test_oval", &options, staged.path()).unwrap();
+        source.resources.geometry = "Authored-Road.CRP".to_owned();
+        let source = Manifest::parse(&serde_json::to_string(&source).unwrap()).unwrap();
+        fs::write(staged.path().join(TRACK_DIR).join("test_oval.crp"), b"abc").unwrap();
+        let zip =
+            export_installed(staged.path(), source, &options, parent.path(), report()).unwrap();
+        let entries = unzip(&fs::read(zip.archive).unwrap());
+        let marker = entries
+            .iter()
+            .filter(|(name, _)| name.ends_with(".samplers"))
+            .collect::<Vec<_>>();
+        assert_eq!(marker.len(), 1);
+        assert_eq!(
+            marker[0].0,
+            "CustomTracks/test_oval/Authored-Road.CRP.samplers"
+        );
+        assert_eq!(marker[0].1, b"NFS5-CRP-SAMPLERS-1 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n");
     }
 
     #[test]
@@ -1301,6 +1473,7 @@ pub(crate) mod tests {
                 author: None,
                 track_type: None,
                 accelerate_rendering: None,
+                preserve_texture_addressing: false,
             },
             parent.path(),
             report(),

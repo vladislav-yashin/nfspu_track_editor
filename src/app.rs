@@ -175,6 +175,7 @@ struct EnhancedExportDraft {
     author: String,
     track_type: Option<crate::enhanced_export::TrackType>,
     accelerate_rendering: Option<bool>,
+    preserve_texture_addressing: bool,
     installed: bool,
 }
 
@@ -193,6 +194,7 @@ impl EnhancedExportDraft {
             author: metadata.author.unwrap_or_default(),
             track_type: metadata.track_type,
             accelerate_rendering: metadata.accelerate_rendering,
+            preserve_texture_addressing: false,
             installed,
         }
     }
@@ -1427,6 +1429,10 @@ impl Editor {
                         ui.checkbox(draft.accelerate_rendering.get_or_insert(true), "Accelerated rendering");
                     }
                     ui.end_row();
+                    ui.label("Textures");
+                    ui.checkbox(&mut draft.preserve_texture_addressing, "Preserve texture addressing")
+                        .on_hover_text("Use each material's clamp or repeat mode. Requires an accelerated loader with .samplers support.");
+                    ui.end_row();
                 });
             let metadata = crate::enhanced_export::Metadata {
                 name: draft.name.clone(),
@@ -1434,6 +1440,7 @@ impl Editor {
                 author: Some(draft.author.trim().to_owned()).filter(|value| !value.is_empty()),
                 track_type: draft.track_type,
                 accelerate_rendering: draft.accelerate_rendering,
+                preserve_texture_addressing: draft.preserve_texture_addressing,
             };
             let valid = crate::enhanced_export::validate(&draft.id, &metadata);
             if let Err(error) = &valid {
@@ -5278,6 +5285,7 @@ mod tests {
         let draft = EnhancedExportDraft::new("test_oval".to_owned(), None);
         assert_eq!(draft.id, "test_oval");
         assert_eq!(draft.accelerate_rendering, Some(true));
+        assert!(!draft.preserve_texture_addressing);
         assert_eq!(
             draft.track_type,
             Some(crate::enhanced_export::TrackType::Circuit)
@@ -5286,6 +5294,7 @@ mod tests {
         let metadata = crate::enhanced_export::Metadata::for_id("test_oval");
         let installed = EnhancedExportDraft::new("test_oval".to_owned(), Some(metadata));
         assert_eq!(installed.accelerate_rendering, None);
+        assert!(!installed.preserve_texture_addressing);
         assert_eq!(installed.track_type, None);
     }
 

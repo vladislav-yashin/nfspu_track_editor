@@ -1381,6 +1381,10 @@ struct ExportEnhancedRequest {
     /// Optional accelerated-rendering preference. Omit to keep the loader's enabled default.
     #[serde(default)]
     accelerate_rendering: Option<bool>,
+    /// Opt into per-material clamp/repeat on compatible accelerated loaders.
+    /// Adds a .samplers marker next to the final CRP. Defaults to false.
+    #[serde(default)]
+    preserve_texture_addressing: bool,
     /// Generated circuits only: replace the snapshot's EDG and build drivable
     /// shoulders from a local collision sidecar. Omit to preserve current walls.
     #[serde(default)]
@@ -3366,6 +3370,7 @@ impl EditorTools {
                 author: request.author,
                 track_type: request.track_type,
                 accelerate_rendering: request.accelerate_rendering,
+                preserve_texture_addressing: request.preserve_texture_addressing,
             };
             let (exported, collision) = doc.export_with_collision(
                 &request.staging_directory,
@@ -4937,6 +4942,81 @@ mod tests {
                 readme.contains("accelerate_rendering"),
                 preference.is_some()
             );
+        }
+    }
+
+    #[test]
+    fn texture_addressing_is_explicit_and_geometry_bound_over_mcp() {
+        use sha2::{Digest, Sha256};
+        use std::fs;
+
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let document = crate::document::tests::enhanced_export_fixture(source.path(), &[]);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Endpoint::start(shared, Default::default(), None).unwrap();
+        let call = connect(&endpoint);
+        let context = call(
+            2,
+            "tools/call",
+            json!({"name":"get_editor_context","arguments":{}}),
+        );
+        let context = &context["result"]["structuredContent"];
+        let export = |id, option: Option<serde_json::Value>| {
+            let mut args = json!({
+                "document_id":context["document_id"], "expected_revision":context["revision"],
+                "staging_directory":staging.path(), "name":"Test Track",
+            });
+            if let Some(value) = option {
+                args["preserve_texture_addressing"] = value;
+            }
+            call(
+                id,
+                "tools/call",
+                json!({"name":"export_enhanced_package","arguments":args}),
+            )
+        };
+        let invalid = export(3, Some(json!("true")));
+        assert!(invalid["error"].is_object() || invalid["result"]["isError"] == true);
+        assert_eq!(fs::read_dir(staging.path()).unwrap().count(), 0);
+        let mut legacy = None;
+        for (i, flag) in [None, Some(false), Some(true)].into_iter().enumerate() {
+            let response = export(4 + i as u32, flag.map(|value| json!(value)));
+            let result = &response["result"]["structuredContent"];
+            assert_eq!(result["code"], "exported", "{response:#}");
+            let zip = fs::read(result["archive"].as_str().unwrap()).unwrap();
+            if flag == Some(false) {
+                assert_eq!(legacy.as_ref(), Some(&zip));
+            }
+            let entries = crate::enhanced_export::tests::unzip(&zip);
+            let prefix = result["package_path"].as_str().unwrap();
+            let geometry = result["manifest"]["resources"]["geometry"]
+                .as_str()
+                .unwrap();
+            let crp = format!("{prefix}{geometry}");
+            let marker = entries
+                .iter()
+                .find(|(path, _)| path == &format!("{crp}.samplers"));
+            assert_eq!(marker.is_some(), flag == Some(true));
+            assert!(
+                result["manifest"]
+                    .get("preserve_texture_addressing")
+                    .is_none()
+            );
+            assert!(result["manifest"]["resources"].get("samplers").is_none());
+            if let Some((_, bytes)) = marker {
+                let data = &entries.iter().find(|(path, _)| *path == crp).unwrap().1;
+                let digest = Sha256::digest(data);
+                assert_eq!(bytes.len(), 85);
+                assert_eq!(&bytes[..20], b"NFS5-CRP-SAMPLERS-1 ");
+                for (pair, byte) in bytes[20..84].as_chunks::<2>().0.iter().zip(digest) {
+                    assert_eq!(pair, format!("{byte:02x}").as_bytes());
+                }
+                assert_eq!(bytes[84], b'\n');
+            }
+            if flag.is_none() {
+                legacy = Some(zip);
+            }
         }
     }
 
