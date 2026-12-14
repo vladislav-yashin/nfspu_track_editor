@@ -13581,6 +13581,18 @@ mod tests {
         );
     }
 
+    // create_circuit preserves the incomplete package so its visuals can be
+    // imported. No error other than this single diagnostic is acceptable.
+    fn assert_pending_visual_road(result: &Value) {
+        let body = &result["structuredContent"];
+        assert_eq!(result["isError"], true, "{result:#}");
+        assert_eq!(body["code"], "validation_failed", "{body:#}");
+        assert_eq!(body["publishable"], false);
+        assert_eq!(body["error_count"], 1);
+        assert_eq!(body["diagnostics"][0]["code"], "visual_road_missing");
+        assert!(PathBuf::from(body["package"].as_str().unwrap()).is_dir());
+    }
+
     #[test]
     #[ignore = "requires installed Porsche Unleashed data; writes to temporary staging only"]
     fn circuit_package_created_through_mcp() {
@@ -13612,8 +13624,9 @@ mod tests {
             "source_installation": root, "template_track_id": "alps", "staging_directory": stage.path(),
             "circuit": {"id": "test_circuit", "width": 14.0, "centerline": centerline, "use_imported_road": true}
         });
+        let route: Circuit = serde_json::from_value(arguments["circuit"].clone()).unwrap();
         let result = tool(2, "create_circuit", arguments.clone());
-        assert_ne!(result["isError"], true, "{result:#}");
+        assert_pending_visual_road(&result);
         let package =
             std::path::Path::new(result["structuredContent"]["package"].as_str().unwrap());
         arguments["circuit"]["id"] = json!("alps");
@@ -13699,9 +13712,27 @@ mod tests {
             2
         );
 
+        // A prop next to the start is not a visual road. Cover the entire
+        // generated ribbon with a real textured GLB before staging it.
         let glb = stage.path().join("visual.glb");
+        let slices = route.slices().unwrap();
         let bytes = fixture(|doc, bin| {
-            with_texture(doc, bin, 3, [48, 112, 88, 0]);
+            bin.clear();
+            for section in 0..slices.len() {
+                for triangle in crate::circuit_gameplay::road_triangles(&slices, section) {
+                    for point in triangle {
+                        bin.extend(point.to_array().into_iter().flat_map(f32::to_le_bytes));
+                    }
+                }
+            }
+            let count = slices.len() * 6;
+            doc["nodes"] = json!([{"mesh":0}]);
+            doc["scenes"][0]["nodes"] = json!([0]);
+            doc["accessors"][0]["count"] = json!(count);
+            doc["accessors"][0]["min"] = json!([-127, 0, -87]);
+            doc["accessors"][0]["max"] = json!([127, 0, 87]);
+            doc["bufferViews"][0]["byteLength"] = json!(bin.len());
+            with_texture(doc, bin, count, [48, 112, 88, 0]);
             doc["materials"][0]["alphaMode"] = json!("MASK");
         });
         fs::write(&glb, bytes).unwrap();
@@ -13710,7 +13741,7 @@ mod tests {
             "import_object_path",
             json!({
                 "document_id": context["document_id"], "expected_revision": large["structuredContent"]["revision"],
-                "position": [120.0, 0.0, 3.0], "glb_path": glb
+                "position": [0.0, 0.0, 0.0], "glb_path": glb
             }),
         );
         assert_ne!(imported["isError"], true, "{imported:#}");
@@ -13853,6 +13884,39 @@ mod tests {
             std::fs::read(package.join("GameData/Track/test_circuit_cameras.scn")).unwrap(),
             std::fs::read(staged.join("GameData/Track/test_circuit_cameras.scn")).unwrap()
         );
+
+        let exported = tool(
+            16,
+            "export_enhanced_package",
+            json!({
+                "document_id":context["document_id"],
+                "expected_revision":imported["structuredContent"]["revision"],
+                "staging_directory":stage.path(), "name":"Test Circuit",
+                "track_type":"circuit", "preserve_texture_addressing":true
+            }),
+        );
+        let body = &exported["structuredContent"];
+        assert_eq!(body["code"], "exported", "{exported:#}");
+        assert_eq!(body["validation"]["publishable"], true);
+        let archive = fs::read(body["archive"].as_str().unwrap()).unwrap();
+        let install = tempfile::tempdir().unwrap();
+        for (name, bytes) in crate::enhanced_export::tests::unzip(&archive) {
+            let path = std::path::Path::new(&name);
+            assert!(
+                path.components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            );
+            let file = install.path().join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
+        let installed = Installation::discover(install.path())
+            .unwrap()
+            .load(&id)
+            .unwrap();
+        // Avoid dumping megabytes of geometry if the installed export drifts.
+        assert!(installed.track_geometry == reopened.track_geometry);
+        assert_eq!(installed.camera_bytes, reopened.camera_bytes);
     }
 
     #[test]
@@ -14656,7 +14720,11 @@ mod tests {
                 "tools/call",
                 json!({"name": name, "arguments": arguments}),
             );
-            assert_ne!(response["result"]["isError"], true, "{response:#}");
+            if name == "create_circuit" && textured {
+                assert_pending_visual_road(&response["result"]);
+            } else {
+                assert_ne!(response["result"]["isError"], true, "{response:#}");
+            }
             let result = response["result"]["structuredContent"].clone();
             assert!(result.is_object(), "{response:#}");
             result
@@ -14826,16 +14894,10 @@ mod tests {
                 }}),
             );
             let created = &response["result"]["structuredContent"];
-            // A generated road awaiting its imported visuals is intentionally
-            // non-publishable until the placement below.
-            if response["result"]["isError"] == true {
-                assert!(route.use_imported_road, "{response}");
-                assert_eq!(created["code"], "validation_failed", "{response}");
-                assert_eq!(created["error_count"], 1, "{response}");
-                assert_eq!(
-                    created["diagnostics"][0]["code"], "visual_road_missing",
-                    "{response}"
-                );
+            if route.use_imported_road {
+                assert_pending_visual_road(&response["result"]);
+            } else {
+                assert_ne!(response["result"]["isError"], true, "{response}");
             }
             let path = PathBuf::from(created["package"].as_str().unwrap());
             println!("Created circuit {} at {}", route.id, path.display());
