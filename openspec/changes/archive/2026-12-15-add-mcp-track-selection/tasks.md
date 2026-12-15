@@ -9,6 +9,8 @@
 ## 2. Verification
 
 - [x] 2.1 Run `cargo test --locked`, `cargo build --release --locked` and `openspec validate add-mcp-track-selection --strict`.
-- [ ] 2.2 Manual user check. Exercise an empty session and a clean switch in the running editor and check visible geometry and reset selection.
+- [x] 2.2 Manual user check. Exercise an empty session and a clean switch in the running editor and check visible geometry and reset selection.
 
 Automated verification on 2026-12-15: 551 tests passed, 17 opt-in tests skipped; the locked release build and strict change validation passed on the same editor source. This does not satisfy manual tasks.
+
+Manual Windows MCP verification: opened Alps from a running empty editor with a discovered installation. The c91d017 release switched cleanly from Alps to Coastal with an object selected and untouched, showed Coastal geometry, created a fresh document at revision zero, and cleared selection and history. On Coastal, typing a coordinate without Apply returned editor_busy and kept the draft and document intact. Deselecting cancelled the draft; the editor then switched back to Alps. No game files were saved.

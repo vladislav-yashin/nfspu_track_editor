@@ -2,10 +2,6 @@
 
 The individual change checklists remain authoritative. Archive a change only after its remaining acceptance criteria are met, then validate the updated main specs in strict mode. Use isolated data; checks on a combined build are only evidence for the scenarios that were actually observed.
 
-## Editor UI session
-
-- [Track selection](changes/add-mcp-track-selection/tasks.md): verified empty to Alps and clean Alps to Coastal to Alps, with fresh document identities. Merely selecting an object without edits returns editor_busy on both stock tracks because the inspector creates a pristine draft. Deselecting restores switching; verify selection clears on switch after a fix.
-
 ## Isolated exports and live driving
 
 - [Circuit updates](changes/add-mcp-circuit-update/tasks.md): both directions in Enhanced and OpenUnleashed; verify barriers and a counted opponent lap.
