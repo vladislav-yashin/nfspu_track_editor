@@ -12,4 +12,4 @@
 ## 3. Verification
 
 - [x] 3.1 Test history, tool contract and export/reopen.
-- [ ] 3.2 Build a staged release and stock-cone fixture.
+- [x] 3.2 Build a staged release and stock-cone fixture.
