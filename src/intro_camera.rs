@@ -53,6 +53,7 @@ pub(crate) struct IntroClip {
     // Stock files contain non-zero padding after the C string. Retain all of it
     // for a load/save of an unchanged name, and retain the unused interval word.
     native_prefix: Vec<u8>,
+    native_tail: Vec<u8>,
 }
 
 impl IntroClip {
@@ -63,14 +64,15 @@ impl IntroClip {
             (2..=MAX_KEYS).contains(&count),
             "unsupported CmAn key count: {count}"
         );
+        let key_end = HEADER + count * KEY;
         ensure!(
-            payload.len() == HEADER + count * KEY,
+            matches!(payload.len().checked_sub(key_end), Some(0 | 4)),
             "CmAn key length does not match count"
         );
         let name = std::str::from_utf8(c_name(&payload[..NAME_BYTES]))
             .context("invalid CmAn name")?
             .to_owned();
-        let frames = payload[HEADER..]
+        let frames = payload[HEADER..key_end]
             .chunks_exact(KEY)
             .map(|b| IntroKeyframe {
                 rotation: std::array::from_fn(|i| scalar(b, i * 4)),
@@ -83,6 +85,7 @@ impl IntroClip {
             name,
             frames,
             native_prefix: payload[..0x28].to_vec(),
+            native_tail: payload[key_end..].to_vec(),
         };
         clip.validate()?;
         Ok(clip)
@@ -98,6 +101,10 @@ impl IntroClip {
         ensure!(
             (2..=MAX_KEYS).contains(&self.frames.len()),
             "unsupported CmAn key count"
+        );
+        ensure!(
+            matches!(self.native_tail.len(), 0 | 4),
+            "invalid CmAn trailing bytes"
         );
         ensure!(self.native_prefix.len() == 0x28, "invalid CmAn prefix");
         for (i, key) in self.frames.iter().enumerate() {
@@ -127,6 +134,7 @@ impl IntroClip {
             bytes.extend(key.opaque[1].to_le_bytes());
             bytes.extend(key.opaque[2].to_le_bytes());
         }
+        bytes.extend_from_slice(&self.native_tail);
         Ok(bytes)
     }
 
@@ -172,6 +180,7 @@ impl IntroClip {
             name,
             frames,
             native_prefix,
+            native_tail: vec![0; 4],
         };
         clip.validate()?;
         Ok(clip)
