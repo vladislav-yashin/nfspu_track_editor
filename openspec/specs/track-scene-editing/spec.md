@@ -878,3 +878,91 @@ The editor SHALL discover schema 1 Track Loader packages under the selected inst
 
 - **WHEN** a package has a malformed manifest, a missing resource or an identity collision
 - **THEN** the editor reports or skips that package and continues discovering unrelated tracks
+
+### Requirement: Resolve unused declared cutouts from verified stream semantics
+
+The editor SHALL accept a declared cutout template without native draws only when the track's directly verified bindings unambiguously identify its required position and texture keys. The editor SHALL retain the cutout method and its alpha data and reject partial, contradictory or ambiguous evidence.
+
+#### Scenario: Stage the first masked object on a generated circuit
+
+- **WHEN** a track's verified road streams identify the required keys and the declared cutout method has those keys but no draws
+- **THEN** the first masked object uses the cutout method's own slots and stages without an unbound diffuse stream
+
+#### Scenario: Reject ambiguous or incomplete bindings
+
+- **WHEN** a required key cannot be identified uniquely, or the target has contradictory native evidence
+- **THEN** staging fails with a stream diagnostic instead of guessing slots
+
+### Requirement: Author the pre-race flythrough independently
+
+The editor SHALL let authors create and edit the camera movement played before a race without changing existing replay cameras or grid placement. Committed flythrough changes SHALL participate in editor history.
+
+#### Scenario: Author and undo a flythrough
+
+- **WHEN** an author creates or changes a supported flythrough
+- **THEN** the editor validates and stores the change
+- **AND** undo restores the previously authored state without changing replay cameras or starting positions
+
+### Requirement: Author the opening flythrough via MCP
+
+MCP SHALL report native opening shot slots and car-local key data for the
+active document. It SHALL provide creation, targeted editing and resetting with
+the same document history and export behavior as the editor. A stale revision
+or invalid edit SHALL leave the document unchanged.
+
+#### Scenario: Create, inspect, and reset a new opening shot
+
+- **GIVEN** an active track without an opening shot and its current revision
+- **WHEN** an MCP client creates a shot and inspects its slot
+- **THEN** it receives the committed revision, duration and indexed pose keys
+- **AND** resetting the slot removes the new shot in one undoable edit
+- **AND** resetting an inherited slot instead restores its original shot
+
+### Requirement: Locate new flythroughs in the stock PC runtime
+
+A created opening shot SHALL be placed in the native unsigned-tag ordering of
+the non-article CRP root siblings, before greater tags, without reordering
+unchanged siblings or altering their payloads. The camera entries SHALL be
+discoverable by the PC runtime's binary lookup.
+
+#### Scenario: Add an opening shot to a track with simulation and materials
+
+- **GIVEN** a track with no opening shot and with existing render and simulation resources
+- **WHEN** an author stages an opening shot
+- **THEN** the PC root table lookup finds the opening camera entry
+- **AND** existing entries keep their relative order and resolve to the original payloads
+
+### Requirement: Preserve tracks without flythrough edits
+
+The editor SHALL preserve unedited flythrough resources and SHALL NOT create a flythrough automatically when opening or exporting a track.
+
+#### Scenario: Export a track without flythrough changes
+
+- **WHEN** a track is exported without edits to its flythrough
+- **THEN** existing flythrough data is preserved unchanged
+- **AND** an absent flythrough stays absent
+
+### Requirement: Place verified native knockable props
+
+The editor SHALL let authors preview, place and edit verified stock knockable props. MCP SHALL expose the same eligible assets and revision-guarded placement. Placement and subsequent transform or deletion SHALL use normal editor history.
+
+#### Scenario: Stage a native traffic cone
+
+- **GIVEN** a track and an eligible native traffic-cone asset
+- **WHEN** an author places the cone and stages the track
+- **THEN** the placement and required native behavior data are exported
+- **AND** the placement is not added to accelerated static geometry or fixed road collision
+
+#### Scenario: Stage multiple placements of one native prop
+
+- **GIVEN** multiple new placements of the same verified prop
+- **WHEN** the track is staged
+- **THEN** a single matching native collision library article is used for all placements
+- **AND** an existing compatible library article is preserved
+- **AND** an incompatible or ambiguous existing library is rejected without modifying it
+
+#### Scenario: Undo native prop placement
+
+- **WHEN** an author undoes a new prop placement
+- **THEN** the new placement disappears from the effective document and export
+- **AND** the original track assets and other placements remain unchanged
