@@ -49,6 +49,122 @@ const DRAG_THRESHOLD_PIXELS: f32 = 4.0;
 const DELETE_OFFSET_PIXELS: f32 = 108.0;
 const DELETE_HIT_PIXELS: f32 = 13.0;
 
+#[derive(Clone, Default)]
+struct IntroDraft {
+    revision: u64,
+    clips: Vec<crate::intro_camera::IntroClip>,
+    slot: usize,
+    key: usize,
+}
+
+fn intro_camera_controls(ui: &mut egui::Ui, document: &mut Document) -> anyhow::Result<()> {
+    use crate::intro_camera::{IntroClip, IntroKeyframe};
+    let id = ui.id().with(("intro", document.uuid()));
+    let mut draft = ui.data_mut(|d| d.get_temp::<IntroDraft>(id));
+    if draft
+        .as_ref()
+        .is_none_or(|d| d.revision != document.revision())
+    {
+        draft = Some(IntroDraft {
+            revision: document.revision(),
+            clips: document.intro_cameras()?,
+            ..Default::default()
+        });
+    }
+    let mut draft = draft.expect("draft initialized");
+    ui.label("The opening shot follows the starter car. It is separate from replay cameras.");
+    if draft.clips.is_empty() {
+        if ui.button("Create opening shot").clicked() {
+            let pose = |xyz: [f32; 3]| {
+                let p = glam::Vec3::from_array(xyz);
+                let forward = -p.normalize();
+                let right = glam::Vec3::Y.cross(forward).normalize();
+                let up = right.cross(-forward);
+                let q = glam::Quat::from_mat3(&glam::Mat3::from_cols(right, -forward, up));
+                IntroKeyframe::new(xyz, q.to_array())
+            };
+            let clip = IntroClip::from_two_poses(
+                "camera00".to_owned(),
+                4.25,
+                pose([7.0, 3.0, 8.0]),
+                pose([3.0, 2.0, -7.0]),
+            )?;
+            document.set_intro_camera(0, clip)?;
+            ui.data_mut(|d| d.remove::<IntroDraft>(id));
+            return Ok(());
+        }
+    } else {
+        let old_slot = draft.slot;
+        egui::ComboBox::from_id_salt("intro-slot")
+            .selected_text(&draft.clips[draft.slot].name)
+            .show_ui(ui, |ui| {
+                for (slot, clip) in draft.clips.iter().enumerate() {
+                    ui.selectable_value(
+                        &mut draft.slot,
+                        slot,
+                        format!("{} · {}", slot + 1, clip.name),
+                    );
+                }
+            });
+        if old_slot != draft.slot {
+            draft.key = 0;
+        }
+        let clip = &draft.clips[draft.slot];
+        ui.label(format!(
+            "{:.2} s · {} keys · 28 keys/s",
+            clip.duration_seconds(),
+            clip.frames.len()
+        ));
+        if draft.clips.len() > 1 {
+            ui.small("The game rotates through existing shots on successive races.");
+        }
+        let clip = &mut draft.clips[draft.slot];
+        ui.add(egui::Slider::new(&mut draft.key, 0..=clip.frames.len() - 2).text("Key"));
+        let key = &mut clip.frames[draft.key];
+        ui.label("Position relative to car (metres)");
+        ui.horizontal(|ui| {
+            for (axis, value) in ["X ", "Y ", "Z "].into_iter().zip(&mut key.position) {
+                ui.add(egui::DragValue::new(value).speed(0.1).prefix(axis));
+            }
+        });
+        ui.label("Orientation (native quaternion XYZW)");
+        ui.horizontal_wrapped(|ui| {
+            for (axis, value) in ["X ", "Y ", "Z ", "W "].into_iter().zip(&mut key.rotation) {
+                ui.add(egui::DragValue::new(value).speed(0.01).prefix(axis));
+            }
+        });
+        let (response, painter) =
+            ui.allocate_painter(egui::vec2(ui.available_width(), 96.0), egui::Sense::hover());
+        let center = response.rect.center();
+        let extent = clip
+            .frames
+            .iter()
+            .flat_map(|key| [key.position[0].abs(), key.position[2].abs()])
+            .fold(1.0_f32, f32::max);
+        if extent.is_finite() {
+            let scale = response.rect.width().min(response.rect.height()) * 0.44 / extent;
+            let project = |key: &IntroKeyframe| {
+                center + egui::vec2(key.position[0], -key.position[2]) * scale
+            };
+            painter.circle_filled(center, 3.0, AXIS_Y);
+            for pair in clip.frames.windows(2) {
+                painter.line_segment(
+                    [project(&pair[0]), project(&pair[1])],
+                    egui::Stroke::new(1.5_f32, AXIS_Z),
+                );
+            }
+            painter.circle_filled(project(&clip.frames[draft.key]), 4.0, AXIS_X);
+        }
+        ui.small("Top-down path preview · green: car · red: selected key");
+        if ui.button("Apply shot edits").clicked() {
+            document.set_intro_camera(draft.slot, clip.clone())?;
+            draft.revision = document.revision();
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(id, draft));
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum SceneTab {
     Objects,
@@ -1717,6 +1833,11 @@ impl Editor {
     }
 
     fn camera_list(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
+        ui.collapsing("Opening flythrough", |ui| {
+            if let Err(error) = intro_camera_controls(ui, document) {
+                ui.label(format!("{error:#}"));
+            }
+        });
         let mut scroll = egui::ScrollArea::vertical().id_salt("camera-list");
         if std::mem::take(&mut self.reveal_selection)
             && let Some(index) = document

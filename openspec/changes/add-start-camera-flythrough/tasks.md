@@ -1,15 +1,15 @@
 ## 1. Runtime contract
 
-- [ ] 1.1 Identify how the stock pre-race shot is selected and played.
-- [ ] 1.2 Confirm editable resource or required runtime adapter on isolated game data.
+- [x] 1.1 Identify how the stock pre-race shot is selected and played.
+- [x] 1.2 Confirm editable resource or required runtime adapter on isolated game data.
 
 ## 2. Editor workflow
 
-- [ ] 2.1 Implement validated flythrough creation and editing with undo/redo.
-- [ ] 2.2 Provide a viewport preview of the authored shot where practical.
-- [ ] 2.3 Preserve untouched/absent resources; export the authored result through the existing track workflow.
+- [x] 2.1 Implement validated flythrough creation and editing with undo/redo.
+- [x] 2.2 Provide a viewport preview of the authored shot where practical.
+- [x] 2.3 Preserve untouched/absent resources; export the authored result through the existing track workflow.
 
 ## 3. Verification
 
-- [ ] 3.1 Test editing, validation, history and export round trip.
+- [x] 3.1 Test editing, validation, history and export round trip.
 - [ ] 3.2 Build the release and verify an authored shot through the actual supported runtime entry point.

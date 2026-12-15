@@ -10,3 +10,13 @@ Use a native track resource only after establishing its runtime behavior from st
 
 - The stock effect may be built in, engine-generated, or draw from more than one resource. Keep the hardware/game compatibility claim separate from the editor preview.
 - Changes to camera assets must not move the start lineup or replace other camera behavior.
+
+## Native format confirmed
+
+The opening AnimCam reads the consecutive CmAn level entries in a track CRP,
+cycles through the available entries, and evaluates car-relative poses at
+28 keys per second. It is not a replay SCN camera or a starting-grid resource.
+The editor creates one clip on an empty track or edits an existing slot without
+moving or rewriting any other slot. Only the selected payload is written. For
+camera-only changes, verified render markers may be rebound to the new CRP
+digest because no rendering payload was changed. Do not copy stale markers.

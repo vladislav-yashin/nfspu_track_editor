@@ -59,6 +59,10 @@ struct Move {
 
 enum Edit {
     Camera(Move),
+    IntroCamera {
+        before: Arc<BTreeMap<usize, Vec<u8>>>,
+        after: Arc<BTreeMap<usize, Vec<u8>>>,
+    },
     Edges(collision_edges::EdgeEdit),
     Compound(Vec<Edit>),
     Sky {
@@ -404,6 +408,7 @@ pub struct Document {
     pub edges: Option<CollisionEdges>,
     gameplay: Arc<gameplay::GameplayEdits>,
     sky: crate::sky::Selection,
+    intro_cameras: Arc<BTreeMap<usize, Vec<u8>>>,
     saved_cameras: Option<Saved<Vec<Position>>>,
     saved_scene: Option<Saved<Vec<Option<ObjectTransform>>>>,
     saved_geometry: Option<Saved<BTreeMap<usize, Option<ObjectTransform>>>>,
@@ -599,6 +604,7 @@ impl Document {
             edges: None,
             gameplay: Arc::default(),
             sky: Default::default(),
+            intro_cameras: Default::default(),
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
@@ -673,6 +679,7 @@ impl Document {
             edges: self.edges.clone(),
             gameplay: Arc::clone(&self.gameplay),
             sky: self.sky.clone(),
+            intro_cameras: self.intro_cameras.clone(),
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
@@ -2282,6 +2289,10 @@ impl Document {
         self.selected.and_then(|id| self.cameras.get(id))
     }
 
+    pub(crate) fn uuid(&self) -> Uuid {
+        self.id
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -2542,6 +2553,12 @@ impl Document {
                     self.selected_edge = selection;
                 }
             }
+            Edit::IntroCamera {
+                ref before,
+                ref after,
+            } => {
+                self.intro_cameras = Arc::clone(if forward { after } else { before });
+            }
             Edit::Sky {
                 ref before,
                 ref after,
@@ -2680,6 +2697,48 @@ impl Document {
         Ok(bytes)
     }
 
+    pub(crate) fn intro_cameras(&self) -> Result<Vec<crate::intro_camera::IntroClip>> {
+        let mut bytes = crate::crp_export::read_intro_cameras(&self.track_geometry)?;
+        for (&slot, data) in self.intro_cameras.iter() {
+            if slot == bytes.len() {
+                bytes.push(data.clone());
+            } else {
+                *bytes
+                    .get_mut(slot)
+                    .context("Intro camera slot no longer exists")? = data.clone();
+            }
+        }
+        bytes
+            .iter()
+            .map(|bytes| crate::intro_camera::IntroClip::decode(bytes))
+            .collect()
+    }
+
+    pub(crate) fn set_intro_camera(
+        &mut self,
+        slot: usize,
+        clip: crate::intro_camera::IntroClip,
+    ) -> Result<bool> {
+        let base = crate::crp_export::read_intro_cameras(&self.track_geometry)?;
+        ensure!(slot < base.len().max(1), "Intro camera slot does not exist");
+        let bytes = clip.encode()?;
+        let current = self.intro_cameras.get(&slot).or_else(|| base.get(slot));
+        if current == Some(&bytes) {
+            return Ok(false);
+        }
+        let mut after = self.intro_cameras.as_ref().clone();
+        if base.get(slot) == Some(&bytes) {
+            after.remove(&slot);
+        } else {
+            after.insert(slot, bytes);
+        }
+        self.commit(Edit::IntroCamera {
+            before: self.intro_cameras.clone(),
+            after: Arc::new(after),
+        });
+        Ok(true)
+    }
+
     fn camera_positions(&self) -> impl Iterator<Item = Position> + '_ {
         self.cameras.iter().map(|camera| camera.position)
     }
@@ -2704,6 +2763,7 @@ impl Document {
             || self.has_edge_changes()
             || self.gameplay.changed()
             || self.sky.changed()
+            || !self.intro_cameras.is_empty()
     }
 
     /// Compares the state that the batch edit allowlist can change. Revision,
@@ -3209,7 +3269,11 @@ impl Document {
             Ok(())
         };
         let imports_changed = self.imports_changed();
-        if self.gameplay.changed() || imports_changed || self.geometry_objects_changed() {
+        if self.gameplay.changed()
+            || imports_changed
+            || self.geometry_objects_changed()
+            || !self.intro_cameras.is_empty()
+        {
             add_edit(
                 self.files.geometry.as_path(),
                 self.gameplay_geometry_bytes()?,
@@ -3255,6 +3319,22 @@ impl Document {
                 fs::copy(self.installation.join(relative), &destination)
                     .with_context(|| format!("Cannot copy package file {name}"))?;
             }
+        }
+        if !self.intro_cameras.is_empty()
+            && !self.gameplay.changed()
+            && !imports_changed
+            && !self.geometry_objects_changed()
+            && !self.mesh_assets_changed()
+            && self.geometry_without_intro()? == self.track_geometry
+            && let Some(relative) =
+                package.resource(&crate::import::package_track_path(&self.files.id, ".crp"))
+        {
+            crate::enhanced_export::preserve_geometry_markers(
+                &self.installation.join(relative),
+                &snapshot
+                    .path()
+                    .join(crate::import::package_track_path(&self.files.id, ".crp")),
+            )?;
         }
         self.sky.stage(snapshot.path(), &self.files.id)?;
         let mut report = crate::validation::validate_distributable(snapshot.path(), &self.files.id);
@@ -3520,6 +3600,13 @@ impl Document {
 
     pub fn save_changes(&mut self) -> SaveReport {
         let mut report = SaveReport::default();
+        if !self.intro_cameras.is_empty() {
+            report.failed.push(
+                "Pending intro camera edits require Stage track or an enhanced package export"
+                    .to_owned(),
+            );
+            return report;
+        }
         if self.sky.changed() {
             report.failed.push(
                 "Pending sky edits require Stage track or an enhanced package export".to_owned(),
@@ -3952,6 +4039,35 @@ pub(crate) mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn opening_camera_history_is_independent_of_replay_cameras() {
+        use crate::intro_camera::{IntroClip, IntroKeyframe};
+        let root = tempfile::tempdir().unwrap();
+        let mut doc = document(root.path());
+        doc.track_geometry = minimal_crp();
+        let original = doc.gameplay_geometry_bytes().unwrap();
+        let replay = doc.camera_bytes().unwrap();
+        let key = IntroKeyframe::new([2., 3., 4.], [0., 0., 0., 1.]);
+        let clip =
+            IntroClip::from_two_poses("camera00".to_owned(), 4.25, key.clone(), key).unwrap();
+        assert!(doc.intro_cameras().unwrap().is_empty());
+        assert!(doc.set_intro_camera(0, clip.clone()).unwrap());
+        assert!(!doc.set_intro_camera(0, clip.clone()).unwrap());
+        assert!(doc.set_intro_camera(1, clip.clone()).is_err());
+        assert!(doc.has_unsaved_changes());
+        let staged = doc.gameplay_geometry_bytes().unwrap();
+        assert_eq!(
+            doc.intro_cameras().unwrap()[0].encode().unwrap(),
+            clip.encode().unwrap()
+        );
+        assert_eq!(doc.camera_bytes().unwrap(), replay);
+        doc.undo();
+        assert_eq!(doc.gameplay_geometry_bytes().unwrap(), original);
+        doc.redo();
+        assert_eq!(doc.gameplay_geometry_bytes().unwrap(), staged);
+        assert_eq!(doc.camera_bytes().unwrap(), replay);
     }
 
     const SNAP_TAG: u32 = 1213419078;

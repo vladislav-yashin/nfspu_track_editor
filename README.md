@@ -1661,6 +1661,24 @@ Use a full isolated game-data copy and separate saves as in the [scene verificat
 2. Change the endpoints, stage the track, and copy only the staged EDG over its game-relative path in the isolated copy. Rerun the same replay with the same executable, start state, duration, and settings. Compare contact timing and the vehicle trace with the baseline.
 3. Restore the isolated baseline EDG and rerun the replay. Verify that contacts and the trace return to baseline behavior and that the source hashes are unchanged.
 
+
+### Opening flythrough
+
+In **Scene → Cameras → Opening flythrough**, create an opening shot on a track
+that has none, or pick an existing shot and edit its individual position and
+orientation keys. The top-down preview is in car-local space: green is the car
+and red is the selected key. Use **Apply shot edits** to commit the changes;
+normal undo and redo work. Choose **Stage track** or export a Track Loader
+package to write the shot. Saving over the installed track is intentionally not
+supported for these edits.
+
+The game plays one opening shot per race and rotates through the track's
+available shots. Position is an offset in the starting car's axes; orientation
+uses the native XYZW quaternion. Playback advances at 28 keys per second and
+does not use replay cameras or grid placement edits. The path preview is a
+diagram, not a reconstruction of the live camera view. Use a fresh live race to
+check the exact result; ordinary replay cameras do not reproduce the intro.
+
 ## Verify a scene in OpenUnleashed
 
 Use a separate copy of the game data and a replay for the edited track that activates the edited camera. Point OpenUnleashed at that copy and isolate its saves. Keep the game data, replay, and rendered frames outside version control.

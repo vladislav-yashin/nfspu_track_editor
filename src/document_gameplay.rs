@@ -383,6 +383,11 @@ impl Document {
     }
 
     pub(super) fn gameplay_geometry_bytes(&self) -> Result<Vec<u8>> {
+        let geometry = self.geometry_without_intro()?;
+        crp_export::write_intro_cameras(geometry, &self.intro_cameras)
+    }
+
+    pub(super) fn geometry_without_intro(&self) -> Result<Vec<u8>> {
         let changed = if let Some(route) = &self.gameplay.route {
             let baseline = self.road_baseline()?;
             let geometry = self.route_geometry(route, &baseline)?;

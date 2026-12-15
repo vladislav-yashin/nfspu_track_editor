@@ -488,6 +488,79 @@ fn readme(id: &str, metadata: &Metadata, large_textures: bool) -> String {
     )
 }
 
+const GEOMETRY_MARKERS: [(&str, &str); 2] = [
+    ("samplers", "NFS5-CRP-SAMPLERS-1"),
+    ("diffuse", "NFS5-CRP-DIFFUSE-1"),
+];
+
+fn geometry_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{suffix}"));
+    name.into()
+}
+
+fn geometry_digest(path: &Path) -> Result<String> {
+    use std::fmt::Write as _;
+    let mut input = fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let n = input.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    let mut hex = String::new();
+    for byte in hash.finalize() {
+        write!(&mut hex, "{byte:02x}").expect("String write");
+    }
+    Ok(hex)
+}
+
+fn verified_geometry_markers(geometry: &Path) -> Result<Vec<(&'static str, String)>> {
+    if !GEOMETRY_MARKERS
+        .iter()
+        .any(|(suffix, _)| geometry_sidecar(geometry, suffix).is_file())
+    {
+        return Ok(Vec::new());
+    }
+    let hash = geometry_digest(geometry)?;
+    let mut result = Vec::new();
+    for (suffix, prefix) in GEOMETRY_MARKERS {
+        let text = format!("{prefix} {hash}\n");
+        let path = geometry_sidecar(geometry, suffix);
+        if path
+            .metadata()
+            .is_ok_and(|info| info.len() == text.len() as u64)
+            && fs::read(&path).is_ok_and(|bytes| bytes == text.as_bytes())
+        {
+            result.push((suffix, text));
+        }
+    }
+    Ok(result)
+}
+
+/// Rebind a sidecar only when the caller changed no rendering data, e.g. CmAn.
+pub(crate) fn preserve_geometry_markers(source: &Path, destination: &Path) -> Result<()> {
+    let markers = verified_geometry_markers(source)?;
+    if markers.is_empty() {
+        return Ok(());
+    }
+    let hash = geometry_digest(destination)?;
+    for (suffix, _) in markers {
+        let (_, prefix) = GEOMETRY_MARKERS
+            .iter()
+            .find(|(kind, _)| *kind == suffix)
+            .unwrap();
+        fs::write(
+            geometry_sidecar(destination, suffix),
+            format!("{prefix} {hash}\n"),
+        )?;
+    }
+    Ok(())
+}
+
 /// Bind the material address fields to these exact bytes, not a document ID.
 fn sampler_marker(geometry: Sha256) -> String {
     use std::fmt::Write as _;
@@ -510,6 +583,13 @@ pub(crate) fn write_directory(
     for (native, name) in manifest.files() {
         fs::copy(staged.join(&native), directory.join(name))
             .with_context(|| format!("Cannot package {}", native.display()))?;
+    }
+    let geometry = staged.join(crate::import::package_track_path(id, ".crp"));
+    for (suffix, marker) in verified_geometry_markers(&geometry)? {
+        fs::write(
+            geometry_sidecar(&directory.join(&manifest.resources.geometry), suffix),
+            marker,
+        )?;
     }
     if metadata.preserve_texture_addressing {
         let name = &manifest.resources.geometry;
@@ -639,6 +719,13 @@ fn write_archive(
                     path.display()
                 )
             })?;
+        if name == manifest.resources.geometry {
+            for (suffix, marker) in verified_geometry_markers(&path)? {
+                if suffix != "samplers" || sampler.is_none() {
+                    zip.add(&format!("{package}/{name}.{suffix}"), marker.as_bytes())?;
+                }
+            }
+        }
         if let Some(hash) = sampler {
             zip.add(
                 &format!("{package}/{name}.samplers"),

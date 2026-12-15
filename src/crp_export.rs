@@ -1206,6 +1206,71 @@ fn grow_tables(
     Ok((output, materials_end, table_end))
 }
 
+pub(crate) fn write_intro_cameras(
+    original: Vec<u8>,
+    edits: &BTreeMap<usize, Vec<u8>>,
+) -> Result<Vec<u8>> {
+    if edits.is_empty() {
+        return Ok(original);
+    }
+    let source = maybe_decompress(&original)?;
+    let crp = Crp::parse(&source)?;
+    let slots: Vec<_> = crp.level.iter().filter(|e| e.is_level(b"CmAn")).collect();
+    ensure!(
+        if slots.is_empty() {
+            edits.len() == 1 && edits.contains_key(&0)
+        } else {
+            edits.keys().all(|index| *index < slots.len())
+        },
+        "Intro camera slot does not exist"
+    );
+    let mut output = if slots.is_empty() {
+        let articles = crp.articles(&source)?;
+        let (mut output, _, _) = grow_tables(&source, &crp, &articles, 16, 0, 0)?;
+        write_u32(
+            &mut output,
+            8,
+            crp.header_b
+                .checked_add(1)
+                .context("Too many level entries")?,
+        );
+        output
+    } else {
+        source.to_vec()
+    };
+    for (&index, data) in edits {
+        let (offset, kind, count) = slots
+            .get(index)
+            .map_or((16 + 16 * crp.level.len(), 0xea, 1), |entry| {
+                (table_offset(entry), entry.kind_byte(), entry.b())
+            });
+        NewPart::level(b"CmAn", data.clone())
+            .with_metadata(kind, count)
+            .write(&mut output, offset)?;
+    }
+    let written = read_intro_cameras(&output)?;
+    for (&index, expected) in edits {
+        ensure!(
+            written.get(index) == Some(expected),
+            "Intro camera did not round-trip"
+        );
+    }
+    Ok(output)
+}
+
+pub(crate) fn read_intro_cameras(original: &[u8]) -> Result<Vec<Vec<u8>>> {
+    if original.is_empty() {
+        return Ok(Vec::new());
+    }
+    let source = maybe_decompress(original)?;
+    let crp = Crp::parse(&source)?;
+    crp.level
+        .iter()
+        .filter(|e| e.is_level(b"CmAn"))
+        .map(|entry| Ok(crp.entry_data(&source, entry)?.to_vec()))
+        .collect()
+}
+
 pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Vec<u8>> {
     if assets.is_empty() {
         return Ok(original.to_vec());
@@ -2534,5 +2599,107 @@ mod tests {
         assert_eq!(parts[5].tag, [0, 0, b'f', b'd']);
         assert_eq!(parts[5].count, 3);
         assert_eq!(parts[5].data.len(), 3 * 4);
+    }
+}
+
+#[cfg(test)]
+mod intro_camera_tests {
+    use super::*;
+    use crate::intro_camera::{IntroClip, IntroKeyframe};
+
+    fn sample() -> Vec<u8> {
+        let start = IntroKeyframe::new([2.0, 3.0, 4.0], [0.0, 0.0, 0.0, 1.0]);
+        let end = IntroKeyframe::new([1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0]);
+        IntroClip::from_two_poses("camera00".to_owned(), 4.25, start, end)
+            .unwrap()
+            .encode()
+            .unwrap()
+    }
+
+    #[test]
+    fn only_intro_payloads_change_on_create_or_replace() {
+        let source = crate::document::tests::minimal_crp();
+        assert_eq!(
+            write_intro_cameras(source.clone(), &BTreeMap::new()).unwrap(),
+            source
+        );
+        let payload = sample();
+        let authored =
+            write_intro_cameras(source.clone(), &BTreeMap::from([(0, payload.clone())])).unwrap();
+        assert_eq!(read_intro_cameras(&authored).unwrap(), [payload.clone()]);
+        let mut clip = IntroClip::decode(&payload).unwrap();
+        clip.frames[0].position[0] = 40.;
+        let replacement = clip.encode().unwrap();
+        let updated =
+            write_intro_cameras(authored, &BTreeMap::from([(0, replacement.clone())])).unwrap();
+        assert_eq!(read_intro_cameras(&updated).unwrap(), [replacement]);
+        let parsed = Crp::parse(&updated).unwrap();
+        let previous = Crp::parse(&source).unwrap();
+        assert_eq!(parsed.header_b, previous.header_b + 1);
+        assert_eq!(parsed.header_a, previous.header_a);
+        for (old, new) in previous
+            .material_entries
+            .iter()
+            .zip(&parsed.material_entries)
+        {
+            assert_eq!(
+                previous.entry_data(&source, old).unwrap(),
+                parsed.entry_data(&updated, new).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an external CRP fixture and isolated output path"]
+    fn export_intro_camera_to_external_crp_fixture() {
+        use sha2::{Digest, Sha256};
+        use std::path::PathBuf;
+        let path = PathBuf::from(std::env::var_os("TRACK_EDITOR_TEST_INTRO_CRP").unwrap());
+        let target = PathBuf::from(std::env::var_os("TRACK_EDITOR_TEST_INTRO_OUT").unwrap());
+        assert_ne!(path, target);
+        let source = std::fs::read(&path).unwrap();
+        let decoded = maybe_decompress(&source).unwrap();
+        let old = Crp::parse(&decoded).unwrap();
+        let old_cameras = read_intro_cameras(&source).unwrap();
+        let payload = sample();
+        let updated =
+            write_intro_cameras(source.clone(), &BTreeMap::from([(0, payload.clone())])).unwrap();
+        let parsed = Crp::parse(&updated).unwrap();
+        assert_eq!(old.header_a, parsed.header_a);
+        assert_eq!(
+            parsed.header_b,
+            old.header_b + u32::from(old_cameras.is_empty())
+        );
+        assert_eq!(
+            parsed.articles(&updated).unwrap().len(),
+            old.articles(&decoded).unwrap().len()
+        );
+        let actual = read_intro_cameras(&updated).unwrap();
+        assert_eq!(actual[0], payload);
+        if !old_cameras.is_empty() {
+            assert_eq!(actual[1..], old_cameras[1..]);
+        }
+        let untouched = |crp: &Crp, data: &[u8]| {
+            crp.level
+                .iter()
+                .chain(&crp.material_entries)
+                .filter(|entry| !entry.is_level(b"CmAn") && !entry.is_level(tags::ARTI))
+                .map(|entry| {
+                    (
+                        entry.tag_str(),
+                        Sha256::digest(crp.entry_data(data, entry).unwrap()),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(untouched(&old, &decoded), untouched(&parsed, &updated));
+        std::fs::write(&target, updated).unwrap();
+        crate::enhanced_export::preserve_geometry_markers(&path, &target).unwrap();
+        println!(
+            "External intro CRP: {} -> {}; {} opening shot(s)",
+            path.display(),
+            target.display(),
+            actual.len()
+        );
     }
 }
