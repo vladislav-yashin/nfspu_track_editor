@@ -14,4 +14,4 @@
 ## 3. Verification
 
 - [x] 3.1 Test editing, validation, history and export round trip.
-- [ ] 3.2 Build the release and verify an authored shot through the actual supported runtime entry point.
+- [x] 3.2 Build the release and verify an authored shot through the actual supported runtime entry point. The owner confirmed playback in a live Nord Eifel race on 2026-12-15 with the byte-identical exported camera package.
