@@ -16,6 +16,12 @@ Use a native track resource only after establishing its runtime behavior from st
 The opening AnimCam reads the consecutive CmAn level entries in a track CRP,
 cycles through the available entries, and evaluates car-relative poses at
 28 keys per second. It is not a replay SCN camera or a starting-grid resource.
+The original PC engine counts CmAn siblings linearly but finds the first via
+an unsigned binary lookup over every non-article root sibling (including
+material entries). A new CmAn is therefore inserted at its raw-tag ordering
+boundary rather than appended after SimD/SimT; only relative data offsets are
+rebased. Existing camera payload edits retain their original slots.
+
 The editor creates one clip on an empty track or edits an existing slot without
 moving or rewriting any other slot. Only the selected payload is written. For
 camera-only changes, verified render markers may be rebound to the new CRP

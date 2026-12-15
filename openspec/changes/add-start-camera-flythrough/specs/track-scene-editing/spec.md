@@ -25,6 +25,20 @@ or invalid edit SHALL leave the document unchanged.
 - **AND** resetting the slot removes the new shot in one undoable edit
 - **AND** resetting an inherited slot instead restores its original shot
 
+### Requirement: Locate new flythroughs in the stock PC runtime
+
+A created opening shot SHALL be placed in the native unsigned-tag ordering of
+the non-article CRP root siblings, before greater tags, without reordering
+unchanged siblings or altering their payloads. The camera entries SHALL be
+discoverable by the PC runtime's binary lookup.
+
+#### Scenario: Add an opening shot to a track with simulation and materials
+
+- **GIVEN** a track with no opening shot and with existing render and simulation resources
+- **WHEN** an author stages an opening shot
+- **THEN** the PC root table lookup finds the opening camera entry
+- **AND** existing entries keep their relative order and resolve to the original payloads
+
 ### Requirement: Preserve tracks without flythrough edits
 
 The editor SHALL preserve unedited flythrough resources and SHALL NOT create a flythrough automatically when opening or exporting a track.

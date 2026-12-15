@@ -1097,7 +1097,8 @@ pub(crate) fn write_surfaces(
         .filter(|material| material.part.is_some())
         .count()
         * 16;
-    let (mut output, materials_end, _) = grow_tables(&source, &crp, &articles, 0, growth, 0)?;
+    let (mut output, materials_end, _) =
+        grow_tables(&source, &crp, &articles, (0, None), growth, 0)?;
     write_u32(
         &mut output,
         8,
@@ -1150,7 +1151,7 @@ fn grow_tables(
     source: &[u8],
     crp: &Crp,
     articles: &[nfs_formats::crp::Article],
-    level_growth: usize,
+    level_growth: (usize, Option<usize>),
     material_growth: usize,
     part_growth: usize,
 ) -> Result<(Vec<u8>, usize, usize)> {
@@ -1161,6 +1162,12 @@ fn grow_tables(
         .chain(articles.iter().flat_map(|article| &article.parts))
         .collect();
     let level_end = 16 + crp.level.len() * 16;
+    let (level_growth, insertion_offset) = level_growth;
+    let insertion_offset = insertion_offset.unwrap_or(level_end);
+    ensure!(
+        (16..=level_end).contains(&insertion_offset) && insertion_offset % 16 == 0,
+        "Invalid CRP level insertion offset"
+    );
     let materials_end = level_end + crp.material_entries.len() * 16;
     let table_end = old_entries
         .iter()
@@ -1175,16 +1182,20 @@ fn grow_tables(
         "Track CRP data overlaps its entry table"
     );
 
-    let mut output = source[..level_end].to_vec();
-    output.resize(level_end + level_growth, 0);
-    output.extend_from_slice(&source[level_end..materials_end]);
+    let mut output = source[..insertion_offset].to_vec();
+    output.resize(insertion_offset + level_growth, 0);
+    output.extend_from_slice(&source[insertion_offset..materials_end]);
     output.resize(materials_end + level_growth + material_growth, 0);
     output.extend_from_slice(&source[materials_end..table_end]);
     output.resize(table_end + level_growth + material_growth + part_growth, 0);
     output.extend_from_slice(&source[table_end..]);
     let relocate = |offset| {
         offset
-            + if offset >= level_end { level_growth } else { 0 }
+            + if offset >= insertion_offset {
+                level_growth
+            } else {
+                0
+            }
             + if offset >= materials_end {
                 material_growth
             } else {
@@ -1206,6 +1217,31 @@ fn grow_tables(
     Ok((output, materials_end, table_end))
 }
 
+// Native PC lookup at 0x59F5E0 searches unsigned 32-bit raw tags; its
+// caller 0x59F700 gives the non-article sibling region, including materials.
+fn native_intro_slot(source: &[u8], crp: &Crp) -> Option<usize> {
+    let count = crp.header_b as usize;
+    let start = (crp.header_c as usize)
+        .checked_add((crp.header_a >> 5) as usize)?
+        .checked_mul(16)?;
+    let table = source.get(start..start.checked_add(count.checked_mul(16)?)?)?;
+    let tag = |slot: usize| {
+        let start = slot * 16;
+        u32::from_le_bytes(table[start..start + 4].try_into().unwrap())
+    };
+    let wanted = u32::from_le_bytes(*b"nAmC");
+    let (mut lo, mut hi) = (0, count);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if tag(mid) < wanted {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    (lo < count && tag(lo) == wanted).then_some(start + lo * 16)
+}
+
 pub(crate) fn write_intro_cameras(
     original: Vec<u8>,
     edits: &BTreeMap<usize, Vec<u8>>,
@@ -1224,9 +1260,28 @@ pub(crate) fn write_intro_cameras(
         },
         "Intro camera slot does not exist"
     );
+    // Porsche.exe searches non-article root siblings by unsigned raw u32 tag,
+    // not by decoded FourCC and not by a linear scan. Insert at the native
+    // ordering boundary and never sort or otherwise reorder unrelated records.
+    let first_sibling = (crp.header_c as usize + (crp.header_a >> 5) as usize) * 16;
+    let level_end = 16 + crp.level.len() * 16;
+    let native_tag = u32::from_le_bytes(*b"nAmC");
+    let insertion_offset = if slots.is_empty() {
+        ensure!(
+            (16..=level_end).contains(&first_sibling),
+            "Invalid CRP article count"
+        );
+        (first_sibling..level_end)
+            .step_by(16)
+            .find(|&at| u32::from_le_bytes(source[at..at + 4].try_into().unwrap()) >= native_tag)
+            .unwrap_or(level_end)
+    } else {
+        level_end
+    };
     let mut output = if slots.is_empty() {
         let articles = crp.articles(&source)?;
-        let (mut output, _, _) = grow_tables(&source, &crp, &articles, 16, 0, 0)?;
+        let (mut output, _, _) =
+            grow_tables(&source, &crp, &articles, (16, Some(insertion_offset)), 0, 0)?;
         write_u32(
             &mut output,
             8,
@@ -1241,12 +1296,19 @@ pub(crate) fn write_intro_cameras(
     for (&index, data) in edits {
         let (offset, kind, count) = slots
             .get(index)
-            .map_or((16 + 16 * crp.level.len(), 0xea, 1), |entry| {
+            .map_or((insertion_offset, 0xea, 1), |entry| {
                 (table_offset(entry), entry.kind_byte(), entry.b())
             });
         NewPart::level(b"CmAn", data.clone())
             .with_metadata(kind, count)
             .write(&mut output, offset)?;
+    }
+    if slots.is_empty() {
+        let written_crp = Crp::parse(&output)?;
+        ensure!(
+            native_intro_slot(&output, &written_crp) == Some(insertion_offset),
+            "Opening camera cannot be found by the native PC root lookup"
+        );
     }
     let written = read_intro_cameras(&output)?;
     for (&index, expected) in edits {
@@ -1337,7 +1399,7 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
         &source,
         &crp,
         &articles,
-        level_growth,
+        (level_growth, None),
         material_growth,
         part_growth,
     )?;
@@ -1527,7 +1589,7 @@ pub(crate) fn append_articles_and_materials(
         &source,
         &crp,
         &existing,
-        level_growth,
+        (level_growth, None),
         material_growth,
         part_growth,
     )?;
@@ -2680,8 +2742,35 @@ mod intro_camera_tests {
             parsed.articles(&updated).unwrap().len(),
             old.articles(&decoded).unwrap().len()
         );
+        let native_offset =
+            native_intro_slot(&updated, &parsed).expect("PC lookup must find the first CmAn");
+        let siblings_start = (parsed.header_c as usize + (parsed.header_a >> 5) as usize) * 16;
+        let first = parsed
+            .level
+            .iter()
+            .find(|entry| entry.is_level(b"CmAn"))
+            .unwrap();
+        assert_eq!(native_offset, table_offset(first));
+        if old_cameras.is_empty() {
+            assert_eq!(native_intro_slot(&decoded, &old), None);
+            let late_offset = (16 + old.level.len() * 16).max(native_offset);
+            if late_offset > native_offset {
+                // Recreate the rejected old tag order without touching payloads:
+                // native membership depends only on the root table tags.
+                let mut late = updated.clone();
+                late[native_offset..late_offset + 16].rotate_left(16);
+                assert_eq!(native_intro_slot(&late, &parsed), None);
+            }
+        } else {
+            assert_eq!(native_intro_slot(&decoded, &old), Some(native_offset));
+        }
+        assert!(native_offset >= siblings_start);
         let actual = read_intro_cameras(&updated).unwrap();
         assert_eq!(actual[0], payload);
+        for index in 0..actual.len() {
+            let at = native_offset + 16 * index;
+            assert_eq!(&updated[at..at + 4], b"nAmC");
+        }
         if !old_cameras.is_empty() {
             assert_eq!(actual[1..], old_cameras[1..]);
         }
