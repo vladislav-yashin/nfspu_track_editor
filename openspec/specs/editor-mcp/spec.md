@@ -665,3 +665,22 @@ The editor SHALL include BLEND in the material descriptions and split summary of
 - **WHEN** one valid file contains a mix of OPAQUE, MASK and BLEND parts
 - **THEN** inspection does not mutate the document and one successful import increments its revision only once
 - **AND** an incompatible profile produces an import error without a partial edit
+
+### Requirement: Preview models and textures through MCP
+
+`get_asset_preview` SHALL take `document_id`, `expected_revision`, optional `max_dimension` (1–2048) and either `kind=model` with `asset_tag` or `kind=texture` with `texture_name`. It SHALL return a single inline PNG with the resolved target, document ID, revision and pixel dimensions without altering the viewport, selection, document, history or disk.
+
+#### Scenario: Frame a library model
+
+- **WHEN** a client requests a drawable library tag
+- **THEN** the complete model appears in isolation at a repeatable angle with current materials and no other placements
+
+#### Scenario: Inspect replacement pixels
+
+- **WHEN** a client requests a named texture after replacement and again at the revision after Undo
+- **THEN** the first image reflects the replacement and the second the restored pixels, with alpha preserved and original source dimensions reported for each effective image
+
+#### Scenario: Reject unusable targets
+
+- **WHEN** the context is stale, target ambiguous or missing, mesh undrawable, size invalid or required rendering unavailable
+- **THEN** a structured error identifies the cause without returning a placeholder or prior preview

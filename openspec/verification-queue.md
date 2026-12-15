@@ -4,9 +4,8 @@ The individual change checklists remain authoritative. Archive a change only aft
 
 ## Editor UI session
 
-- [Asset preview](changes/add-mcp-asset-preview/tasks.md): compare a textured imported tag and an existing library tag with the creation dialog; verify the main viewport did not change.
-- [Viewport screenshots](changes/add-mcp-viewport-screenshot/tasks.md): compare the live viewport with a capture after an edit at two DPI scales; check that editor UI is absent.
-- [Track selection](changes/add-mcp-track-selection/tasks.md): open from an empty session, switch cleanly, and check visible geometry and reset selection.
+- [Viewport screenshots](changes/add-mcp-viewport-screenshot/tasks.md): passed at 100% Windows scaling after a move and a texture replacement; a covering dialog returned capture_unavailable without pixels. Repeat at a second Windows DPI scale.
+- [Track selection](changes/add-mcp-track-selection/tasks.md): verified empty to Alps and clean Alps to Coastal to Alps, with fresh document identities. Merely selecting an object without edits returns editor_busy on both stock tracks because the inspector creates a pristine draft. Deselecting restores switching; verify selection clears on switch after a fix.
 
 ## Isolated exports and live driving
 
