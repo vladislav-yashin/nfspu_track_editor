@@ -2739,6 +2739,22 @@ impl Document {
         Ok(true)
     }
 
+    /// Discard this session's edit. For a newly created slot this removes it;
+    /// for an inherited slot it restores the native payload byte for byte.
+    pub(crate) fn reset_intro_camera(&mut self, slot: usize) -> Result<bool> {
+        let base = crate::crp_export::read_intro_cameras(&self.track_geometry)?;
+        ensure!(slot < base.len().max(1), "Intro camera slot does not exist");
+        let mut after = self.intro_cameras.as_ref().clone();
+        if after.remove(&slot).is_none() {
+            return Ok(false);
+        }
+        self.commit(Edit::IntroCamera {
+            before: self.intro_cameras.clone(),
+            after: Arc::new(after),
+        });
+        Ok(true)
+    }
+
     fn camera_positions(&self) -> impl Iterator<Item = Position> + '_ {
         self.cameras.iter().map(|camera| camera.position)
     }

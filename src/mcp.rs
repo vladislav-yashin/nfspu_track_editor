@@ -943,6 +943,116 @@ struct CreateSkyRequest {
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 #[serde(deny_unknown_fields)]
+struct InspectIntroCameraRequest {
+    document_id: String,
+    expected_revision: Option<u64>,
+    slot: Option<usize>,
+    first_key: Option<usize>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct SetIntroCameraRequest {
+    document_id: String,
+    expected_revision: u64,
+    slot: usize,
+    edit: IntroCameraEdit,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum IntroCameraEdit {
+    Preset {},
+    TwoPoses {
+        name: String,
+        duration_seconds: f32,
+        start: IntroPose,
+        end: IntroPose,
+    },
+    PatchKeys {
+        name: Option<String>,
+        keys: Vec<IntroKeyPatch>,
+    },
+    Reset {},
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct IntroPose {
+    /// Car-local XYZ position in metres (+Y up, +Z forwards).
+    position: [f32; 3],
+    /// Native XYZW quaternion; rotation takes local -Y to camera forward and +Z to up.
+    rotation: [f32; 4],
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct IntroKeyPatch {
+    index: usize,
+    pose: IntroPose,
+}
+
+fn intro_camera_inspection(
+    document: &Document,
+    slot: Option<usize>,
+    first_key: usize,
+) -> Result<Value> {
+    let clips = document.intro_cameras()?;
+    let summaries: Vec<_> = clips
+        .iter()
+        .enumerate()
+        .map(|(slot, clip)| {
+            json!({
+                "slot": slot, "name": clip.name, "key_count": clip.frames.len(),
+                "duration_seconds": clip.duration_seconds(),
+            })
+        })
+        .collect();
+    let mut result = json!({
+        "document_id": Document::context(Some(document)).document_id,
+        "revision": document.revision(),
+        "axes": "car-local XYZ metres: +Y up, +Z forward; quaternion XYZW, native -Y forward and +Z up",
+        "keys_per_second": 28,
+        "clips": summaries,
+    });
+    if let Some(slot) = slot {
+        let clip = clips
+            .get(slot)
+            .context("Intro camera slot does not exist")?;
+        ensure!(
+            first_key < clip.frames.len(),
+            "Intro camera key is out of range"
+        );
+        let page: Vec<_> = clip
+            .frames
+            .iter()
+            .enumerate()
+            .skip(first_key)
+            .take(128)
+            .map(|(index, key)| {
+                json!({"index": index,
+                    "time_seconds": index as f32 / 28.0,
+                    "position": key.position, "rotation": key.rotation, "scale": key.scale
+                })
+            })
+            .collect();
+        let next = first_key + page.len();
+        result["keys"] = json!(page);
+        result["slot"] = json!(slot);
+        result["next_key"] = json!((next < clip.frames.len()).then_some(next));
+    } else {
+        ensure!(first_key == 0, "first_key requires a slot");
+    }
+    Ok(result)
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
 struct InspectSkyRequest {
     document_id: String,
     #[serde(default)]
@@ -3783,6 +3893,113 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "Inspect native pre-race camera clips, not replay cameras. Supply active document_id and optionally expected_revision. Supply slot for up to 128 car-local pose keys and next_key; use first_key to continue."
+    )]
+    fn inspect_intro_camera(
+        &self,
+        Parameters(request): Parameters<InspectIntroCameraRequest>,
+    ) -> CallToolResult {
+        let active = self.document.lock().expect("editor state");
+        let result = (|| {
+            let doc = active.as_ref().ok_or(EditConflict)?;
+            doc.check_revision(
+                &request.document_id,
+                request.expected_revision.unwrap_or(doc.revision()),
+            )?;
+            intro_camera_inspection(doc, request.slot, request.first_key.unwrap_or(0))
+        })();
+        match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => texture_error(error, "cannot_read_intro_camera"),
+        }
+    }
+
+    #[tool(
+        description = "Edit one native pre-race opening shot in memory, undoable as one step. Requires active document_id, expected_revision and zero-based slot (use 0 to create on an empty track). edit.kind: preset creates the editor's 4.25-second sweep; two_poses replaces with a 1/28–6 second clip from two car-local position/rotation poses; patch_keys updates indexed poses and optional name; reset removes a new shot or restores the original native shot. Stage or export to publish. Other stock slots remain untouched."
+    )]
+    fn set_intro_camera(
+        &self,
+        Parameters(request): Parameters<SetIntroCameraRequest>,
+    ) -> CallToolResult {
+        use crate::intro_camera::{IntroClip, IntroKeyframe};
+        let mut active = self.document.lock().expect("editor state");
+        let result = (|| {
+            let doc = active.as_mut().ok_or(EditConflict)?;
+            doc.check_revision(&request.document_id, request.expected_revision)?;
+            let slot = request.slot;
+            let changed = match request.edit {
+                IntroCameraEdit::Preset {} => {
+                    doc.set_intro_camera(slot, crate::app::opening_camera_preset()?)?
+                }
+                IntroCameraEdit::TwoPoses {
+                    name,
+                    duration_seconds,
+                    start,
+                    end,
+                } => {
+                    let start = IntroKeyframe::new(start.position, start.rotation);
+                    let end = IntroKeyframe::new(end.position, end.rotation);
+                    doc.set_intro_camera(
+                        slot,
+                        IntroClip::from_two_poses(name, duration_seconds, start, end)?,
+                    )?
+                }
+                IntroCameraEdit::PatchKeys { name, keys } => {
+                    ensure!(keys.len() <= 128, "At most 128 key patches per edit");
+                    let mut clip = doc
+                        .intro_cameras()?
+                        .into_iter()
+                        .nth(slot)
+                        .context("Intro camera slot does not exist")?;
+                    if let Some(name) = name {
+                        clip.name = name;
+                    }
+                    let mut seen = std::collections::BTreeSet::new();
+                    for IntroKeyPatch { index, pose } in keys {
+                        ensure!(seen.insert(index), "Duplicate intro camera key {index}");
+                        let frame = clip
+                            .frames
+                            .get_mut(index)
+                            .context("Intro camera key is out of range")?;
+                        let q = glam::Quat::from_array(pose.rotation);
+                        ensure!(
+                            (q.length_squared() - 1.0).abs() <= 0.001,
+                            "Expected a unit XYZW quaternion"
+                        );
+                        frame.position = pose.position;
+                        frame.rotation = pose.rotation;
+                    }
+                    for &index in &seen {
+                        for start in [index.saturating_sub(1), index] {
+                            if let Some(pair) = clip.frames.get(start..start + 2) {
+                                let dot = glam::Quat::from_array(pair[0].rotation)
+                                    .dot(glam::Quat::from_array(pair[1].rotation));
+                                ensure!(
+                                    dot >= 0.0,
+                                    "Quaternion sign differs from an adjacent key; negate the quaternion or patch adjacent keys"
+                                );
+                            }
+                        }
+                    }
+                    doc.set_intro_camera(slot, clip)?
+                }
+                IntroCameraEdit::Reset {} => doc.reset_intro_camera(slot)?,
+            };
+            let mut result = intro_camera_inspection(doc, None, 0)?;
+            result["changed"] = json!(changed);
+            result["slot"] = json!(slot);
+            Ok(result)
+        })();
+        match result {
+            Ok(value) => {
+                self.ui.request_repaint();
+                CallToolResult::structured(value)
+            }
+            Err(error) => texture_error(error, "invalid_intro_camera"),
+        }
+    }
+
+    #[tool(
         description = "Inspect the active track's effective sky: absent, inherited, override, cleared or invalid. Returns file sizes and SHA-256 digests, maps, geometry version, tiles and level counts. No blobs or paths. Requires document_id; expected_revision is optional."
     )]
     async fn inspect_sky(
@@ -5154,6 +5371,96 @@ mod tests {
                 preference.is_some()
             );
         }
+    }
+
+    #[test]
+    fn opening_camera_jsonrpc_create_patch_export_reset() {
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let (_, document) = crate::sky::tests::circuit(source.path(), None);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let call = connect(&endpoint);
+        let catalogue = call(2, "tools/list", json!({}));
+        let entries = catalogue["result"]["tools"].as_array().unwrap();
+        for name in ["inspect_intro_camera", "set_intro_camera"] {
+            let item = entries.iter().find(|item| item["name"] == name).unwrap();
+            assert!(item["inputSchema"]["properties"]["document_id"].is_object());
+        }
+        let tool = |id, name, args| {
+            let response = call(id, "tools/call", json!({"name":name,"arguments":args}));
+            let result = &response["result"]["structuredContent"];
+            assert!(result.is_object(), "{response:#}");
+            result.clone()
+        };
+        let doc = tool(3, "get_editor_context", json!({}))["document_id"].clone();
+        let set = |id, rev, edit| {
+            tool(
+                id,
+                "set_intro_camera",
+                json!({
+                    "document_id":doc, "expected_revision":rev, "slot":0, "edit":edit
+                }),
+            )
+        };
+        let inspect = |id, rev| {
+            tool(
+                id,
+                "inspect_intro_camera",
+                json!({
+                    "document_id":doc, "expected_revision":rev, "slot":0
+                }),
+            )
+        };
+        assert_eq!(
+            tool(4, "inspect_intro_camera", json!({"document_id":doc}))["clips"],
+            json!([])
+        );
+        assert_eq!(set(5, 0, json!({"kind":"preset"}))["revision"], 1);
+        assert_eq!(set(6, 0, json!({"kind":"reset"}))["code"], "conflict");
+        let view = inspect(7, 1);
+        assert_eq!(view["clips"][0]["key_count"], 121);
+        assert_eq!(view["clips"][0]["duration_seconds"], 4.25);
+        assert_eq!(view["keys"][0]["position"], json!([7.0, 3.0, 8.0]));
+        let alter = |index| {
+            json!({"kind":"patch_keys","keys":[{"index":index,
+            "pose":{"position":[9.0,3.0,8.0],"rotation":view["keys"][0]["rotation"]}}]})
+        };
+        assert_eq!(set(8, 1, alter(121))["code"], "invalid_intro_camera");
+        assert_eq!(set(9, 1, alter(0))["revision"], 2);
+        let staged = tool(
+            10,
+            "stage_track",
+            json!({
+                "document_id":doc,"expected_revision":2,"staging_directory":staging.path()
+            }),
+        );
+        let path = std::path::Path::new(
+            staged["package"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{staged:#}")),
+        );
+        let reopened = crate::document::tests::reopen_circuit(path, "test_oval");
+        assert_eq!(
+            reopened.intro_cameras().unwrap()[0].frames[0].position,
+            [9.0, 3.0, 8.0]
+        );
+        assert_eq!(set(11, 2, json!({"kind":"reset"}))["clips"], json!([]));
+        shared.lock().unwrap().as_mut().unwrap().undo();
+        assert_eq!(
+            inspect(12, 4)["keys"][0]["position"],
+            json!([9.0, 3.0, 8.0])
+        );
+        let two_poses = |duration| {
+            json!({"kind":"two_poses", "name":"new shot", "duration_seconds":duration,
+            "start":{"position":[1.0,2.0,3.0],"rotation":[0.0,0.0,0.0,1.0]},
+            "end":{"position":[3.0,2.0,1.0],"rotation":[0.0,0.0,0.0,1.0]}})
+        };
+        assert_eq!(set(13, 4, two_poses(10.0))["code"], "invalid_intro_camera");
+        assert_eq!(
+            set(14, 4, two_poses(2.0))["clips"][0]["duration_seconds"],
+            2.0
+        );
     }
 
     #[test]

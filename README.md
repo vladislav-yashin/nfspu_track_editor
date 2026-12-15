@@ -1679,6 +1679,25 @@ does not use replay cameras or grid placement edits. The path preview is a
 diagram, not a reconstruction of the live camera view. Use a fresh live race to
 check the exact result; ordinary replay cameras do not reproduce the intro.
 
+MCP: call `get_editor_context` for the active document ID and revision, then
+`inspect_intro_camera` for clip slots and durations. Pass `slot` to read keys
+(in pages of 128, continuing from `next_key` via `first_key`).
+`set_intro_camera` requires `document_id`, `expected_revision`, `slot` and an
+`edit` object. Supported edits:
+
+- `{"kind":"preset"}` creates the same 4.25-second shot as the UI.
+- `two_poses` builds a shot from `name`, `duration_seconds` and two poses,
+  `start` and `end`, each with `position` (car-local XYZ metres) and `rotation`
+  (XYZW unit quaternion; camera forward is local −Y, up is local +Z).
+- `patch_keys` changes the supplied `keys` (each with `index` and `pose`), and
+  may set a new `name`. It preserves the other keys and their native metadata.
+- `{"kind":"reset"}` removes a newly authored shot or restores the original
+  data of an edited stock slot. It does not delete stock slots.
+
+MCP changes use the same undo history and export flow as the scene editor.
+No files are updated by the camera tools themselves.
+
+
 ## Verify a scene in OpenUnleashed
 
 Use a separate copy of the game data and a replay for the edited track that activates the edited camera. Point OpenUnleashed at that copy and isolate its saves. Keep the game data, replay, and rendered frames outside version control.

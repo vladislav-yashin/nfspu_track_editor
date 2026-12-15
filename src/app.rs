@@ -160,6 +160,12 @@ fn intro_camera_controls(ui: &mut egui::Ui, document: &mut Document) -> anyhow::
             painter.circle_filled(project(&clip.frames[draft.key]), 4.0, AXIS_X);
         }
         ui.small("Top-down path preview · green: car · red: selected key");
+        if ui.button("Reset shot to imported track").clicked() {
+            document.reset_intro_camera(draft.slot)?;
+            ui.data_mut(|d| d.remove::<IntroDraft>(id));
+            return Ok(());
+        }
+
         if ui.button("Apply shot edits").clicked() {
             document.set_intro_camera(draft.slot, clip.clone())?;
             draft.revision = document.revision();

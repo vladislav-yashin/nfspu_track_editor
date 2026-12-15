@@ -9,6 +9,8 @@
 - [x] 2.2 Provide a viewport preview of the authored shot where practical.
 - [x] 2.3 Preserve untouched/absent resources; export the authored result through the existing track workflow.
 
+- [x] 2.4 Expose the opening camera workflow to MCP with revision-guarded edits.
+
 ## 3. Verification
 
 - [x] 3.1 Test editing, validation, history and export round trip.
