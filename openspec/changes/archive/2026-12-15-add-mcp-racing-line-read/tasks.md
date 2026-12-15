@@ -12,4 +12,6 @@
 
 ## 3. Integration
 
-- [ ] 3.1 Run `cargo test --locked`, `cargo build --release --locked` and `openspec validate add-mcp-racing-line-read --strict`. Verify all succeed.
+- [x] 3.1 Run `cargo test --locked`, `cargo build --release --locked` and `openspec validate add-mcp-racing-line-read --strict`. Verify all succeed.
+
+Automated verification on 2026-12-15: 551 tests passed, 17 opt-in tests skipped; the locked release build and strict change validation passed on the same editor source. This does not satisfy manual tasks.

@@ -8,5 +8,7 @@
 
 ## 2. Verification
 
-- [ ] 2.1 Run `cargo test --locked`, `cargo build --release --locked` and `openspec validate add-mcp-track-selection --strict`.
+- [x] 2.1 Run `cargo test --locked`, `cargo build --release --locked` and `openspec validate add-mcp-track-selection --strict`.
 - [ ] 2.2 Manual user check. Exercise an empty session and a clean switch in the running editor and check visible geometry and reset selection.
+
+Automated verification on 2026-12-15: 551 tests passed, 17 opt-in tests skipped; the locked release build and strict change validation passed on the same editor source. This does not satisfy manual tasks.
