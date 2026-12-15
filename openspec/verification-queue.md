@@ -5,7 +5,6 @@ The individual change checklists remain authoritative. Archive a change only aft
 ## Isolated exports and live driving
 
 - [Circuit updates](changes/add-mcp-circuit-update/tasks.md): Nord Eifel barriers and a counted lap are user-confirmed baseline evidence. Still verify output of a successful route replacement in both directions in Enhanced and OpenUnleashed, including a counted opponent lap.
-- [Bounded HD import](changes/import-bounded-hd-glb/tasks.md), [spatial visual packing](changes/pack-local-circuit-visuals/tasks.md): keep the exact export, build and target engine tied to each result. A lap on a different export does not close these checks.
 
 ## Implementation and evidence still open
 
@@ -15,4 +14,4 @@ The individual change checklists remain authoritative. Archive a change only aft
 
 The 2026-12-15 locked test and release builds, formatting check, and strict Clippy passed after the lint cleanup.
 
-The combined Nord Eifel race does not establish that the earlier untouched HD fixture was driven.
+Bounded HD import and local circuit packing were accepted using current Nord Eifel and existing verification evidence; the owner waived separate drives of obsolete exact exports. See both archived checklists for scope.
