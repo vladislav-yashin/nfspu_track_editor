@@ -11,3 +11,5 @@
 
 - [ ] 2.1 Run `cargo test --locked`, `cargo build --release --locked` and `openspec validate add-mcp-environment-editing --strict`.
 - [ ] 2.2 Manual user check. Verify sun direction, sky colour, fog and precipitation at controlled slices in isolated OpenUnleashed data.
+
+Branch status on 2026-12-16: orch/add-mcp-environment-editing/integration (5e41920) implements 1.1-1.4 and its branch checklist records those tasks complete. The code is not in main or the installed editor. Reconcile with current main and verify 2.1-2.2 before closing. A whole-skybox replacement is not evidence for per-field editing.

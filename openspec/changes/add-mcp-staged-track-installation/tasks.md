@@ -10,3 +10,5 @@
 ## 2. Verification
 
 - [ ] 2.1 Run `cargo test --locked`, `cargo build --release --locked` and `openspec validate add-mcp-staged-track-installation --strict`.
+
+Branch status on 2026-12-16: orch/add-mcp-staged-track-installation/integration (eb6abba) implements 1.1-1.4 and its branch checklist records those tasks complete. It is not in main or the installed editor. Verify publication and recovery on the reconciled build using managed temporary roots; a manually copied live package is not evidence for this contract.

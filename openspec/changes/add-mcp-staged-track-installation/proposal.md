@@ -6,7 +6,7 @@ The editor exports a Track Loader ZIP, but clients cannot verify a reversible in
 
 ## What Changes
 
-- Add `install_track` and `uninstall_track` for editor-managed staging only.
+- Add `install_track_package` and `uninstall_track_package` for editor-managed staging only.
 - Verify schema 1 archives and record ownership.
 - Reject collisions, foreign files and modified installations.
 

@@ -14,7 +14,8 @@
 ## 3. Integration
 
 - [x] 3.1 Run `cargo test --locked`, `cargo build --release --locked` and `openspec validate add-mcp-circuit-update --strict`. Verify all succeed.
-- [ ] 3.2 Manual verification by the user with isolated data. Confirm both directions in Enhanced and OpenUnleashed with working barriers and a counted opponent lap.
+- [x] 3.2a Observe a counted opponent lap in OpenUnleashed forward on the isolated updated export.
+- [ ] 3.2b Verify barrier contact in OpenUnleashed forward; in OpenUnleashed reverse and both Enhanced directions verify barrier contact and a counted opponent lap. Use a current MCP-regenerated export, not an old Nord build. Results can come from an observed live run; do not ask the owner to repeat the Nord Eifel baseline.
 
 Automated verification on 2026-12-15: 551 tests passed, 17 opt-in tests skipped; the locked release build and strict change validation passed on the same editor source. This does not satisfy manual tasks.
 
