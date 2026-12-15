@@ -1,7 +1,7 @@
 ## 1. Runtime contract
 
 - [x] 1.1 Identify native asset and placement metadata using installed stock files.
-- [ ] 1.2 Verify an authored native prop moves when struck in the original game.
+- [x] 1.2 Verify an authored native prop moves when struck in the original game. Confirmed in a user-driven Nord Eifel race on 2026-12-15 with the V2 fixture; the editor regression matches its native placement and library data.
 
 ## 2. Editor and MCP
 
