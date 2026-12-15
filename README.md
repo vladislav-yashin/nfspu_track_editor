@@ -1672,12 +1672,12 @@ normal undo and redo work. Choose **Stage track** or export a Track Loader
 package to write the shot. Saving over the installed track is intentionally not
 supported for these edits.
 
-The game plays one opening shot per race and rotates through the track's
+When the engine activates the opening camera, it plays one shot and rotates through the track's
 available shots. Position is an offset in the starting car's axes; orientation
 uses the native XYZW quaternion. Playback advances at 28 keys per second and
 does not use replay cameras or grid placement edits. The path preview is a
 diagram, not a reconstruction of the live camera view. Use a fresh live race to
-check the exact result; ordinary replay cameras do not reproduce the intro.
+check the exact result; ordinary replay cameras do not reproduce the intro. An authored native resource alone has not been verified to activate the intro on custom tracks.
 
 MCP: call `get_editor_context` for the active document ID and revision, then
 `inspect_intro_camera` for clip slots and durations. Pass `slot` to read keys
