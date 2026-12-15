@@ -845,7 +845,10 @@ impl Editor {
             || self.glb_import.is_open()
             || self.draft.is_some()
             || self.edge_draft.is_some()
-            || self.object_draft.is_some()
+            || self
+                .object_draft
+                .as_ref()
+                .is_some_and(|draft| !draft.pristine())
             || self.create_object_draft.is_some()
             || self.object_drag.is_some()
             || self.delete_request.is_some()
@@ -5157,6 +5160,35 @@ mod tests {
             .expect_err("a queued history change must make the editor busy");
         assert_eq!(ui_failure_code(error), "editor_busy");
         assert!(editor.mcp.as_ref().unwrap().has_unfinished_history());
+        assert_eq!(history_context(&editor), (Some(0), false, false));
+    }
+
+    #[test]
+    fn open_track_only_blocks_pending_object_edits_not_selection() {
+        let source = tempfile::tempdir().unwrap();
+        let document = crate::textures::test_support::document(source.path());
+        let mut editor = test_editor(document);
+        editor.installation = Some(catalogue_fixture(source.path()));
+        let mut draft = ObjectDraft::new(0, Transform::new([1.0, 2.0, 3.0]));
+
+        // The inspector creates a draft just by displaying the selected object.
+        editor.object_draft = Some(ObjectDraft::new(0, Transform::new([1.0, 2.0, 3.0])));
+        let check = |editor: &mut Editor| {
+            let command = open_track_command(editor, "harbor", "stale-token".to_owned());
+            ui_failure_code(
+                run_ui(
+                    editor,
+                    UiCommandKind::OpenTrack(command),
+                    Arc::new(|| false),
+                )
+                .expect_err("the deliberately stale token prevents any track replacement"),
+            )
+        };
+        assert_eq!(check(&mut editor), "stale_catalogue");
+
+        draft.position[0] = "9".to_owned();
+        editor.object_draft = Some(draft);
+        assert_eq!(check(&mut editor), "editor_busy");
         assert_eq!(history_context(&editor), (Some(0), false, false));
     }
 
