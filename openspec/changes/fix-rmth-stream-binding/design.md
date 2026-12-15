@@ -26,3 +26,12 @@ Bind streams by the semantics of the chosen render method, verify the correspond
 ## Open Questions
 
 None.
+
+## Acceptance evidence
+
+On 2026-12-15 the driver accepted successful runs on the current Nord
+Eifel package as manual gameplay evidence: the race loads and both
+player and opponents drive. This is not a fresh run of the obsolete
+asphalt fixture. Keep the specific MASK/FullAmbient failure covered by
+the automated stream-binding and staged-descriptor regressions. The
+strict Clippy check remains open.

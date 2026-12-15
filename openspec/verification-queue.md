@@ -11,7 +11,7 @@ The individual change checklists remain authoritative. Archive a change only aft
 ## Isolated exports and live driving
 
 - [Circuit updates](changes/add-mcp-circuit-update/tasks.md): both directions in Enhanced and OpenUnleashed; verify barriers and a counted opponent lap.
-- [RMth bindings](changes/fix-rmth-stream-binding/tasks.md): re-export the original MASK asphalt fixture without hand edits and verify player and opponent driving in Enhanced.
+- [RMth bindings](changes/fix-rmth-stream-binding/tasks.md): current Nord Eifel drive accepted; only the automated checks remain. Keep the MASK/FullAmbient regression; no obsolete export or new drive is required.
 - [Bounded HD import](changes/import-bounded-hd-glb/tasks.md), [spatial visual packing](changes/pack-local-circuit-visuals/tasks.md): keep the exact export, build and target engine tied to each result. A lap on a different export does not close these checks.
 
 ## Implementation and evidence still open

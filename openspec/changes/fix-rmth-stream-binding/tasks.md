@@ -9,4 +9,4 @@
 ## 2. Verification
 
 - [ ] 2.1 After group 1, run `cargo fmt --all -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked` and `openspec validate fix-rmth-stream-binding --strict`. Verify all succeed.
-- [ ] 2.2 Manual verification by the user in Porsche v3.5 Enhanced with isolated data: re-export the Nordschleife asphalt GLB (`nord-asphalt.glb` from the 2026-12-13 MCP staging folder) with `alphaMode=MASK` unchanged and verify the race loads without manual CRP edits and that the player and opponents drive.
+- [x] 2.2 Manual verification by the user in Porsche v3.5 Enhanced: the current Nord Eifel package loads and both player and opponents drive (accepted 2026-12-15). The obsolete fixture is historical evidence only.
