@@ -57,8 +57,25 @@ struct IntroDraft {
     key: usize,
 }
 
-fn intro_camera_controls(ui: &mut egui::Ui, document: &mut Document) -> anyhow::Result<()> {
+pub(crate) fn opening_camera_preset() -> anyhow::Result<crate::intro_camera::IntroClip> {
     use crate::intro_camera::{IntroClip, IntroKeyframe};
+    let pose = |xyz: [f32; 3]| {
+        let p = glam::Vec3::from_array(xyz);
+        let forward = -p.normalize();
+        let right = glam::Vec3::Y.cross(forward).normalize();
+        let up = right.cross(-forward);
+        let q = glam::Quat::from_mat3(&glam::Mat3::from_cols(right, -forward, up));
+        IntroKeyframe::new(xyz, q.to_array())
+    };
+    IntroClip::from_two_poses(
+        "camera00".to_owned(),
+        4.25,
+        pose([7.0, 3.0, 8.0]),
+        pose([3.0, 2.0, -7.0]),
+    )
+}
+
+fn intro_camera_controls(ui: &mut egui::Ui, document: &mut Document) -> anyhow::Result<()> {
     let id = ui.id().with(("intro", document.uuid()));
     let mut draft = ui.data_mut(|d| d.get_temp::<IntroDraft>(id));
     if draft
@@ -75,20 +92,7 @@ fn intro_camera_controls(ui: &mut egui::Ui, document: &mut Document) -> anyhow::
     ui.label("The opening shot follows the starter car. It is separate from replay cameras.");
     if draft.clips.is_empty() {
         if ui.button("Create opening shot").clicked() {
-            let pose = |xyz: [f32; 3]| {
-                let p = glam::Vec3::from_array(xyz);
-                let forward = -p.normalize();
-                let right = glam::Vec3::Y.cross(forward).normalize();
-                let up = right.cross(-forward);
-                let q = glam::Quat::from_mat3(&glam::Mat3::from_cols(right, -forward, up));
-                IntroKeyframe::new(xyz, q.to_array())
-            };
-            let clip = IntroClip::from_two_poses(
-                "camera00".to_owned(),
-                4.25,
-                pose([7.0, 3.0, 8.0]),
-                pose([3.0, 2.0, -7.0]),
-            )?;
+            let clip = opening_camera_preset()?;
             document.set_intro_camera(0, clip)?;
             ui.data_mut(|d| d.remove::<IntroDraft>(id));
             return Ok(());
@@ -143,7 +147,7 @@ fn intro_camera_controls(ui: &mut egui::Ui, document: &mut Document) -> anyhow::
             .fold(1.0_f32, f32::max);
         if extent.is_finite() {
             let scale = response.rect.width().min(response.rect.height()) * 0.44 / extent;
-            let project = |key: &IntroKeyframe| {
+            let project = |key: &crate::intro_camera::IntroKeyframe| {
                 center + egui::vec2(key.position[0], -key.position[2]) * scale
             };
             painter.circle_filled(center, 3.0, AXIS_Y);

@@ -2661,7 +2661,13 @@ mod intro_camera_tests {
         let decoded = maybe_decompress(&source).unwrap();
         let old = Crp::parse(&decoded).unwrap();
         let old_cameras = read_intro_cameras(&source).unwrap();
-        let payload = sample();
+        let preset = crate::app::opening_camera_preset().unwrap();
+        let first = &preset.frames[0];
+        let last = &preset.frames[preset.frames.len() - 3];
+        assert_ne!(first.position, last.position);
+        assert_ne!(first.rotation, last.rotation);
+        assert_eq!(preset.frames.len(), 121);
+        let payload = preset.encode().unwrap();
         let updated =
             write_intro_cameras(source.clone(), &BTreeMap::from([(0, payload.clone())])).unwrap();
         let parsed = Crp::parse(&updated).unwrap();
