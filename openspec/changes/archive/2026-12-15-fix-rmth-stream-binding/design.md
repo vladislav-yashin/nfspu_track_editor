@@ -35,3 +35,10 @@ player and opponents drive. This is not a fresh run of the obsolete
 asphalt fixture. Keep the specific MASK/FullAmbient failure covered by
 the automated stream-binding and staged-descriptor regressions. The
 strict Clippy check remains open.
+
+## Automated verification
+
+Formatting, strict Clippy with warnings denied, the locked test suite
+and the locked release build passed on 2026-12-15. The test suite
+includes the synthetic MASK/FullAmbient fixture, staged-descriptor
+validation against pre-fix bindings, and Opaque layout compatibility.
