@@ -130,7 +130,7 @@ impl Prefab {
                     bytes.len() % 16 == 0,
                     "Unsupported stock cone vertex records"
                 );
-                for vertex in bytes.chunks_exact_mut(16) {
+                for vertex in bytes.as_chunks_mut::<16>().0 {
                     scale_fields(vertex, [0, 4, 8], scale)?;
                 }
             }
@@ -181,7 +181,12 @@ impl Prefab {
         let pixels = TexturePixels {
             width: first.width,
             height: first.height,
-            has_alpha: first.rgba.chunks_exact(4).any(|pixel| pixel[3] < 255),
+            has_alpha: first
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] < 255),
             mips: images.into_iter().map(|image| image.rgba).collect(),
         };
         Ok(Self {
@@ -283,7 +288,9 @@ impl Prefab {
             Mat4::from_mat3_translation(transform.rotation(), Vec3::from_array(transform.position));
         for (word, value) in parts[self.transform]
             .payload_mut()
-            .chunks_exact_mut(4)
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
             .zip(matrix.to_cols_array())
         {
             word.copy_from_slice(&value.to_le_bytes());
@@ -432,7 +439,7 @@ mod tests {
         let edited = Crp::parse(&editor).unwrap();
         let new_arts = edited.articles(&editor).unwrap();
         let show = |crp: &Crp, source: &[u8], article: &nfs_formats::crp::Article| {
-            let rows = article
+            article
                 .parts
                 .iter()
                 .map(|entry| {
@@ -441,8 +448,7 @@ mod tests {
                         crp.entry_data(source, entry).unwrap().to_vec(),
                     )
                 })
-                .collect::<std::collections::BTreeMap<_, _>>();
-            rows
+                .collect::<std::collections::BTreeMap<_, _>>()
         };
         let hand = show(&crp, &raw, &arts[index]);
         let editor = show(&edited, &editor, new_arts.last().unwrap());

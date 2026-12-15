@@ -73,7 +73,9 @@ impl IntroClip {
             .context("invalid CmAn name")?
             .to_owned();
         let frames = payload[HEADER..key_end]
-            .chunks_exact(KEY)
+            .as_chunks::<KEY>()
+            .0
+            .iter()
             .map(|b| IntroKeyframe {
                 rotation: std::array::from_fn(|i| scalar(b, i * 4)),
                 position: std::array::from_fn(|i| scalar(b, 0x10 + i * 4)),

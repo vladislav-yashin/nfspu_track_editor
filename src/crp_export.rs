@@ -2795,7 +2795,10 @@ mod intro_camera_tests {
         let payload = sample();
         let authored =
             write_intro_cameras(source.clone(), &BTreeMap::from([(0, payload.clone())])).unwrap();
-        assert_eq!(read_intro_cameras(&authored).unwrap(), [payload.clone()]);
+        assert_eq!(
+            read_intro_cameras(&authored).unwrap().as_slice(),
+            std::slice::from_ref(&payload)
+        );
         let mut clip = IntroClip::decode(&payload).unwrap();
         clip.frames[0].position[0] = 40.;
         let replacement = clip.encode().unwrap();
