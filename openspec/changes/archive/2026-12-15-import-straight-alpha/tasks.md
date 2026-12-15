@@ -8,4 +8,4 @@
 
 - [x] 2.1 Check regression fixtures, formatting, clippy, locked tests, strict OpenSpec and release build.
 - [x] 2.2 Verify a mixed full-track GLB through an isolated MCP endpoint and inspect staged resources.
-- [ ] 2.3 Verify target-renderer behavior separately in an actual race.
+- [x] 2.3 Verify target-renderer behavior separately in an actual race (Nord Eifel, Enhanced main and mirror; see design).
