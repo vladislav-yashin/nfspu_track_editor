@@ -11,6 +11,14 @@ The editor SHALL let authors preview, place and edit verified stock knockable pr
 - **THEN** the placement and required native behavior data are exported
 - **AND** the placement is not added to accelerated static geometry or fixed road collision
 
+#### Scenario: Stage multiple placements of one native prop
+
+- **GIVEN** multiple new placements of the same verified prop
+- **WHEN** the track is staged
+- **THEN** a single matching native collision library article is used for all placements
+- **AND** an existing compatible library article is preserved
+- **AND** an incompatible or ambiguous existing library is rejected without modifying it
+
 #### Scenario: Undo native prop placement
 
 - **WHEN** an author undoes a new prop placement

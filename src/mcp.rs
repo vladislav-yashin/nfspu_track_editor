@@ -4647,7 +4647,7 @@ impl EditorTools {
                 "document_id": context.document_id, "revision": context.revision, "assets": [], "placements": []
             }));
         };
-        let (assets, unavailable) = match document.knockable_prefab() {
+        let (assets, unavailable) = match document.knockable_preview() {
             Ok(_) => (
                 json!([{"asset_tag": crate::knockable::CONE, "fourcc":"CONE",
                 "name":crate::knockable::NAME, "behavior":"native_kSmackable"}]),

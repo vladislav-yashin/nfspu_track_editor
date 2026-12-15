@@ -410,6 +410,7 @@ pub struct Document {
     sky: crate::sky::Selection,
     intro_cameras: Arc<BTreeMap<usize, Vec<u8>>>,
     knockable: std::sync::OnceLock<std::result::Result<Arc<crate::knockable::Prefab>, String>>,
+    knockable_shape: std::sync::OnceLock<std::result::Result<crate::knockable::ConeShape, String>>,
     saved_cameras: Option<Saved<Vec<Position>>>,
     saved_scene: Option<Saved<Vec<Option<ObjectTransform>>>>,
     saved_geometry: Option<Saved<BTreeMap<usize, Option<ObjectTransform>>>>,
@@ -607,6 +608,7 @@ impl Document {
             sky: Default::default(),
             intro_cameras: Default::default(),
             knockable: Default::default(),
+            knockable_shape: Default::default(),
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
@@ -683,6 +685,7 @@ impl Document {
             sky: self.sky.clone(),
             intro_cameras: self.intro_cameras.clone(),
             knockable: self.knockable.clone(),
+            knockable_shape: self.knockable_shape.clone(),
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
@@ -2215,6 +2218,21 @@ impl Document {
             .map_err(|error| anyhow::anyhow!("{error}"))
     }
 
+    pub(crate) fn knockable_preview(
+        &self,
+    ) -> Result<(&crate::knockable::Prefab, crate::knockable::ConeShape)> {
+        let prefab = self.knockable_prefab()?;
+        let shape = self.knockable_shape.get_or_init(|| {
+            prefab
+                .shape(&self.track_geometry)
+                .map_err(|error| format!("{error:#}"))
+        });
+        Ok((
+            prefab,
+            *shape.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?,
+        ))
+    }
+
     pub(crate) fn place_knockable(
         &mut self,
         tag: u32,
@@ -2236,6 +2254,7 @@ impl Document {
                 < 125,
             "The native knockable prop pool has 125 slots per race"
         );
+        self.knockable_preview()?;
         self.knockable_texture_choice()?;
         let transform = placement_transform(position, rotation)?;
         let id = self.objects.len();

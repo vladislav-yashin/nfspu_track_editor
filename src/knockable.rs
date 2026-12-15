@@ -14,8 +14,17 @@ pub(crate) const CONE: u32 = u32::from_le_bytes(*b"CONE");
 const DONOR_TEXTURE: [u8; 4] = *b"cone";
 pub(crate) const NAME: &str = "Traffic cone";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ConeShape {
+    NewLibrary,
+    Baked,
+    Stock,
+}
+
 pub(crate) struct Prefab {
     parts: Vec<NewPart>,
+    stock_parts: Vec<NewPart>,
+    local_scale: f32,
     base: usize,
     transform: usize,
     primitives: Vec<usize>,
@@ -84,6 +93,7 @@ impl Prefab {
             .iter()
             .map(|entry| NewPart::copy(&crp, &source, entry))
             .collect::<Result<Vec<_>>>()?;
+        let stock_parts = parts.clone();
         let native = crp.article_geometry(&source, article)?;
         let matrix =
             Mat4::from_cols_array(&native.transform.context("Cone has no native transform")?);
@@ -112,7 +122,7 @@ impl Prefab {
             if index == base {
                 // Match a native world instance (stock SIGN), not a SCN library object.
                 bytes[0..4].copy_from_slice(&0x601u32.to_le_bytes());
-                scale_fields(bytes, [20, 24, 28, 32, 36, 40, 44, 48, 52, 60], scale)?;
+                scale_fields(bytes, [20, 24, 28, 32, 36, 40, 44, 48, 52, 60, 64], scale)?;
             } else if entry.is_part(tags::PR) {
                 scale_fields(bytes, [8, 12, 16, 20], scale)?;
             } else if entry.is_part(tags::VT) {
@@ -176,6 +186,8 @@ impl Prefab {
         };
         Ok(Self {
             parts,
+            stock_parts,
+            local_scale: scale,
             base,
             transform,
             primitives,
@@ -185,8 +197,88 @@ impl Prefab {
         })
     }
 
-    pub(crate) fn placed(&self, transform: Transform, material: u16) -> Vec<NewPart> {
-        let mut parts = self.parts.clone();
+    /// A native world CONE only gets physics if the CRP's separate library
+    /// table contains the same FourCC. The engine reads collider points from
+    /// that library article, not from the placed article (0x477406..0x477431).
+    pub(crate) fn shape(&self, source: &[u8]) -> Result<ConeShape> {
+        let source = maybe_decompress(source)?;
+        let crp = Crp::parse(&source)?;
+        let mut matched = None;
+        for article in crp.articles(&source)? {
+            let Some(entry) = article.level(tags::BASE) else {
+                continue;
+            };
+            let base = Base::parse(crp.entry_data(&source, entry)?, entry.data_offset())?;
+            if !base.is_library() || base.tag_u32() != CONE {
+                continue;
+            }
+            ensure!(
+                matched.is_none(),
+                "Multiple CONE library articles make native lookup ambiguous"
+            );
+            ensure!(
+                article
+                    .parts
+                    .iter()
+                    .any(|entry| entry.is_part(tags::TR) && entry.data_len() >= 64),
+                "Existing CONE library has no native transform"
+            );
+            let vt = article
+                .parts
+                .iter()
+                .filter(|entry| entry.is_part(tags::VT))
+                .map(|entry| crp.entry_data(&source, entry))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let matches = |parts: &[NewPart]| {
+                vt.iter()
+                    .copied()
+                    .eq(parts.iter().filter_map(NewPart::vertex_payload))
+            };
+            matched = Some(if matches(&self.parts) {
+                ConeShape::Baked
+            } else if matches(&self.stock_parts) {
+                ConeShape::Stock
+            } else {
+                anyhow::bail!(
+                    "Existing CONE library geometry differs from the verified stock collision shape; refusing to replace it"
+                )
+            });
+        }
+        Ok(matched.unwrap_or(ConeShape::NewLibrary))
+    }
+
+    pub(crate) fn placed(
+        &self,
+        transform: Transform,
+        material: u16,
+        shape: ConeShape,
+    ) -> Vec<NewPart> {
+        self.parts_at(transform, material, shape, false)
+    }
+
+    pub(crate) fn library(&self, material: u16) -> Vec<NewPart> {
+        self.parts_at(
+            Transform::new([0.0; 3]),
+            material,
+            ConeShape::NewLibrary,
+            true,
+        )
+    }
+
+    fn parts_at(
+        &self,
+        transform: Transform,
+        material: u16,
+        shape: ConeShape,
+        library: bool,
+    ) -> Vec<NewPart> {
+        let mut parts = if shape == ConeShape::Stock {
+            self.stock_parts.clone()
+        } else {
+            self.parts.clone()
+        };
+        let flags = if library { 0x8610u32 } else { 0x601u32 };
+        parts[self.base].payload_mut()[0..4].copy_from_slice(&flags.to_le_bytes());
         let matrix =
             Mat4::from_mat3_translation(transform.rotation(), Vec3::from_array(transform.position));
         for (word, value) in parts[self.transform]
@@ -199,15 +291,21 @@ impl Prefab {
         for &index in &self.primitives {
             parts[index].payload_mut()[4..6].copy_from_slice(&material.to_le_bytes());
         }
-        debug_assert_eq!(&parts[self.base].payload_mut()[68..72], b"CONE");
         parts
     }
 
-    pub(crate) fn preview(&self, slot: u16) -> ArticleMeshes {
+    pub(crate) fn preview(&self, slot: u16, shape: ConeShape) -> ArticleMeshes {
         let mut preview = self.preview.clone();
         for (_, parts) in &mut preview.lods {
             for part in parts {
                 part.material = slot;
+                if shape == ConeShape::Stock {
+                    for vertex in &mut part.mesh.vertices {
+                        for coordinate in &mut vertex.position {
+                            *coordinate /= self.local_scale;
+                        }
+                    }
+                }
             }
         }
         preview
@@ -301,6 +399,104 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "read-only comparison with an isolated live-test CRP"]
+    fn compare_native_fixture_payloads() {
+        let root =
+            std::path::PathBuf::from(std::env::var_os("TRACK_EDITOR_TEST_GAME_ROOT").unwrap());
+        let prefab = Prefab::load(&root).unwrap();
+        let path =
+            std::path::PathBuf::from(std::env::var_os("TRACK_EDITOR_TEST_CONE_FIXTURE").unwrap());
+        let source = fs::read(&path).unwrap();
+        let raw = maybe_decompress(&source).unwrap();
+        let crp = Crp::parse(&raw).unwrap();
+        let arts = crp.articles(&raw).unwrap();
+        let index = arts
+            .iter()
+            .position(|article| {
+                article.level(tags::BASE).is_some_and(|entry| {
+                    let payload = crp.entry_data(&raw, entry).unwrap();
+                    &payload[68..72] == b"CONE" && Base::parse(payload, 0).unwrap().flags == 0x601
+                })
+            })
+            .unwrap();
+        let cone = crp.article_geometry(&raw, &arts[index]).unwrap();
+        let tr = cone.transform.unwrap();
+        let pos = [tr[12], tr[13], tr[14]];
+        let editor = crate::crp_export::append_knockables(
+            &source,
+            &prefab,
+            DONOR_TEXTURE,
+            [Transform::new(pos)].into_iter(),
+        )
+        .unwrap();
+        let edited = Crp::parse(&editor).unwrap();
+        let new_arts = edited.articles(&editor).unwrap();
+        let show = |crp: &Crp, source: &[u8], article: &nfs_formats::crp::Article| {
+            let rows = article
+                .parts
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.tag_str(),
+                        crp.entry_data(source, entry).unwrap().to_vec(),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            rows
+        };
+        let hand = show(&crp, &raw, &arts[index]);
+        let editor = show(&edited, &editor, new_arts.last().unwrap());
+        println!(
+            "fixture first article index {index}, count {}, pose {tr:?}",
+            arts.len()
+        );
+        let flags = |data: &[u8]| {
+            (0..data.len())
+                .step_by(4)
+                .map(|pos| u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let count_before = usize::from(prefab.shape(&source).unwrap() != ConeShape::NewLibrary);
+        assert_eq!(new_arts.len(), arts.len() + 2 - count_before);
+        assert_eq!(
+            prefab.shape(&raw).unwrap() == ConeShape::NewLibrary,
+            count_before == 0
+        );
+        for part in ["Base", "df", "pr", "uv", "vt"] {
+            assert_eq!(
+                hand.get(part),
+                editor.get(part),
+                "Fixture and editor disagree on {part}"
+            );
+        }
+        let mut differences = 0;
+        for (tag, old) in &hand {
+            let new = &editor[tag];
+            if old != new {
+                differences += 1;
+                println!(
+                    "{tag}: differences at bytes {:?}",
+                    (0..old.len().min(new.len()))
+                        .filter(|&i| old[i] != new[i])
+                        .collect::<Vec<_>>()
+                );
+                if tag == "Base" {
+                    println!("Base fixture: {:?}; editor: {:?}", flags(old), flags(new));
+                }
+            }
+        }
+        println!(
+            "{differences} differing article part(s); fixture tags {:?}; editor tags {:?}",
+            hand.keys(),
+            editor.keys()
+        );
+        assert_eq!(
+            hand.keys().collect::<Vec<_>>(),
+            editor.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     #[ignore = "requires the locally installed stock game; set TRACK_EDITOR_TEST_GAME_ROOT"]
     fn stock_cone_native_geometry_and_texture_round_trip() {
         let root =
@@ -312,6 +508,7 @@ mod tests {
         let original = fs::read(&crp_path).unwrap();
         let baseline = maybe_decompress(&original).unwrap();
         let before = Crp::parse(&baseline).unwrap();
+        let shape = prefab.shape(&original).unwrap();
         let placement = Transform {
             position: [10.0, 20.0, 30.0],
             rotation_degrees: [0.0, 32.0, 0.0],
@@ -327,7 +524,9 @@ mod tests {
         let articles = after.articles(&bytes).unwrap();
         assert_eq!(
             articles.len(),
-            before.articles(&baseline).unwrap().len() + 1
+            before.articles(&baseline).unwrap().len()
+                + 1
+                + usize::from(shape == ConeShape::NewLibrary)
         );
         assert!(
             after.level[..articles.len()]
@@ -352,6 +551,20 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(natural(&before, &baseline), natural(&after, &bytes));
+        let stock_crp = fs::read(root.join("GameData/Track/skidpad.crp")).unwrap();
+        assert_eq!(prefab.shape(&stock_crp).unwrap(), ConeShape::Stock);
+        let resolved = prefab.shape(&bytes).unwrap();
+        assert_ne!(resolved, ConeShape::NewLibrary);
+        let next = crate::crp_export::append_knockables(
+            &bytes,
+            &prefab,
+            DONOR_TEXTURE,
+            [placement].into_iter(),
+        )
+        .unwrap();
+        let next_crp = Crp::parse(&next).unwrap();
+        assert_eq!(next_crp.articles(&next).unwrap().len(), articles.len() + 1);
+        assert_eq!(prefab.shape(&next).unwrap(), resolved);
         let donor_fsh = fs::read(root.join("GameData/Track/skidpad.fsh")).unwrap();
         let reserved = std::collections::BTreeSet::new();
         assert_eq!(

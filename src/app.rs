@@ -418,7 +418,7 @@ impl RenderTrack {
         candidate: Option<&Asset>,
         road: Option<&crate::document::circuit_update::CircuitRoad>,
         private_assets: &[Arc<PrivateMeshAsset>],
-        knockable: Option<&crate::knockable::Prefab>,
+        knockable: Option<(&crate::knockable::Prefab, crate::knockable::ConeShape)>,
     ) -> Result<Preview> {
         let mut materials = self.materials.clone();
         if let Some(road) = road {
@@ -482,7 +482,7 @@ impl RenderTrack {
         if candidate.is_none() {
             articles.extend(private_assets.iter().map(|asset| asset.article()));
         }
-        let knockable = if let Some(prefab) = knockable {
+        let knockable = if let Some((prefab, shape)) = knockable {
             let slot = u16::try_from(materials.len())?;
             let image = self.textures.len() + textures.len();
             textures.push(prefab.image());
@@ -491,7 +491,7 @@ impl RenderTrack {
                 address: [1, 1],
                 alpha_mode: crate::object_import::AlphaMode::Opaque,
             }));
-            Some(prefab.preview(slot))
+            Some(prefab.preview(slot, shape))
         } else {
             None
         };
@@ -758,7 +758,7 @@ impl Editor {
             None,
             None,
             &[],
-            prepared.document.knockable_prefab().ok(),
+            prepared.document.knockable_preview().ok(),
         )?);
         self.commit_prepared_preview(prepared, preview, Some(gl), target, cancelled, locked)
     }
@@ -1789,7 +1789,7 @@ impl Editor {
                 response
             };
             create = response.clicked();
-            let donor = document.knockable_prefab();
+            let donor = document.knockable_preview();
             let response = ui.add_enabled(donor.is_ok(), egui::Button::new("Add knockable"));
             create_knockable = if let Err(error) = donor {
                 response.on_hover_text(error.to_string()).clicked()
@@ -2625,7 +2625,7 @@ impl Editor {
                 None,
                 road,
                 &private_assets,
-                document.knockable_prefab().ok(),
+                document.knockable_preview().ok(),
             ) {
                 Ok(preview) => {
                     if let Some(previous) = self.preview.replace(Arc::new(preview)) {
@@ -2650,7 +2650,7 @@ impl Editor {
         let (assets, unavailable) = {
             let guard = self.document.lock().expect("editor state");
             match guard.as_ref() {
-                Some(document) if draft.knockable => match document.knockable_prefab() {
+                Some(document) if draft.knockable => match document.knockable_preview() {
                     Ok(_) => (
                         vec![crate::objects::LibraryAsset {
                             tag: crate::knockable::CONE,

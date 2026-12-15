@@ -954,6 +954,10 @@ impl NewPart {
         }
     }
 
+    pub(crate) fn vertex_payload(&self) -> Option<&[u8]> {
+        (self.tag[2..] == *b"tv").then_some(&self.data)
+    }
+
     pub(crate) fn payload_mut(&mut self) -> &mut [u8] {
         &mut self.data
     }
@@ -1190,13 +1194,28 @@ fn grow_tables(
         .map(|entry| table_offset(entry) + 16)
         .max()
         .unwrap();
-    ensure!(
-        old_entries
+    // Some packages append another native part table after earlier payloads.
+    // That is valid: rebase every address, but never cut through an existing
+    // payload at one of the insertion boundaries.
+    for entry in old_entries
+        .iter()
+        .filter(|entry| !entry.is_level(tags::ARTI))
+    {
+        let start = entry.data_offset();
+        let end = start
+            .checked_add(entry.data_len())
+            .context("CRP part length overflow")?;
+        ensure!(
+            [
+                (insertion_offset, level_growth),
+                (material_offset, material_growth),
+                (table_end, part_growth)
+            ]
             .iter()
-            .filter(|entry| !entry.is_level(tags::ARTI))
-            .all(|entry| entry.data_offset() >= table_end),
-        "Track CRP data overlaps its entry table"
-    );
+            .all(|&(at, growth)| growth == 0 || !(start < at && at < end)),
+            "CRP growth would split an existing payload"
+        );
+    }
 
     let mut output = source[..insertion_offset].to_vec();
     output.resize(insertion_offset + level_growth, 0);
@@ -1618,8 +1637,11 @@ pub(crate) fn append_knockables(
         bindings.push(expected);
         vec![donor]
     };
-    let articles = placements
-        .map(|transform| prefab.placed(transform, slot))
+    let shape = prefab.shape(original)?;
+    let articles = (shape == crate::knockable::ConeShape::NewLibrary)
+        .then(|| prefab.library(slot))
+        .into_iter()
+        .chain(placements.map(|transform| prefab.placed(transform, slot, shape)))
         .collect();
     append_articles_impl(original, articles, new_materials, &bindings.table(), true)
 }
@@ -1726,10 +1748,9 @@ fn append_articles_impl(
     for article in &staged_articles[existing.len()..] {
         let geometry = staged.article_geometry(&output, article)?;
         ensure!(
-            geometry
-                .base
-                .as_ref()
-                .is_some_and(|base| base.is_library() != native_dynamic && base.tag_u32() != 0)
+            geometry.base.as_ref().is_some_and(|base| (base.is_library()
+                || native_dynamic && base.tag_u32() == crate::knockable::CONE)
+                && base.tag_u32() != 0)
                 && !geometry.primitives.is_empty(),
             "An appended CRP article lost its asset identity"
         );
