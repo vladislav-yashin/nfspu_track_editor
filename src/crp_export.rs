@@ -605,7 +605,10 @@ pub fn write(original: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
         let animated = article.level(tags::ANQT).is_some();
         let mut kept = 0;
         for (slot, entry) in article.parts.iter().enumerate() {
-            if object.deleted && entry.is_part(tags::PR) {
+            if object.deleted
+                && (entry.is_part(tags::PR)
+                    || object.native_knockable.is_some() && is_transform(entry))
+            {
                 continue;
             }
             let entry_offset = table_offset(entry);
@@ -617,6 +620,9 @@ pub fn write(original: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
             if object.deleted {
                 if entry.is_level(tags::BASE) {
                     part[12..16].fill(0);
+                    if object.native_knockable.is_some() {
+                        part[68..72].fill(0);
+                    }
                 }
             } else if is_transform(entry) {
                 let matrix =
@@ -683,7 +689,7 @@ pub fn write(original: &[u8], objects: &[Object]) -> Result<Vec<u8>> {
         .filter(|object| object.changed())
         .filter_map(|object| match object.source {
             MeshKey::Crp(index) => Some((index, object)),
-            MeshKey::Scn(_) | MeshKey::Retired => None,
+            MeshKey::Scn(_) | MeshKey::Knockable(_) | MeshKey::Retired => None,
         })
     {
         let geometry = exported.article_geometry(&output, &staged_articles[index])?;
@@ -948,6 +954,10 @@ impl NewPart {
         }
     }
 
+    pub(crate) fn payload_mut(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+
     pub(crate) fn with_metadata(mut self, kind: u8, count: u32) -> Self {
         self.kind = kind;
         self.count = count;
@@ -1098,7 +1108,7 @@ pub(crate) fn write_surfaces(
         .count()
         * 16;
     let (mut output, materials_end, _) =
-        grow_tables(&source, &crp, &articles, (0, None), growth, 0)?;
+        grow_tables(&source, &crp, &articles, (0, None), (growth, None), 0)?;
     write_u32(
         &mut output,
         8,
@@ -1152,7 +1162,7 @@ fn grow_tables(
     crp: &Crp,
     articles: &[nfs_formats::crp::Article],
     level_growth: (usize, Option<usize>),
-    material_growth: usize,
+    material_growth: (usize, Option<usize>),
     part_growth: usize,
 ) -> Result<(Vec<u8>, usize, usize)> {
     let old_entries: Vec<_> = crp
@@ -1169,6 +1179,12 @@ fn grow_tables(
         "Invalid CRP level insertion offset"
     );
     let materials_end = level_end + crp.material_entries.len() * 16;
+    let (material_growth, material_offset) = material_growth;
+    let material_offset = material_offset.unwrap_or(materials_end);
+    ensure!(
+        (level_end..=materials_end).contains(&material_offset) && material_offset % 16 == 0,
+        "Invalid CRP material insertion offset"
+    );
     let table_end = old_entries
         .iter()
         .map(|entry| table_offset(entry) + 16)
@@ -1184,9 +1200,9 @@ fn grow_tables(
 
     let mut output = source[..insertion_offset].to_vec();
     output.resize(insertion_offset + level_growth, 0);
-    output.extend_from_slice(&source[insertion_offset..materials_end]);
-    output.resize(materials_end + level_growth + material_growth, 0);
-    output.extend_from_slice(&source[materials_end..table_end]);
+    output.extend_from_slice(&source[insertion_offset..material_offset]);
+    output.resize(material_offset + level_growth + material_growth, 0);
+    output.extend_from_slice(&source[material_offset..table_end]);
     output.resize(table_end + level_growth + material_growth + part_growth, 0);
     output.extend_from_slice(&source[table_end..]);
     let relocate = |offset| {
@@ -1196,7 +1212,7 @@ fn grow_tables(
             } else {
                 0
             }
-            + if offset >= materials_end {
+            + if offset >= material_offset {
                 material_growth
             } else {
                 0
@@ -1280,8 +1296,14 @@ pub(crate) fn write_intro_cameras(
     };
     let mut output = if slots.is_empty() {
         let articles = crp.articles(&source)?;
-        let (mut output, _, _) =
-            grow_tables(&source, &crp, &articles, (16, Some(insertion_offset)), 0, 0)?;
+        let (mut output, _, _) = grow_tables(
+            &source,
+            &crp,
+            &articles,
+            (16, Some(insertion_offset)),
+            (0, None),
+            0,
+        )?;
         write_u32(
             &mut output,
             8,
@@ -1391,16 +1413,16 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
         new_parts.push(build_parts(asset, |slot| indices[&slot], &table)?);
     }
 
-    let level_end = 16 + crp.level.len() * 16;
+    let (article_at, material_at) = append_offsets(&crp);
     let level_growth = assets.len() * 16;
     let material_growth = new_materials.len() * 16;
     let part_growth = new_parts.iter().map(Vec::len).sum::<usize>() * 16;
-    let (mut output, materials_end, table_end) = grow_tables(
+    let (mut output, _, table_end) = grow_tables(
         &source,
         &crp,
         &articles,
-        (level_growth, None),
-        material_growth,
+        (level_growth, Some(article_at)),
+        (material_growth, Some(material_at)),
         part_growth,
     )?;
     let count = crp
@@ -1419,11 +1441,11 @@ pub fn append_assets(original: &[u8], assets: &[impl AsRef<Asset>]) -> Result<Ve
     write_u32(&mut output, 8, material_count);
 
     for (i, mat) in new_materials.into_iter().enumerate() {
-        mat.write(&mut output, materials_end + level_growth + i * 16)?;
+        mat.write(&mut output, material_at + level_growth + i * 16)?;
     }
     let mut run = table_end + level_growth + material_growth;
     for (i, parts) in new_parts.into_iter().enumerate() {
-        let offset = level_end + i * 16;
+        let offset = article_at + i * 16;
         output[offset..offset + 4].copy_from_slice(b"itrA");
         write_u32(&mut output, offset + 4, 26);
         write_u32(&mut output, offset + 8, u32::try_from(parts.len())?);
@@ -1563,6 +1585,69 @@ pub(crate) fn append_articles_and_materials(
     materials: Vec<NewPart>,
     bindings: &PrimitiveBindings<'_>,
 ) -> Result<Vec<u8>> {
+    append_articles_impl(original, articles, materials, bindings, false)
+}
+
+pub(crate) fn append_knockables(
+    original: &[u8],
+    prefab: &crate::knockable::Prefab,
+    texture_key: [u8; 4],
+    placements: impl Iterator<Item = crate::objects::Transform>,
+) -> Result<Vec<u8>> {
+    let source = maybe_decompress(original)?;
+    let crp = Crp::parse(&source)?;
+    let materials = crp.materials(&source)?;
+    let mut bindings = SourceBindings::resolve(&crp, &source)?;
+    let mut donor = prefab.material.clone();
+    donor.data[40..44].copy_from_slice(&texture_key);
+    let expected = Material::parse(&donor.data, 0)?;
+    let same = crp
+        .material_entries
+        .iter()
+        .filter(|entry| entry.is_part(tags::MT))
+        .position(|entry| {
+            crp.entry_data(&source, entry)
+                .is_ok_and(|bytes| bytes == donor.data)
+        });
+    let slot = u16::try_from(same.unwrap_or(materials.len()))
+        .context("Track has no free material slot for the cone")?;
+    let new_materials = if same.is_some() {
+        Vec::new()
+    } else {
+        donor.tag[..2].copy_from_slice(&slot.to_le_bytes());
+        bindings.push(expected);
+        vec![donor]
+    };
+    let articles = placements
+        .map(|transform| prefab.placed(transform, slot))
+        .collect();
+    append_articles_impl(original, articles, new_materials, &bindings.table(), true)
+}
+
+// Keep native siblings after all articles and new mt rows before sn/sf. Older
+// non-contiguous tables are preserved instead of silently reordering articles;
+// when appending, place each new article after the last existing one.
+fn append_offsets(crp: &Crp) -> (usize, usize) {
+    let root_end = 16 + crp.level.len() * 16;
+    let article_at = crp
+        .level
+        .iter()
+        .rfind(|entry| entry.is_level(tags::ARTI))
+        .map_or(16, |entry| table_offset(entry) + 16);
+    let material_at = crp
+        .material_entries
+        .iter()
+        .rfind(|entry| entry.is_part(tags::MT))
+        .map_or(root_end, |entry| table_offset(entry) + 16);
+    (article_at, material_at)
+}
+fn append_articles_impl(
+    original: &[u8],
+    articles: Vec<Vec<NewPart>>,
+    materials: Vec<NewPart>,
+    bindings: &PrimitiveBindings<'_>,
+    native_dynamic: bool,
+) -> Result<Vec<u8>> {
     if articles.is_empty() && materials.is_empty() {
         return Ok(original.to_vec());
     }
@@ -1585,12 +1670,13 @@ pub(crate) fn append_articles_and_materials(
     let level_growth = articles.len() * 16;
     let material_growth = materials.len() * 16;
     let part_growth = articles.iter().map(Vec::len).sum::<usize>() * 16;
-    let (mut output, materials_end, table_end) = grow_tables(
+    let (article_at, material_at) = append_offsets(&crp);
+    let (mut output, _, table_end) = grow_tables(
         &source,
         &crp,
         &existing,
-        (level_growth, None),
-        material_growth,
+        (level_growth, Some(article_at)),
+        (material_growth, Some(material_at)),
         part_growth,
     )?;
     let count = crp
@@ -1608,11 +1694,11 @@ pub(crate) fn append_articles_and_materials(
         .context("Too many CRP materials")?;
     write_u32(&mut output, 8, material_header);
     for (index, material) in materials.into_iter().enumerate() {
-        material.write(&mut output, materials_end + level_growth + index * 16)?;
+        material.write(&mut output, material_at + level_growth + index * 16)?;
     }
     let mut run = table_end + level_growth + material_growth;
     for (index, parts) in articles.into_iter().enumerate() {
-        let offset = 16 + crp.level.len() * 16 + index * 16;
+        let offset = article_at + index * 16;
         output[offset..offset + 4].copy_from_slice(b"itrA");
         write_u32(&mut output, offset + 4, 26);
         write_u32(&mut output, offset + 8, u32::try_from(parts.len())?);
@@ -1643,9 +1729,9 @@ pub(crate) fn append_articles_and_materials(
             geometry
                 .base
                 .as_ref()
-                .is_some_and(|base| base.is_library() && base.tag_u32() != 0)
+                .is_some_and(|base| base.is_library() != native_dynamic && base.tag_u32() != 0)
                 && !geometry.primitives.is_empty(),
-            "An appended CRP article lost its library identity"
+            "An appended CRP article lost its asset identity"
         );
     }
     bindings.verify_staged_streams(

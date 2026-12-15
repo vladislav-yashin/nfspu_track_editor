@@ -15,6 +15,7 @@ use crate::document::Position;
 pub enum MeshKey {
     Scn(u32),
     Crp(usize),
+    Knockable(u32),
     Retired,
 }
 
@@ -151,6 +152,8 @@ pub struct Object {
     pub name: String,
     pub source: MeshKey,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_knockable: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model_group: Option<usize>,
     #[serde(flatten)]
     pub transform: Transform,
@@ -216,6 +219,7 @@ impl Object {
             id,
             name,
             source: MeshKey::Scn(tag),
+            native_knockable: None,
             model_group: None,
             transform,
             deleted: false,
@@ -244,7 +248,7 @@ impl Object {
 
     pub fn model_with(&self, transform: Transform) -> Mat4 {
         match self.source {
-            MeshKey::Scn(_) => {
+            MeshKey::Scn(_) | MeshKey::Knockable(_) => {
                 let mut model = Mat4::from_mat3(self.orientation(transform));
                 model.w_axis = Vec3::from(transform.position).extend(1.0);
                 model * Mat4::from_scale(self.scale.multiplier())
@@ -317,6 +321,7 @@ impl Object {
             id,
             name: self.name.clone(),
             source: self.source,
+            native_knockable: self.native_knockable,
             model_group: None,
             transform,
             deleted: false,
@@ -458,6 +463,7 @@ pub fn read_scn(source: &[u8], objects: &mut Vec<Object>) -> Result<()> {
                 String::from_utf8_lossy(&tag.to_le_bytes())
             ),
             source: MeshKey::Scn(tag),
+            native_knockable: None,
             model_group: None,
             transform: original,
             deleted: false,
@@ -502,6 +508,23 @@ pub fn read_crp(
             continue;
         }
         let article = &articles[mesh.index];
+        let has_transform = article
+            .parts
+            .iter()
+            .any(|entry| entry.is_part(tags::TR) && entry.data_len() >= 64);
+        let knockable = if has_transform && mesh.tag == crate::knockable::CONE {
+            article
+                .level(tags::BASE)
+                .map(|entry| {
+                    Base::parse(crp.entry_data(data, entry)?, entry.data_offset())
+                        .map_err(anyhow::Error::from)
+                })
+                .transpose()?
+                .filter(|base| !base.is_library() && base.flags & 0x40 == 0)
+                .map(|base| base.tag_u32())
+        } else {
+            None
+        };
         let position = if article
             .parts
             .iter()
@@ -523,6 +546,7 @@ pub fn read_crp(
                 mesh.name.clone()
             },
             source: MeshKey::Crp(mesh.index),
+            native_knockable: knockable,
             model_group: None,
             transform: original,
             deleted: false,

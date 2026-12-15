@@ -486,7 +486,7 @@ pub(crate) fn project_geometry<'a>(
         let mesh_id = match object.source {
             MeshKey::Crp(article_index) => world_meshes.get(&article_index).copied(),
             MeshKey::Scn(tag) => library_meshes.get(&tag).copied(),
-            MeshKey::Retired => None,
+            MeshKey::Knockable(_) | MeshKey::Retired => None,
         };
         match mesh_id {
             // `model()` is the baked effective placement. Source vertices are
@@ -1213,7 +1213,9 @@ pub(crate) mod tests {
                     assert_eq!(mesh.tag, tag);
                     library_mesh_ids.insert(mesh.mesh_id);
                 }
-                MeshKey::Retired => unreachable!("Fixture has no retired objects"),
+                MeshKey::Knockable(_) | MeshKey::Retired => {
+                    unreachable!("Fixture has no retired objects")
+                }
             }
         }
         assert_eq!(library_mesh_ids.len(), 1);

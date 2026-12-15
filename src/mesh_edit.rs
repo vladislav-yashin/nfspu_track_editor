@@ -1840,7 +1840,7 @@ pub fn decode_placement(crp: &Crp, data: &[u8], object: &Object) -> Result<Place
             ),
         )
         .into()),
-        MeshKey::Retired => Err(MeshError::unsupported_target(
+        MeshKey::Knockable(_) | MeshKey::Retired => Err(MeshError::unsupported_target(
             object.id,
             None,
             "retired_object",

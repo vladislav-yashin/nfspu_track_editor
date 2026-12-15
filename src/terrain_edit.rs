@@ -1797,7 +1797,7 @@ fn classify_tile(
                 occurrences: Vec::new(),
             };
         }
-        MeshKey::Retired => {
+        MeshKey::Knockable(_) | MeshKey::Retired => {
             tile.code = Some("unsupported_target");
             tile.reason = Some("retired_object");
             tile.message = Some(format!(

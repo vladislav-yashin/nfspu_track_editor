@@ -4637,6 +4637,63 @@ impl EditorTools {
     }
 
     #[tool(
+        description = "List native stock knockable track props and existing authored placements. Read-only. Returned document_id and revision are needed by place_knockable_prop."
+    )]
+    fn list_knockable_props(&self) -> CallToolResult {
+        let active = self.document.lock().expect("editor state");
+        let context = Document::context(active.as_ref());
+        let Some(document) = active.as_ref() else {
+            return CallToolResult::structured(json!({
+                "document_id": context.document_id, "revision": context.revision, "assets": [], "placements": []
+            }));
+        };
+        let (assets, unavailable) = match document.knockable_prefab() {
+            Ok(_) => (
+                json!([{"asset_tag": crate::knockable::CONE, "fourcc":"CONE",
+                "name":crate::knockable::NAME, "behavior":"native_kSmackable"}]),
+                None,
+            ),
+            Err(error) => (json!([]), Some(error.to_string())),
+        };
+        let placements: Vec<_> = document
+            .objects()
+            .filter(|object| object.native_knockable.is_some())
+            .collect();
+        CallToolResult::structured(json!({
+            "document_id": context.document_id, "revision": context.revision,
+            "assets": assets, "placements": placements, "unavailable": unavailable,
+        }))
+    }
+
+    #[tool(
+        description = "Place a verified native knockable prop as a dynamic track object. Read asset_tag, document_id and revision from list_knockable_props. XYZ game metres, XYZ Euler degrees. Standard edit_object tools can move/remove it. Stage or export to publish; no fixed road collision is written."
+    )]
+    fn place_knockable_prop(
+        &self,
+        Parameters(request): Parameters<CreateObjectRequest>,
+    ) -> CallToolResult {
+        let mut active = self.document.lock().expect("editor state");
+        let result = (|| {
+            let document = active.as_mut().ok_or(EditConflict)?;
+            document.check_revision(&request.document_id, request.expected_revision)?;
+            document
+                .place_knockable(
+                    request.asset_tag,
+                    request.position,
+                    request.rotation_degrees,
+                )
+                .map(|result| json!(result))
+        })();
+        match result {
+            Ok(value) => {
+                self.ui.request_repaint();
+                CallToolResult::structured(value)
+            }
+            Err(error) => texture_error(error, "invalid_knockable_placement"),
+        }
+    }
+
+    #[tool(
         description = "Create a forward scene placement from a library asset tag using the document ID and revision from list_track_assets."
     )]
     fn create_object(
@@ -5371,6 +5428,75 @@ mod tests {
                 preference.is_some()
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires installed stock game; set TRACK_EDITOR_TEST_GAME_ROOT"]
+    fn native_cone_mcp_place_move_undo_stage_reopen() {
+        let path = PathBuf::from(std::env::var_os("TRACK_EDITOR_TEST_GAME_ROOT").unwrap());
+        let source = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let (_, document) = crate::sky::tests::circuit(source.path(), None);
+        document.use_stock_prefab_for_test(&path);
+        let shared = Arc::new(Mutex::new(Some(document)));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let call = connect(&endpoint);
+        let tool = |id, name, args| {
+            let response = call(id, "tools/call", json!({"name":name,"arguments":args}));
+            let result = &response["result"]["structuredContent"];
+            assert!(result.is_object(), "{response:#}");
+            result.clone()
+        };
+        let list = tool(2, "list_knockable_props", json!({}));
+        let doc = &list["document_id"];
+        assert_eq!(list["assets"][0]["fourcc"], "CONE");
+        let target = |revision| json!({"document_id":doc,"expected_revision":revision});
+        let mut place = target(0);
+        place["asset_tag"] = list["assets"][0]["asset_tag"].clone();
+        place["position"] = json!([10.0, 1.0, 20.0]);
+        place["rotation_degrees"] = json!([0.0, 15.0, 0.0]);
+        let placed = tool(3, "place_knockable_prop", place.clone());
+        assert_eq!(placed["revision"], 1, "{placed:#}");
+        assert_eq!(tool(4, "place_knockable_prop", place)["code"], "conflict");
+        let mut moved = target(1);
+        moved["object_id"] = placed["object"]["id"].clone();
+        moved["position"] = json!([11.0, 2.0, 21.0]);
+        assert_eq!(tool(5, "move_object", moved)["revision"], 2);
+        let mut delete = target(2);
+        delete["object_id"] = placed["object"]["id"].clone();
+        assert_eq!(tool(6, "delete_object", delete)["revision"], 3);
+        assert_eq!(
+            tool(7, "list_knockable_props", json!({}))["placements"],
+            json!([])
+        );
+        shared.lock().unwrap().as_mut().unwrap().undo();
+        let mut request = target(4);
+        request["staging_directory"] = json!(staging.path());
+        let staged = tool(8, "stage_track", request);
+        let path = std::path::Path::new(
+            staged["package"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{staged:#}")),
+        );
+        let mut reopened = crate::document::tests::reopen_circuit(path, "test_oval");
+        let prop = reopened
+            .objects()
+            .find(|object| object.native_knockable == Some(crate::knockable::CONE))
+            .unwrap();
+        assert_eq!(prop.transform.position, [11.0, 2.0, 21.0]);
+        let id = prop.id;
+        reopened.edit_object(id, ObjectEdit::Delete).unwrap();
+        let bytes = reopened.geometry_read_snapshot().unwrap().0;
+        let crp = nfs_formats::crp::Crp::parse(&bytes).unwrap();
+        let part = crp.articles(&bytes).unwrap().pop().unwrap();
+        let base = part.level(nfs_formats::crp::tags::BASE).unwrap();
+        assert_eq!(&crp.entry_data(&bytes, base).unwrap()[68..72], &[0; 4]);
+        assert!(
+            !part
+                .parts
+                .iter()
+                .any(|entry| entry.is_part(nfs_formats::crp::tags::TR))
+        );
     }
 
     #[test]

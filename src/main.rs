@@ -14,6 +14,7 @@ mod file_transaction;
 mod fsh_export;
 mod import;
 mod intro_camera;
+mod knockable;
 mod mcp;
 // Decoder/address layer for the `edit_mesh` tool registered in a later change.
 pub mod mesh_edit;

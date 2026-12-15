@@ -1,15 +1,15 @@
 ## 1. Runtime contract
 
-- [ ] 1.1 Identify native asset and placement metadata using installed stock files.
+- [x] 1.1 Identify native asset and placement metadata using installed stock files.
 - [ ] 1.2 Verify an authored native prop moves when struck in the original game.
 
 ## 2. Editor and MCP
 
-- [ ] 2.1 List and preview eligible assets and place, move and remove them with history.
-- [ ] 2.2 Provide revision-guarded MCP discovery and placement using the same editable objects.
-- [ ] 2.3 Preserve untouched native assets and stage their dynamic placements without adding static collision.
+- [x] 2.1 List and preview eligible assets and place, move and remove them with history.
+- [x] 2.2 Provide revision-guarded MCP discovery and placement using the same editable objects.
+- [x] 2.3 Preserve untouched native assets and stage their dynamic placements without adding static collision.
 
 ## 3. Verification
 
-- [ ] 3.1 Test history, tool contract and export/reopen.
+- [x] 3.1 Test history, tool contract and export/reopen.
 - [ ] 3.2 Build a staged release and stock-cone fixture.

@@ -1698,6 +1698,23 @@ MCP changes use the same undo history and export flow as the scene editor.
 No files are updated by the camera tools themselves.
 
 
+### Native knockable props
+
+In **Scene → Objects → Add knockable**, choose the verified stock traffic cone
+and enter game-space coordinates in metres (Y up). The stock shape and texture
+are read from the selected game installation; they are not shipped with the
+editor. Move, rotate, delete and undo using the normal object controls. Use
+**Stage track** or export a Track Loader package to write the change.
+
+MCP: call `list_knockable_props`, then `place_knockable_prop` with
+`document_id`, `expected_revision`, `asset_tag`, `position` and
+`rotation_degrees`. The placement's object ID also works with `move_object`,
+`rotate_object` and `delete_object`. This authoring tool only supports the
+verified stock `CONE` template so far; it does not turn arbitrary imported
+meshes into knockable props. Remove or hide any overlapping static model
+separately. The game has 125 shared knockable slots, including mission props;
+cones added near the limit may compete with other stock dynamic props.
+
 ## Verify a scene in OpenUnleashed
 
 Use a separate copy of the game data and a replay for the edited track that activates the edited camera. Point OpenUnleashed at that copy and isolate its saves. Keep the game data, replay, and rendered frames outside version control.

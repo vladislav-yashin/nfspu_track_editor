@@ -409,6 +409,7 @@ pub struct Document {
     gameplay: Arc<gameplay::GameplayEdits>,
     sky: crate::sky::Selection,
     intro_cameras: Arc<BTreeMap<usize, Vec<u8>>>,
+    knockable: std::sync::OnceLock<std::result::Result<Arc<crate::knockable::Prefab>, String>>,
     saved_cameras: Option<Saved<Vec<Position>>>,
     saved_scene: Option<Saved<Vec<Option<ObjectTransform>>>>,
     saved_geometry: Option<Saved<BTreeMap<usize, Option<ObjectTransform>>>>,
@@ -605,6 +606,7 @@ impl Document {
             gameplay: Arc::default(),
             sky: Default::default(),
             intro_cameras: Default::default(),
+            knockable: Default::default(),
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
@@ -680,6 +682,7 @@ impl Document {
             gameplay: Arc::clone(&self.gameplay),
             sky: self.sky.clone(),
             intro_cameras: self.intro_cameras.clone(),
+            knockable: self.knockable.clone(),
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
@@ -827,7 +830,7 @@ impl Document {
                 .iter()
                 .filter_map(|object| match object.source {
                     MeshKey::Scn(tag) => Some(tag),
-                    MeshKey::Crp(_) | MeshKey::Retired => None,
+                    MeshKey::Crp(_) | MeshKey::Knockable(_) | MeshKey::Retired => None,
                 }),
         );
         (0..count)
@@ -1559,7 +1562,7 @@ impl Document {
                 .iter()
                 .filter_map(|object| match object.source {
                     MeshKey::Scn(tag) => Some(tag),
-                    MeshKey::Crp(_) | MeshKey::Retired => None,
+                    MeshKey::Crp(_) | MeshKey::Knockable(_) | MeshKey::Retired => None,
                 }),
         );
         let tag =
@@ -2189,6 +2192,122 @@ impl Document {
             .unwrap_or(5)
     }
 
+    #[cfg(test)]
+    pub(crate) fn use_stock_prefab_for_test(&self, game_root: &Path) {
+        assert!(
+            self.knockable
+                .set(Ok(Arc::new(
+                    crate::knockable::Prefab::load(game_root).unwrap()
+                )))
+                .is_ok()
+        );
+    }
+
+    pub(crate) fn knockable_prefab(&self) -> Result<&crate::knockable::Prefab> {
+        self.knockable
+            .get_or_init(|| {
+                crate::knockable::Prefab::load(&self.installation)
+                    .map(Arc::new)
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .as_ref()
+            .map(Arc::as_ref)
+            .map_err(|error| anyhow::anyhow!("{error}"))
+    }
+
+    pub(crate) fn place_knockable(
+        &mut self,
+        tag: u32,
+        position: Position,
+        rotation: Position,
+    ) -> Result<ObjectEditResult<'_>> {
+        ensure!(
+            tag == crate::knockable::CONE,
+            "Unknown native knockable prop"
+        );
+        ensure!(
+            self.can_stage_track() || self.can_export_track_loader_package(),
+            "Native props require a stageable track"
+        );
+        ensure!(
+            self.objects()
+                .filter(|object| object.native_knockable.is_some())
+                .count()
+                < 125,
+            "The native knockable prop pool has 125 slots per race"
+        );
+        self.knockable_texture_choice()?;
+        let transform = placement_transform(position, rotation)?;
+        let id = self.objects.len();
+        let mut object = Object::scene_placement(
+            id,
+            crate::knockable::NAME.to_owned(),
+            crate::knockable::NAME.to_owned(),
+            tag,
+            transform,
+        );
+        object.source = MeshKey::Knockable(tag);
+        object.native_knockable = Some(tag);
+        self.objects.push(object);
+        self.commit(Edit::Object {
+            id,
+            before: None,
+            after: Some(ObjectTransform::new(transform)),
+        });
+        self.selected_object_id = Some(id);
+        Ok(ObjectEditResult {
+            revision: self.revision,
+            object: self.object(id),
+            changed: true,
+        })
+    }
+
+    fn has_knockables(&self) -> bool {
+        self.objects()
+            .any(|object| matches!(object.source, MeshKey::Knockable(_)))
+    }
+
+    fn native_geometry_edited(&self) -> bool {
+        self.geometry_objects()
+            .any(|object| object.native_knockable.is_some() && object.changed())
+    }
+
+    fn knockable_texture_choice(&self) -> Result<([u8; 4], bool)> {
+        let archive = self
+            .textures
+            .as_ref()
+            .context("No track texture archive is loaded")?;
+        let mut reserved: BTreeSet<_> = self
+            .imports
+            .iter()
+            .flat_map(|asset| asset.textures.keys().copied())
+            .collect();
+        for &index in self
+            .replacements
+            .keys()
+            .filter(|&&index| index < archive.source_count())
+        {
+            if let Ok(name) = <[u8; 4]>::try_from(archive.state(index, None).name.as_bytes()) {
+                reserved.insert(name);
+            }
+        }
+        self.knockable_prefab()?
+            .texture_choice(archive.source(), &reserved)
+    }
+    fn append_knockables(&self, geometry: Vec<u8>) -> Result<Vec<u8>> {
+        if !self.has_knockables() {
+            return Ok(geometry);
+        }
+        crate::crp_export::append_knockables(
+            &geometry,
+            self.knockable_prefab()?,
+            self.knockable_texture_choice()?.0,
+            self.objects()
+                .filter(|object| matches!(object.source, MeshKey::Knockable(_)))
+                .map(|object| object.transform),
+        )
+    }
+
     pub fn create_object(
         &mut self,
         asset_tag: u32,
@@ -2780,6 +2899,7 @@ impl Document {
             || self.gameplay.changed()
             || self.sky.changed()
             || !self.intro_cameras.is_empty()
+            || self.has_knockables()
     }
 
     /// Compares the state that the batch edit allowlist can change. Revision,
@@ -3031,6 +3151,7 @@ impl Document {
         } else {
             (crp, Default::default())
         };
+        let crp = self.append_knockables(crp)?;
         let fsh = self.texture_bytes(distributable)?;
         self.validate_import_textures(&fsh)?;
         let native_path = |current: &Path, suffix| {
@@ -3289,13 +3410,14 @@ impl Document {
             || imports_changed
             || self.geometry_objects_changed()
             || !self.intro_cameras.is_empty()
+            || self.has_knockables()
         {
             add_edit(
                 self.files.geometry.as_path(),
-                self.gameplay_geometry_bytes()?,
+                self.append_knockables(self.gameplay_geometry_bytes()?)?,
             )?;
         }
-        if imports_changed || self.textures_changed() {
+        if imports_changed || self.textures_changed() || self.has_knockables() {
             let fsh = self.texture_bytes(true)?;
             self.validate_import_textures(&fsh)?;
             add_edit(self.files.fsh.as_path(), fsh)?;
@@ -3336,12 +3458,16 @@ impl Document {
                     .with_context(|| format!("Cannot copy package file {name}"))?;
             }
         }
-        if !self.intro_cameras.is_empty()
+        if (!self.intro_cameras.is_empty()
+            || self.has_knockables()
+            || self.native_geometry_edited())
             && !self.gameplay.changed()
             && !imports_changed
-            && !self.geometry_objects_changed()
+            && !self
+                .geometry_objects()
+                .any(|object| object.changed() && object.native_knockable.is_none())
             && !self.mesh_assets_changed()
-            && self.geometry_without_intro()? == self.track_geometry
+            && self.circuit_road.is_none()
             && let Some(relative) =
                 package.resource(&crate::import::package_track_path(&self.files.id, ".crp"))
         {
@@ -3506,7 +3632,20 @@ impl Document {
                 .iter()
                 .map(|(name, pixels)| (name, pixels.as_ref()))
         });
-        let fsh = crate::fsh_export::append_entries(catalog.source(), textures)?;
+        let donor = self
+            .has_knockables()
+            .then(|| self.knockable_prefab())
+            .transpose()?;
+        let donor_texture = donor.map(|_| self.knockable_texture_choice()).transpose()?;
+        let fsh = crate::fsh_export::append_entries(
+            catalog.source(),
+            textures.chain(
+                donor_texture
+                    .as_ref()
+                    .and_then(|(key, append)| append.then_some(key))
+                    .zip(donor.map(|donor| &donor.pixels)),
+            ),
+        )?;
         // The common case already owns the complete archive. Do not copy all
         // imported mip chains again just to apply an empty replacement map.
         let replacements = self.current_replacements();
@@ -3616,6 +3755,13 @@ impl Document {
 
     pub fn save_changes(&mut self) -> SaveReport {
         let mut report = SaveReport::default();
+        if self.has_knockables() || self.native_geometry_edited() {
+            report.failed.push(
+                "Pending native prop placements require Stage track or an enhanced package export"
+                    .to_owned(),
+            );
+            return report;
+        }
         if !self.intro_cameras.is_empty() {
             report.failed.push(
                 "Pending intro camera edits require Stage track or an enhanced package export"

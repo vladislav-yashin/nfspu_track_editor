@@ -395,6 +395,7 @@ impl ObjectDraft {
 }
 
 struct CreateObjectDraft {
+    knockable: bool,
     filter: String,
     selected: Option<u32>,
     position: [String; 3],
@@ -417,6 +418,7 @@ impl RenderTrack {
         candidate: Option<&Asset>,
         road: Option<&crate::document::circuit_update::CircuitRoad>,
         private_assets: &[Arc<PrivateMeshAsset>],
+        knockable: Option<&crate::knockable::Prefab>,
     ) -> Result<Preview> {
         let mut materials = self.materials.clone();
         if let Some(road) = road {
@@ -480,6 +482,19 @@ impl RenderTrack {
         if candidate.is_none() {
             articles.extend(private_assets.iter().map(|asset| asset.article()));
         }
+        let knockable = if let Some(prefab) = knockable {
+            let slot = u16::try_from(materials.len())?;
+            let image = self.textures.len() + textures.len();
+            textures.push(prefab.image());
+            materials.push(SurfaceMaterial::Textured(SurfaceTexture {
+                image,
+                address: [1, 1],
+                alpha_mode: crate::object_import::AlphaMode::Opaque,
+            }));
+            Some(prefab.preview(slot))
+        } else {
+            None
+        };
         let get_texture = |index| {
             self.textures
                 .get(index)
@@ -510,7 +525,8 @@ impl RenderTrack {
                         articles
                             .iter()
                             .map(|article| (MeshKey::Scn(article.tag), article, true)),
-                    ),
+                    )
+                    .chain(knockable.iter().map(|article| (MeshKey::Knockable(article.tag), article, false))),
                 &materials,
                 get_texture,
             )
@@ -528,6 +544,7 @@ struct PreparedTrack {
 impl CreateObjectDraft {
     fn new(transform: Transform) -> Self {
         Self {
+            knockable: false,
             filter: String::new(),
             selected: None,
             position: transform.position.map(|axis| axis.to_string()),
@@ -735,7 +752,14 @@ impl Editor {
     ) -> Result<serde_json::Value> {
         let gl = gl.context("OpenGL is required for the track viewport")?;
         ensure_open_not_cancelled(cancelled)?;
-        let preview = Arc::new(prepared.render_track.preview(gl, &[], None, None, &[])?);
+        let preview = Arc::new(prepared.render_track.preview(
+            gl,
+            &[],
+            None,
+            None,
+            &[],
+            prepared.document.knockable_prefab().ok(),
+        )?);
         self.commit_prepared_preview(prepared, preview, Some(gl), target, cancelled, locked)
     }
 
@@ -1753,6 +1777,7 @@ impl Editor {
 
     fn object_list(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
         let mut create = false;
+        let mut create_knockable = false;
         ui.horizontal(|ui| {
             let response = ui.add_enabled(
                 document.can_create_objects(),
@@ -1764,6 +1789,13 @@ impl Editor {
                 response
             };
             create = response.clicked();
+            let donor = document.knockable_prefab();
+            let response = ui.add_enabled(donor.is_ok(), egui::Button::new("Add knockable"));
+            create_knockable = if let Err(error) = donor {
+                response.on_hover_text(error.to_string()).clicked()
+            } else {
+                response.clicked()
+            };
             if ui
                 .add_enabled(
                     document.can_import_objects(),
@@ -1774,12 +1806,17 @@ impl Editor {
                 self.glb_import.request_open();
             }
         });
-        if create {
+        if create || create_knockable {
             let transform = document.selected_object().map_or_else(
                 || Transform::new(self.view.target(70.0)),
                 |object| object.transform,
             );
-            self.create_object_draft = Some(CreateObjectDraft::new(transform));
+            let mut draft = CreateObjectDraft::new(transform);
+            draft.knockable = create_knockable;
+            if create_knockable {
+                draft.selected = Some(crate::knockable::CONE);
+            }
+            self.create_object_draft = Some(draft);
         }
         let filter_changed = ui
             .add(
@@ -2582,7 +2619,14 @@ impl Editor {
                 return;
             }
             let private_assets: Vec<_> = document.mesh_assets().cloned().collect();
-            match track.preview(gl, document.imports(), None, road, &private_assets) {
+            match track.preview(
+                gl,
+                document.imports(),
+                None,
+                road,
+                &private_assets,
+                document.knockable_prefab().ok(),
+            ) {
                 Ok(preview) => {
                     if let Some(previous) = self.preview.replace(Arc::new(preview)) {
                         previous.destroy(gl);
@@ -2606,6 +2650,17 @@ impl Editor {
         let (assets, unavailable) = {
             let guard = self.document.lock().expect("editor state");
             match guard.as_ref() {
+                Some(document) if draft.knockable => match document.knockable_prefab() {
+                    Ok(_) => (
+                        vec![crate::objects::LibraryAsset {
+                            tag: crate::knockable::CONE,
+                            name: crate::knockable::NAME.to_owned(),
+                            fourcc: "CONE".to_owned(),
+                        }],
+                        None,
+                    ),
+                    Err(error) => (Vec::new(), Some(error.to_string())),
+                },
                 Some(document) => (
                     document.assets().to_vec(),
                     document
@@ -2633,7 +2688,11 @@ impl Editor {
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::new("create-object")).show(ctx, |ui| {
             ui.set_width(520.0);
-            ui.heading("Add object");
+            ui.heading(if draft.knockable {
+                "Add native knockable prop"
+            } else {
+                "Add object"
+            });
             ui.label(
                 RichText::new("Choose a track library asset and set its initial transform.")
                     .color(palette.muted),
@@ -2699,18 +2758,23 @@ impl Editor {
                         ui.allocate_painter(egui::vec2(160.0, 180.0), egui::Sense::hover());
                     painter.rect_filled(response.rect, 4.0, palette.recessed);
                     if let Some(tag) = preview_selected {
+                        let key = if draft.knockable {
+                            MeshKey::Knockable(tag)
+                        } else {
+                            MeshKey::Scn(tag)
+                        };
                         let spin = (ui.input(|input| input.time) as f32 * 0.65) % TAU;
                         let rotation = Mat3::from_rotation_y(spin);
                         if let Some(preview) = &preview
                             && let Some((view_projection, model)) =
-                                preview.frame(MeshKey::Scn(tag), response.rect, rotation)
+                                preview.frame(key, response.rect, rotation)
                         {
                             ui.ctx().request_repaint();
                             preview.paint(
                                 &painter,
                                 response.rect,
                                 view_projection,
-                                vec![DrawInstance::unselected(MeshKey::Scn(tag), model)],
+                                vec![DrawInstance::unselected(key, model)],
                                 palette.accent,
                             );
                         } else {
@@ -2773,10 +2837,12 @@ impl Editor {
                 let shared = self.document.clone();
                 let mut guard = shared.lock().expect("editor state");
                 let document = guard.as_mut().context("Open a track first")?;
-                let id = document
-                    .create_object(tag, position, rotation)?
-                    .object
-                    .map(|object| object.id);
+                let result = if draft.knockable {
+                    document.place_knockable(tag, position, rotation)?
+                } else {
+                    document.create_object(tag, position, rotation)?
+                };
+                let id = result.object.map(|object| object.id);
                 self.select_object(document, id);
                 Ok::<_, anyhow::Error>(())
             })();
@@ -3311,6 +3377,7 @@ fn object_source(source: MeshKey) -> &'static str {
     match source {
         MeshKey::Scn(_) => "SCN",
         MeshKey::Crp(_) => "CRP",
+        MeshKey::Knockable(_) => "Native knockable",
         MeshKey::Retired => "",
     }
 }
