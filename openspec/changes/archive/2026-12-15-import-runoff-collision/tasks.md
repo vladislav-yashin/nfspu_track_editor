@@ -9,4 +9,4 @@
 - [x] 2.1 Test openings, trigger exclusion, elevations, misalignment, surface type and contact direction.
 - [x] 2.2 Verify an isolated HTTP export and compare route, visual data and per-quadrant position counts.
 - [x] 2.3 Run formatting, tests, release build and strict change validation.
-- [ ] 2.4 Confirm actual vehicle behavior in-game after a separate installation and drive.
+- [x] 2.4 Confirm actual vehicle behavior in-game after a separate installation and drive (driver confirmation, 2026-12-15; see design).
