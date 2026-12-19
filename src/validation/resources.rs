@@ -139,6 +139,27 @@ pub(super) fn check_resources(builder: &mut Builder, root: &Path, id: &str, scop
     }
 }
 
+/// Run the distributable checks directly on a manifest-mapped member.
+/// The caller checks completeness, including both lines and the optional sky group.
+pub(crate) fn check_loader_resource(
+    native: &Path,
+    name: &str,
+    bytes: &[u8],
+) -> super::ValidationReport {
+    let mut builder = Builder::default();
+    let path = Path::new(name);
+    match native.extension().and_then(|ext| ext.to_str()) {
+        Some("crp") => check_crp(&mut builder, path, bytes),
+        Some("fsh") if native.parent() == Some(Path::new("GameData/Track")) => {
+            check_fsh_enhanced(&mut builder, path, bytes)
+        }
+        Some("edg") => check_edg(&mut builder, path, bytes),
+        Some("scn") => check_scn(&mut builder, path, bytes),
+        _ => {}
+    }
+    builder.finish()
+}
+
 fn check_crp(builder: &mut Builder, path: &Path, bytes: &[u8]) {
     let resource = path.display().to_string();
     let bytes = match maybe_decompress(bytes) {

@@ -2499,12 +2499,14 @@ dependencies = [
  "png",
  "rfd",
  "rmcp",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

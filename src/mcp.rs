@@ -21,6 +21,7 @@ use crate::{
     },
     object_import::{Bindings, MAX_GLB_BYTES, Prepared},
     objects::ScaleError,
+    staged_tracks,
     surface_material::{
         MAX_SURFACE_PRIMITIVES, MAX_UV_EDITS, SurfaceEditDocument, SurfaceError, SurfaceTarget,
         UvEdit,
@@ -830,6 +831,7 @@ fn ui_error(error: anyhow::Error, fallback_code: &'static str) -> CallToolResult
 
 #[derive(Clone)]
 struct EditorTools {
+    track_staging: Option<staged_tracks::Config>,
     document: SharedDocument,
     pending_ui: PendingUi,
     pending_history: PendingHistory,
@@ -1623,6 +1625,15 @@ struct AssignSurfacesRequest {
     sections: Vec<SurfaceAssignment>,
     #[serde(default)]
     primitives: Vec<PrimitiveSurfaceAssignment>,
+}
+
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct SetEnvironmentRequest {
+    document_id: String,
+    expected_revision: u64,
+    patch: crate::environment::Patch,
 }
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
@@ -3006,6 +3017,34 @@ fn inspection(document: &Document, prepared: &Prepared, bindings: &Bindings) -> 
 }
 
 impl EditorTools {
+    async fn staged_operation<T: Send + 'static>(
+        &self,
+        request: T,
+        operation: fn(Option<&staged_tracks::Config>, Option<&std::path::Path>, T) -> Result<Value>,
+        fallback: &'static str,
+    ) -> CallToolResult {
+        let config = self.track_staging.clone();
+        let installation = self
+            .document
+            .lock()
+            .expect("editor state")
+            .as_ref()
+            .map(|doc| doc.installation().to_owned());
+        let result = tokio::task::spawn_blocking(move || {
+            operation(config.as_ref(), installation.as_deref(), request)
+        })
+        .await
+        .context("Staging operation stopped")
+        .and_then(|result| result);
+        match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => CallToolResult::structured_error(json!({
+                "code": error.downcast_ref::<staged_tracks::Code>().map_or(fallback, |code| code.0),
+                "message": format!("{error:#}"),
+            })),
+        }
+    }
+
     /// Returns the projection for `document_id` at `revision`, reusing the
     /// single cached slot while it still matches. The caller holds the editor
     /// lock, so no edit can change the revision before the cache is updated.
@@ -3327,6 +3366,28 @@ fn object_transform_error(error: anyhow::Error, fallback: &'static str) -> CallT
 
 #[tool_router]
 impl EditorTools {
+    #[tool(
+        description = "Validate an editor ZIP against a target Track Loader profile and stage it in the locally configured isolated root. Save the returned receipt for uninstall_track. No game or document changes."
+    )]
+    async fn install_track(
+        &self,
+        Parameters(request): Parameters<staged_tracks::Install>,
+    ) -> CallToolResult {
+        self.staged_operation(request, staged_tracks::install, "cannot_install_track")
+            .await
+    }
+
+    #[tool(
+        description = "Remove an intact staged copy using its exact track ID and install_track receipt. Refuses any changed inventory. Staging only."
+    )]
+    async fn uninstall_track(
+        &self,
+        Parameters(request): Parameters<staged_tracks::Uninstall>,
+    ) -> CallToolResult {
+        self.staged_operation(request, staged_tracks::uninstall, "cannot_uninstall_track")
+            .await
+    }
+
     #[tool(
         description = "Build a playable circuit from an ordered XYZ centerline. Use an installed track for road textures and stage the result outside the source installation."
     )]
@@ -3885,11 +3946,43 @@ impl EditorTools {
     }
 
     #[tool(
-        description = "Read the active track document, revision, and selected camera in game coordinates."
+        description = "Patch existing Sky v9 sun offsets, sky colours and weather keys as one edit. Use selectors and bounds from get_editor_context.environment. Stage or export to publish."
+    )]
+    fn set_environment(
+        &self,
+        Parameters(request): Parameters<SetEnvironmentRequest>,
+    ) -> CallToolResult {
+        let mut active = self.document.lock().expect("editor state");
+        let result: Result<_> = (|| {
+            let document = active
+                .as_mut()
+                .ok_or_else(|| GameplayError::new("no_document", "Open a track first"))?;
+            document.check_revision(&request.document_id, request.expected_revision)?;
+            let changed = document.set_environment(request.patch)?;
+            if changed {
+                self.ui.request_repaint();
+            }
+            Ok(
+                json!({"document_id": request.document_id, "revision": document.revision(),
+                "changed": changed, "environment": document.environment_context()}),
+            )
+        })();
+        match result {
+            Ok(payload) => CallToolResult::structured(payload),
+            Err(error) => gameplay_error(error, "invalid_environment_edit"),
+        }
+    }
+
+    #[tool(
+        description = "Read the active track document, revision, selected camera and environment controls, selectors and values."
     )]
     fn get_editor_context(&self) -> CallToolResult {
         let document = self.document.lock().expect("editor state");
-        CallToolResult::structured(json!(Document::context(document.as_ref())))
+        let mut context = json!(Document::context(document.as_ref()));
+        if let Some(document) = document.as_ref() {
+            context["environment"] = document.environment_context();
+        }
+        CallToolResult::structured(context)
     }
 
     #[tool(
@@ -5117,6 +5210,20 @@ pub struct Endpoint {
 
 impl Endpoint {
     pub fn start(document: SharedDocument, ui: egui::Context, port: Option<u16>) -> Result<Self> {
+        Self::start_configured(
+            document,
+            ui,
+            port,
+            crate::settings::Settings::load().track_staging,
+        )
+    }
+
+    fn start_configured(
+        document: SharedDocument,
+        ui: egui::Context,
+        port: Option<u16>,
+        track_staging: Option<staged_tracks::Config>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.unwrap_or(0))).with_context(
             || match port {
                 Some(port) => format!("Cannot bind MCP to loopback port {port}"),
@@ -5149,6 +5256,7 @@ impl Endpoint {
         let service = StreamableHttpService::new(
             move || {
                 Ok(EditorTools {
+                    track_staging: track_staging.clone(),
                     document: document.clone(),
                     pending_ui: requests.clone(),
                     pending_history: history.clone(),
@@ -5269,6 +5377,112 @@ mod tests {
         net::TcpStream,
         time::Duration,
     };
+
+    #[test]
+    fn staged_tracks_restart_over_http() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        use std::{fs, path::Path};
+
+        fn hashes(dir: &Path) -> Result<BTreeMap<PathBuf, Vec<u8>>> {
+            let mut files = BTreeMap::new();
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    files.extend(hashes(&path)?);
+                } else {
+                    files.insert(
+                        path.canonicalize()?,
+                        Sha256::digest(fs::read(path)?).to_vec(),
+                    );
+                }
+            }
+            Ok(files)
+        }
+
+        let game = tempfile::tempdir()?;
+        let inbox = tempfile::tempdir()?;
+        let root = tempfile::tempdir()?;
+        let config = staged_tracks::Config {
+            root: root.path().canonicalize()?,
+            inbox: inbox.path().to_owned(),
+        };
+        let doc = staged_tracks::tests::export_document(game.path());
+        let archive = doc
+            .export_enhanced_package(
+                inbox.path(),
+                &crate::enhanced_export::Metadata::for_id("coastal"),
+            )?
+            .archive;
+        let original = hashes(game.path())?;
+        let incoming = hashes(inbox.path())?;
+        let sha256: String = incoming[&archive]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let shared = Arc::new(Mutex::new(Some(doc)));
+        let start = || {
+            Endpoint::start_configured(
+                shared.clone(),
+                Default::default(),
+                None,
+                Some(config.clone()),
+            )
+        };
+        let (receipt, before) = {
+            let endpoint = start()?;
+            let call = connect(&endpoint);
+            let tool = |id, name, arguments| {
+                call(
+                    id,
+                    "tools/call",
+                    json!({"name":name, "arguments":arguments}),
+                )["result"]["structuredContent"]
+                    .clone()
+            };
+            let before = tool(2, "get_editor_context", json!({}));
+            let mut args = json!({"filename":archive.file_name().unwrap().to_str(),"sha256":"0".repeat(64),"profile":"hd"});
+            assert_eq!(
+                tool(3, "install_track", args.clone())["code"],
+                "digest_mismatch"
+            );
+            args["sha256"] = json!(sha256);
+            let installed = tool(4, "install_track", args);
+            assert_eq!(installed["code"], "installed", "{installed}");
+            assert_eq!(installed["package_path"], "CustomTracks/coastal/");
+            assert_eq!(installed["profile"], "hd");
+            assert_eq!(installed["compatibility"]["schema"], 1);
+            assert!(installed["prerequisites"].is_array() && installed["warnings"].is_array());
+            assert_eq!(before, tool(5, "get_editor_context", json!({})));
+            (installed["receipt"].clone(), before)
+        };
+        let endpoint = start()?;
+        let packages = crate::track_loader::InstalledPackage::discover(&config.root);
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].manifest.id, "coastal");
+        for (path, data) in crate::enhanced_export::tests::unzip(&fs::read(&archive)?) {
+            assert_eq!(fs::read(config.root.join(path))?, data);
+        }
+        let call = connect(&endpoint);
+        let result = call(
+            2,
+            "tools/call",
+            json!({"name":"uninstall_track","arguments":{"track_id":"coastal","receipt":receipt}}),
+        );
+        assert_eq!(
+            result["result"]["structuredContent"]["code"], "uninstalled",
+            "{result}"
+        );
+        assert!(crate::track_loader::InstalledPackage::discover(&config.root).is_empty());
+        let after = call(
+            3,
+            "tools/call",
+            json!({"name":"get_editor_context","arguments":{}}),
+        );
+        assert_eq!(before, after["result"]["structuredContent"]);
+        assert_eq!(original, hashes(game.path())?);
+        assert_eq!(incoming, hashes(inbox.path())?);
+        Ok(())
+    }
 
     #[test]
     fn enhanced_export_track_type_through_mcp() {
@@ -6997,6 +7211,7 @@ mod tests {
     #[test]
     fn context_without_a_document_reports_missing_fields() {
         let tools = EditorTools {
+            track_staging: None,
             document: Default::default(),
             pending_ui: Default::default(),
             pending_history: Default::default(),
@@ -8737,6 +8952,8 @@ mod tests {
                 }),
             ),
             ("save_changes", json!({})),
+            ("install_track", json!({})),
+            ("uninstall_track", json!({})),
             (
                 "export_enhanced_package",
                 json!({"staging_directory": staging.path(), "name": "Rejected"}),
@@ -9192,6 +9409,7 @@ mod tests {
         assert_eq!(resumed["structuredContent"]["offset"], 2);
 
         let tools = EditorTools {
+            track_staging: None,
             document: Default::default(),
             pending_ui: Default::default(),
             pending_history: Default::default(),
@@ -9273,6 +9491,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let shared = Arc::new(Mutex::new(Some(geometry_document(root.path()))));
         let tools = EditorTools {
+            track_staging: None,
             document: shared.clone(),
             pending_ui: Default::default(),
             pending_history: Default::default(),
@@ -10635,6 +10854,109 @@ mod tests {
             "{result:#?}"
         );
         assert!(pending.lock().expect("editor state").is_none());
+    }
+
+    #[test]
+    fn environment_edits_over_http_are_atomic_and_revision_checked() {
+        use std::fs;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("GameData/Track/Sky");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Coastal.bin"), crate::environment::fixture()).unwrap();
+        fs::write(dir.join("coastal.fsh"), b"textures").unwrap();
+        fs::write(dir.join("coastal.txt"), b"config").unwrap();
+        let shared = Arc::new(Mutex::new(Some(geometry_document(root.path()))));
+        let endpoint = Arc::new(Endpoint::start(shared.clone(), Default::default(), None).unwrap());
+        let pump = run_history_requests(endpoint.clone(), shared.clone(), 2);
+        let call = connect(&endpoint);
+        let tool = |id, name, arguments| {
+            call(id,"tools/call",json!({"name":name,"arguments":arguments}))["result"]["structuredContent"].clone()
+        };
+        let initial = tool(2, "get_editor_context", json!({}));
+        let env = &initial["environment"];
+        assert_eq!(env["supported"], true, "{env}");
+        assert_eq!(env["colours"][0]["record"], 2);
+        assert_eq!(env["weather"][1]["slice"], 100);
+        assert_eq!(env["weather"][0]["scene_fog"]["rgb"], json!([192, 64, 80]));
+        let target =
+            |revision| json!({"document_id": initial["document_id"],"expected_revision":revision});
+        let edit = |id, revision, patch| {
+            let mut args = target(revision);
+            args["patch"] = patch;
+            tool(id, "set_environment", args)
+        };
+        let patch = json!({"sun_offset":[10,20],
+            "colours":[{"record":2,"view":"main","top":[0,128,254]}],
+            "weather":[{"key":0,"scene_fog":{"strength":0.4},"rain":0.7}]});
+        let result = edit(3, 0, patch.clone());
+        assert_eq!(result["revision"], 1, "{result}");
+        let updated = &result["environment"];
+        assert_eq!(updated["sun_offset"], json!([10.0, 20.0]));
+        assert_eq!(updated["colours"][0]["top"], json!([0.0, 128.0, 254.0]));
+        assert_eq!(
+            updated["weather"][0]["sky_fog"],
+            env["weather"][0]["sky_fog"]
+        );
+        assert_eq!(updated["weather"][0]["snow"], env["weather"][0]["snow"]);
+        assert_eq!(updated["weather"][1], env["weather"][1]);
+        assert_eq!(edit(4, 0, patch.clone())["code"], "conflict");
+        assert_eq!(edit(5, 1, patch)["changed"], false);
+        for (i, invalid) in [
+            json!({}),
+            json!({"sun_offset":[1501,0]}),
+            json!({"colours":[{"record":1,"view":"main","top":[1,2,3]}]}),
+            json!({"colours":[{"record":2,"view":"mirror","top":[255,2,3]}]}),
+            json!({"sun_offset":[0,0],"weather":[{"key":2,"snow":0.1}]}),
+            json!({"weather":[{"key":0,"rain":-1}]}),
+            json!({"weather":[{"key":0,"sky_fog":{}}]}),
+            json!({"weather":[{"key":0,"snow":0},{"key":"all","snow":1}]}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                edit(6 + i as u32, 1, invalid)["code"],
+                "invalid_environment_edit"
+            );
+        }
+        assert!(
+            serde_json::from_value::<crate::environment::Patch>(
+                json!({"weather":[{"key":0,"wind":1}]})
+            )
+            .is_err()
+        );
+        {
+            let mut active = shared.lock().unwrap();
+            let doc = active.as_mut().unwrap();
+            assert!(doc.has_unsaved_changes());
+            assert_eq!(doc.history_lengths(), (1, 0));
+            assert!(!doc.save_changes().failed.is_empty());
+            assert_eq!(doc.environment_context(), *updated);
+        }
+        assert_eq!(tool(16, "undo", target(1))["revision"], 2);
+        assert_eq!(edit(17, 2, json!({"sun_offset":[0,0]}))["changed"], false);
+        assert_eq!(
+            tool(18, "get_editor_context", json!({}))["environment"],
+            *env
+        );
+        assert!(
+            !shared
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .has_unsaved_changes()
+        );
+        assert_eq!(tool(19, "redo", target(2))["revision"], 3);
+        assert_eq!(
+            tool(20, "get_editor_context", json!({}))["environment"],
+            *updated
+        );
+        assert_eq!(
+            fs::read(dir.join("Coastal.bin")).unwrap(),
+            crate::environment::fixture()
+        );
+        pump.join().unwrap();
     }
 
     #[test]

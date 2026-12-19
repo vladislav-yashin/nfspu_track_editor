@@ -732,6 +732,12 @@ The editor SHALL include BLEND in the material descriptions and split summary of
 - **WHEN** the client opens a discovered package with no cameras from a clean session
 - **THEN** the editor uses manifest filenames, replaces the viewport, resets selection and history, returns a fresh UUID and revision, and rejects edits addressed to the previous UUID
 
+#### Scenario: Switch with an untouched selection
+
+- **WHEN** the current document is clean and the selected item's inspector fields are unchanged
+- **THEN** opening another track clears selection and displays the new camera and object counts
+- **AND** unapplied field edits still block switching
+
 #### Scenario: Refuse replacement
 
 - **WHEN** the catalogue or document changed, an edit or dialog is pending, the document is dirty or the ID is unknown
@@ -775,3 +781,84 @@ The editor SHALL prepare a self-contained high-resolution local model through a 
 
 - **WHEN** the document is stale or lacks a valid marker, route shapes are mixed, a bend folds, or dependent edits cannot be preserved
 - **THEN** the tool reports the conflict or failing dependency and leaves the document, history and packages intact
+
+### Requirement: Patch existing environment records through MCP
+
+`set_environment` SHALL accept a nonempty named patch with document ID and expected revision. The editor context SHALL identify verified controls, selectors, bounds, units and current values or explain why editing is unavailable. A verified fixture SHALL support sun lighting direction through sun offsets, sky colour endpoints, scene and sky fog, rain and snow.
+
+#### Scenario: Edit several controls
+
+- **WHEN** a current request changes sun offset, a sky colour, scene fog and rain at an existing weather key
+- **THEN** the response reports resulting values and revision, the change forms one undoable edit and untouched keys, sky fog and snow remain unchanged
+
+#### Scenario: Change the full weather curve
+
+- **WHEN** a client applies snow to all existing weather keys
+- **THEN** every selected key changes without inserting keys or altering key positions
+
+#### Scenario: Reject an unsafe edit
+
+- **WHEN** the revision is stale, the sky group is incomplete, a field or layout is unsupported, selectors overlap or one value is out of range
+- **THEN** the response identifies the problem and leaves all resource bytes, history and revision unchanged
+
+### Requirement: Preserve environment changes through staging and export
+
+The editor SHALL stage edited sky bytes with their complete sky group, propagate them into eligible Track Loader exports under the expected resource names, preserve all unrelated data and leave the source installation unchanged.
+
+#### Scenario: Round-trip a patch
+
+- **WHEN** a patched document is staged and an eligible package is exported and reopened
+- **THEN** decoded values match the patch, untouched binary spans and companion files are byte-identical and no environment texture archive changed
+
+#### Scenario: Undo and redo before staging
+
+- **WHEN** the environment patch is undone and then redone
+- **THEN** snapshots after each operation respectively contain the original and the edited sky bytes
+
+#### Scenario: Source drift
+
+- **WHEN** a sky resource changes externally after editing
+- **THEN** publication is refused with a resource diagnostic and the pending patch is retained
+
+### Requirement: Install a Track Loader archive into managed staging via MCP
+
+`install_track` SHALL publish one validated schema 1 ZIP from the configured inbox into a separate configured staging root only. It SHALL check the expected digest, refuse overwrite, preserve declared filenames and return a durable receipt, ID, relative location and warnings. No game files, plugins or document state SHALL change. It SHALL require a supported Track Loader target profile and report the checked profile, compatibility findings and runtime prerequisites.
+
+#### Scenario: Stage a valid export
+
+- **WHEN** the archive has custom resource names and a complete optional sky group
+- **THEN** the staged package is discoverable by the loader package reader with the original bytes and a receipt valid across editor restarts
+
+#### Scenario: Reject unsafe input
+
+- **WHEN** the target overlaps a game directory, a name aliases another entry, a path escapes, a link intervenes, a limit is exceeded or the digest differs
+- **THEN** the operation reports the cause and publishes nothing
+
+#### Scenario: Reject validation or destination conflicts
+
+- **WHEN** the manifest or resources fail validation or the ID or directory already exists
+- **THEN** the result identifies the failure and leaves all existing packages unchanged
+
+#### Scenario: Incompatible loader
+
+- **WHEN** the requested profile cannot read the manifest metadata or texture sizes
+- **THEN** the tool identifies the unsupported feature and publishes nothing without silently changing the archive
+
+### Requirement: Remove only intact managed packages via MCP
+
+`uninstall_track` SHALL accept a matching receipt and track ID only, verify the entire installation against the recorded inventory and remove only that managed package. Both tools SHALL reject batch execution and recover interruptions without exposing incomplete packages.
+
+#### Scenario: Remove the managed copy
+
+- **WHEN** a matching, unchanged installation is removed
+- **THEN** the package disappears from staging, its receipt is retired and the archive, siblings and game remain unchanged
+
+#### Scenario: Refuse ambiguous ownership
+
+- **WHEN** the receipt is unknown or reused, the root or ID differs, or any file was added, removed, replaced by a link or modified
+- **THEN** the tool reports a conflict and removes nothing
+
+#### Scenario: Recover a failed transaction
+
+- **WHEN** the process stops during publication or removal
+- **THEN** recovery reconciles the recorded operation to an intact managed package or its absence without touching unmanaged data

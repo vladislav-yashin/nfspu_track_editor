@@ -2,11 +2,11 @@
 
 The individual change checklists remain authoritative. Archive a change only after its remaining acceptance criteria are met, then validate the updated main specs in strict mode. Use isolated data; checks on a combined build are only evidence for the scenarios that were actually observed.
 
-## Deferred or branch-only work
+## Integration status
 
-- [Checkpoints](changes/add-mcp-checkpoints/tasks.md) and [spawn positions](changes/add-mcp-spawn-positions/tasks.md): Nord Eifel baseline driving does not verify custom ordered checkpoint gates or independently edited spawn slots. The dedicated MCP tools are not implemented; cross-engine evidence gates still precede implementation.
-- [Environment editing](changes/add-mcp-environment-editing/tasks.md): implemented on the integration branch, not main; reconcile and test per-field controls when resumed.
-- [Staged track installation](changes/add-mcp-staged-track-installation/tasks.md): implemented on the integration branch, not main; validate publication, receipts and recovery with managed temporary roots when resumed.
+- The checkpoint and spawn position proposals were withdrawn before implementation. Baseline driving on Nord Eifel did not verify custom gate order or independent spawn slots.
+- [Environment editing](changes/archive/2026-12-19-add-mcp-environment-editing/tasks.md) shares sky selection, undo history and export with the sky tools. The archived checklist records the Coastal replay comparison.
+- [Staged track installation](changes/archive/2026-12-19-add-mcp-staged-track-installation/tasks.md) includes receipt and recovery checks. Integration tests also verify both geometry markers against the packaged CRP.
 
 The 2026-12-15 locked test and release builds, formatting check, and strict Clippy passed after the lint cleanup.
 

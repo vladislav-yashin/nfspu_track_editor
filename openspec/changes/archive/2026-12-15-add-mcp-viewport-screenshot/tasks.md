@@ -14,3 +14,7 @@
 Automated verification on 2026-12-15: 551 tests passed, 17 opt-in tests skipped; the locked release build and strict change validation passed on the same editor source. This does not satisfy manual tasks.
 
 Manual Windows verification on 2026-12-15: at 100% and 125% scaling, imported a textured marker in Coastal, moved it, and replaced its 64x64 cyan/blue texture with gold/purple. Compared both MCP captures with the visible editor viewport: the placement and replacement matched, with no sidebars, toolbar or status bar in the PNG. The Add object dialogue returned capture_unavailable without pixels at both scales; at 125%, closing it restored a byte-identical capture. Undid the three edits and returned to Alps without saving.
+
+## Live verification (2026-12-19)
+
+At effective egui scales of 1.0 and 1.1 (Windows display settings unchanged), the 742 x 667 and 691 x 653 captures matched the live viewport after moving the import and replacing its texture. Both included the gizmo and excluded side panels. The creation dialog produced capture_unavailable without image data. Capture resumed after dismissal.

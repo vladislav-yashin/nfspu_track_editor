@@ -25,6 +25,12 @@
 - **WHEN** the client opens a discovered package with no cameras from a clean session
 - **THEN** the editor uses manifest filenames, replaces the viewport, resets selection and history, returns a fresh UUID and revision, and rejects edits addressed to the previous UUID
 
+#### Scenario: Switch with an untouched selection
+
+- **WHEN** the current document is clean and the selected item's inspector fields are unchanged
+- **THEN** opening another track clears selection and displays the new camera and object counts
+- **AND** unapplied field edits still block switching
+
 #### Scenario: Refuse replacement
 
 - **WHEN** the catalogue or document changed, an edit or dialog is pending, the document is dirty or the ID is unknown

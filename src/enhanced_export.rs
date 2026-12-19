@@ -24,7 +24,8 @@ const MAX_AUTHOR_LEN: usize = 64;
 const TRACK_DIR: &str = "GameData/Track";
 pub(crate) const PACKAGE_ROOT: &str = "CustomTracks";
 pub(crate) const MANIFEST: &str = "manifest.json";
-const README: &str = "README.txt";
+pub(crate) const README: &str = "README.txt";
+pub(crate) const ALTERNATE_README: &str = "TRACK-LOADER-README.txt";
 pub const LOADER: &str = "nfs5_custom_tracks.asi";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, rmcp::schemars::JsonSchema)]
@@ -488,7 +489,7 @@ fn readme(id: &str, metadata: &Metadata, large_textures: bool) -> String {
     )
 }
 
-const GEOMETRY_MARKERS: [(&str, &str); 2] = [
+pub(crate) const GEOMETRY_MARKERS: [(&str, &str); 2] = [
     ("samplers", "NFS5-CRP-SAMPLERS-1"),
     ("diffuse", "NFS5-CRP-DIFFUSE-1"),
 ];
@@ -691,7 +692,7 @@ fn write_archive(
         .files()
         .any(|(_, name)| name.eq_ignore_ascii_case(README))
     {
-        "TRACK-LOADER-README.txt"
+        ALTERNATE_README
     } else {
         README
     };
@@ -954,7 +955,7 @@ const CRC32_TABLE: [u32; 256] = {
     table
 };
 
-fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
         crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
@@ -1034,6 +1035,14 @@ pub(crate) mod tests {
             accelerate_rendering: None,
             preserve_texture_addressing: false,
         }
+    }
+
+    pub(crate) fn zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Vec::new());
+        for (path, data) in entries {
+            zip.add(path, data).unwrap();
+        }
+        zip.finish().unwrap()
     }
 
     pub(crate) fn unzip(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {

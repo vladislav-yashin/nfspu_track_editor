@@ -172,6 +172,44 @@ A successful transition returns the same `document_id`, the new `revision`, `cha
 
 Do not retry a conflicting request with the same expected revision; read `get_editor_context` again and use its current revision and flags. If a call is canceled before the editor handles it, no history change occurs. If a timeout leaves the outcome unknown, read the context before retrying because the transition may already have run.
 
+### Edit the sky and weather
+
+Read `get_editor_context.environment` on an open track. If `supported` is false, `reason` identifies the missing resource or unsupported layout. Editing requires a complete Sky group (`.bin`, `.fsh`, `.txt`) and a 29,148-byte version 9 binary with at least two strictly increasing Track B keys. The editor uses the track's own files or the three declared Track Loader aliases. It never creates a missing sky or edits the separate `.env` texture archive.
+
+Environment edits apply to the currently selected sky. After `set_sky` or `create_sky`, read the controls again before editing. A replacement keeps its own edits in the shared sky history. Clearing the sky disables these controls. Resetting to the inherited sky restores any pending edits to that inherited group.
+
+Use the returned `colours` and `weather` entries to choose selectors for `set_environment`. Here is a mixed patch for a track with enabled record 0 and weather key 1.
+
+```json
+{
+  "document_id": "<document-id>",
+  "expected_revision": 3,
+  "patch": {
+    "sun_offset": [100, -50],
+    "colours": [
+      { "record": 0, "view": "main", "top": [120, 175, 240] }
+    ],
+    "weather": [
+      { "key": 1, "scene_fog": { "strength": 0.1, "rgb": [150, 170, 190] }, "rain": 0.6 }
+    ]
+  }
+}
+```
+
+| Field | Values and effect |
+|---|---|
+| `sun_offset` | Two dome-local offsets in metres, each limited by the editor to −1500 through 1500. Ring rotation, curvature and scale determine the reported `sun_position`. Light travels in the opposite direction. Both offsets inside ±0.02 disable the visible sun object. |
+| `colours` | Select an enabled zero-based `record` and `view` (`main` or `mirror`). Set `top`, `bottom` or both to RGB triples of floats in 0–254. Sky detail selects the record. Track A blends the endpoints. With `gradient: true`, the engine uses the Track B sky fog colour instead. Sky layers can cover the background. |
+| `weather` | Select a zero-based `key` index. Its `slice` is read-only. For the entire curve, use a single entry such as `{"key":"all","snow":0.5}`. No keys are added or moved. |
+| `sky_fog`, `scene_fog` | Each accepts `strength` in 0–1 and/or `rgb` as three integers in 0–255. OpenUnleashed cubes the interpolated strength and disables fog at densities up to 0.000003. |
+| `rain`, `snow` | Independent strengths in 0–1, interpolated between weather keys. |
+
+Each patch must specify at least one change. Combine fields for a given record/view or weather key in one entry. Overlapping selectors, invalid values, unknown fields and stale targets reject the entire call. The response includes `document_id`, `revision`, `changed` and the resulting `environment`. A patch that reproduces existing values preserves revision and history. Undo and Redo traverse the entire patch together.
+
+Use `stage_track` or, for eligible tracks, `export_enhanced_package`. Both check all three source files and keep the edit pending. **Save changes** cannot write pending sky edits. If a sky file changes externally, publication fails and the pending edit stays in memory. The editor viewport does not preview these effects.
+
+For a reproducible check, set `TRACK_EDITOR_ENVIRONMENT_FIXTURE` to an isolated Coastal installation and `TRACK_EDITOR_ENVIRONMENT_STAGE` to a separate existing directory. Run `cargo test --locked environment_coastal_replay_snapshots -- --ignored --nocapture`. Compare each printed snapshot with the baseline using the [same replay, camera and duration](#verify-a-scene-in-openunleashed). Replace only the isolated copy's Coastal Sky binary between runs and restore the baseline afterward. Use `NFS_VIEW=2` to compare car lighting, both fog passes and precipitation at matching slices. For the background colour comparison, set `NFS_SKY_LEVEL=0` for both runs to expose the clear colour behind Coastal's textured sky.
+
 ### Switch the active track
 
 Call `list_tracks` to read the selected installation's catalogue without opening a track or changing history. The response contains a `catalogue_token` for the exact snapshot, the sorted `tracks` entries with `id`, `name`, and `origin` (`stock` or `track_loader`), and the active `active_track_id`, `document_id`, and `revision`.
@@ -1435,6 +1473,55 @@ The exporter replaces EDG in its temporary snapshot only. It samples collision-e
 The returned `collision` summary distinguishes surveyed side points from the final number of segments, hidden triangles, articles and extra positions. `max_shoulder_grade` is rise per horizontal metre, not degrees. Fewer than 90% supported lane-side samples, no reachable physical boundaries, a grade above 1.75, bad geometry, or a work or output budget overflow stop the export. The lane, racing lines, starts, visual geometry and active revision are unchanged. Reopen the unpacked package for `probe_collision`: the document you exported from still has its original physics. Omitting `collision` preserves the usual export and any authored EDG.
 
 For local verification, the ignored HTTP test `spatial_track_import_and_export_over_http` accepts this collision object as JSON in `TRACK_EDITOR_TEST_COLLISION`. To start with a new route instead of a staged fixture, set `TRACK_EDITOR_TEST_NEW_ROUTE` and `TRACK_EDITOR_TEST_INSTALLATION` (an Alps template). Inspect the results separately from an actual drive.
+
+### Stage and remove a Track Loader ZIP through MCP
+
+Create two separate local directories outside game installations. Keep the staging root private to the editor. Close the editor and add this property to `PorscheTrackEditor/settings.json` under `%APPDATA%` on Windows or the user configuration directory on Linux. Keep any existing port preference.
+
+```json
+{
+  "track_staging": {
+    "root": "<absolute-staging-directory>",
+    "inbox": "<absolute-zip-inbox>"
+  }
+}
+```
+
+Restart the editor and enable MCP. Export into the inbox or place an editor ZIP there. Verify the SHA-256 against a trusted copy (for example with `Get-FileHash -Algorithm SHA256`). Call `install_track` with these arguments.
+
+```json
+{
+  "filename": "coastal.zip",
+  "sha256": "<64 hexadecimal digits>",
+  "profile": "hd"
+}
+```
+
+Choose the target loader's capabilities explicitly. These profile names describe feature sets, independent of which plugins are present on this machine.
+
+| Profile | Schema 1 fields accepted | Track textures |
+| --- | --- | --- |
+| `legacy` | Base fields and both racing lines | Native |
+| `typed` | Also `track_type` | Native |
+| `enhanced` | Also `accelerate_rendering`, including false | Native |
+| `hd` | All of the above | Single-archive HD |
+
+Native profiles allow 64 MiB of stored and decoded textures and 2048 pixels per side. HD accepts up to 1 GiB, 8192 entries and 4096 pixels per side within the FSH block limits. The reader accepts the editor's stored UTF-8 ZIP32 format with up to 17 files (including optional .samplers and .diffuse markers verified against the geometry digest), 2 GiB total payload and 64 KiB of ZIP overhead. CRP and track FSH are limited to 1 GiB each, other resources to 64 MiB each, and the manifest and instructions to 64 KiB each. Re-export older ZIPs with incorrect central directory sizes. Paths, links, Windows aliases, incomplete sky groups, undeclared files and existing destinations are rejected.
+
+Save the returned `receipt` and `track_id`. The response also includes the relative `package_path`, `warnings`, checked `profile`, `compatibility` and runtime `prerequisites`. A `track_type_hint` from an available loader is advisory. Staging never installs plugins, registers a track or adds it to the live game's list. Both calls run independently of the active document, preserve history and are excluded from `batch_edit`.
+
+To remove the staged copy, call `uninstall_track` with only the original pair.
+
+```json
+{
+  "track_id": "coastal",
+  "receipt": "<receipt returned by install_track>"
+}
+```
+
+The editor locks the root and keeps inventories and transaction records under `.track-editor`, outside `CustomTracks/<track-id>/`. The next operation reconciles interrupted publication or removal. Removal checks file identities and SHA-256 before and after quarantine. Added, missing, replaced or changed files stop removal. Keep the archive and leave private state intact. If a response was lost after publication, the filename stem of the matching local `.active` receipt is the token.
+
+Check local paths for `staging_configuration` or `inbox_error`, and retry `staging_busy` after the other operation finishes. Correct the request or re-export for `invalid_input`, `digest_mismatch`, `invalid_archive`, `incompatible_loader` or `cannot_install_track`. Inspect the existing package and receipt on `destination_conflict`, `ownership_conflict` or `recovery_conflict`. A retired receipt cannot remove a new installation.
 
 ## Validate a track package
 

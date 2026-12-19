@@ -14,3 +14,7 @@
 Automated verification on 2026-12-15: 551 tests passed, 17 opt-in tests skipped; the locked release build and strict change validation passed on the same editor source. This does not satisfy manual tasks.
 
 Manual Windows MCP verification: opened Alps from a running empty editor with a discovered installation. The c91d017 release switched cleanly from Alps to Coastal with an object selected and untouched, showed Coastal geometry, created a fresh document at revision zero, and cleared selection and history. On Coastal, typing a coordinate without Apply returned editor_busy and kept the draft and document intact. Deselecting cancelled the draft; the editor then switched back to Alps. No game files were saved.
+
+## Live verification (2026-12-19)
+
+The empty session reported no installation. Switching from Alps to Autobahn with object 3 selected cleared selection and history. Changing an unapplied X field blocked the next switch with editor_busy. Restoring the field allowed a direct switch to Canyon and cleared selection. Geometry and camera counts changed on each switch. The status bar matched MCP object counts for Alps (1,684), Autobahn (1,247) and Canyon (1,513).

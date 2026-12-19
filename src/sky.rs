@@ -101,6 +101,18 @@ impl SkyGroup {
         })
     }
 
+    pub(crate) fn environment(&self) -> Result<crate::environment::Sky> {
+        crate::environment::Sky::parse(self.geometry.clone())
+    }
+
+    pub(crate) fn patched(&self, patch: crate::environment::Patch) -> Result<Option<Self>> {
+        let geometry = self.environment()?.patched(patch)?.bytes;
+        if geometry == self.geometry {
+            return Ok(None);
+        }
+        Self::new(self.textures.clone(), geometry, self.config.clone()).map(Some)
+    }
+
     fn files(&self) -> [(&'static str, &[u8]); 3] {
         [
             ("fsh", &self.textures),
@@ -164,17 +176,30 @@ pub(crate) struct Snapshot {
     pub(crate) root: PathBuf,
     pub(crate) files: TrackFiles,
     pub(crate) selection: Selection,
+    pub(crate) environment: Option<crate::environment::State>,
     pub(crate) document_id: String,
     pub(crate) revision: u64,
 }
 
 impl Snapshot {
+    fn inherited(&self) -> Result<Option<SkyGroup>> {
+        let Some(state) = &self.environment else {
+            return SkyGroup::inherited(&self.root, &self.files);
+        };
+        if let Some(group) = SkyGroup::inherited(&self.root, &self.files)? {
+            state.check_source(&self.root, &self.files)?;
+            return SkyGroup::new(group.textures, state.geometry().to_vec(), group.config)
+                .map(Some);
+        }
+        Ok(None)
+    }
+
     pub(crate) fn info(&self) -> Value {
         let mut result = json!({
             "document_id":self.document_id, "revision":self.revision, "track_id":self.files.id,
         });
         let (state, details) = match &self.selection {
-            Selection::Inherit => match SkyGroup::inherited(&self.root, &self.files) {
+            Selection::Inherit => match self.inherited() {
                 Ok(Some(group)) => ("inherited", group.summary),
                 Ok(None) => ("absent", Value::Null),
                 Err(error) => {
@@ -513,6 +538,58 @@ pub(crate) mod tests {
         let doc = reopen_circuit(&package, &route.id);
         (package, doc)
     }
+    #[test]
+    fn environment_edits_follow_the_effective_sky_and_shared_history() {
+        let source = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let (fsh, bin, txt) = crate::sky_builder::build(Default::default()).unwrap();
+        let original = [fsh, bin, txt];
+        let (_, mut doc) = circuit(source.path(), Some(&original));
+        let patch = |x: i32| serde_json::from_value(json!({"sun_offset":[x,30]})).unwrap();
+        let digest = |doc: &crate::document::Document| {
+            doc.sky_snapshot().info()["resources"]["geometry"]["sha256"].clone()
+        };
+        let initial = digest(&doc);
+        assert!(doc.set_environment(patch(20)).unwrap());
+        let inherited = digest(&doc);
+        assert_ne!(inherited, initial);
+        let [a, b, c] = original.clone();
+        doc.set_sky(Selection::Replace(Arc::new(
+            SkyGroup::new(a, b, c).unwrap(),
+        )))
+        .unwrap();
+        assert_eq!(digest(&doc), initial);
+        assert!(doc.set_environment(patch(40)).unwrap());
+        assert!(!doc.set_environment(patch(40)).unwrap());
+        let edited = digest(&doc);
+        assert_ne!(edited, initial);
+        doc.undo();
+        assert_eq!(digest(&doc), initial);
+        doc.redo();
+        assert_eq!(digest(&doc), edited);
+        let staged = doc.stage_track(output.path()).unwrap();
+        let reopened = crate::document::tests::reopen_circuit(&staged, "test_oval");
+        assert_eq!(digest(&reopened), edited);
+        assert_eq!(reopened.environment_context()["sun_offset"][0], 40.0);
+        doc.set_sky(Selection::Cleared).unwrap();
+        let revision = doc.revision();
+        assert!(doc.set_environment(patch(60)).is_err());
+        assert_eq!(doc.revision(), revision);
+        assert_eq!(doc.environment_context()["supported"], false);
+        let cleared = doc.stage_track(output.path()).unwrap();
+        assert!(!cleared.join(sky_path("test_oval", "bin")).exists());
+        doc.set_sky(Selection::Inherit).unwrap();
+        assert_eq!(digest(&doc), inherited);
+        let staged = doc.stage_track(output.path()).unwrap();
+        assert_eq!(
+            digest(&crate::document::tests::reopen_circuit(
+                &staged,
+                "test_oval"
+            )),
+            inherited
+        );
+    }
+
     #[test]
     fn installed_sky_keeps_aliases_and_reset_restores_the_original_triple() {
         use crate::{document::tests::reopen_circuit, enhanced_export};

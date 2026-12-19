@@ -10,6 +10,7 @@ mod collision_probe;
 mod crp_export;
 mod document;
 mod enhanced_export;
+mod environment;
 mod file_transaction;
 mod fsh_export;
 mod import;
@@ -24,6 +25,7 @@ mod runoff;
 mod settings;
 mod sky;
 pub mod sky_builder;
+mod staged_tracks;
 // Data-driven stream-slot bindings of the track's render methods: the export
 // packing path resolves every new primitive's slots through them.
 mod stream_binding;
