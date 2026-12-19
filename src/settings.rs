@@ -7,6 +7,8 @@ use std::{env, fs, path::PathBuf};
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub track_staging: Option<crate::staged_tracks::Config>,
 }
 
 impl Settings {

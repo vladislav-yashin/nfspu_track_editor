@@ -878,3 +878,61 @@ The editor SHALL discover schema 1 Track Loader packages under the selected inst
 
 - **WHEN** a package has a malformed manifest, a missing resource or an identity collision
 - **THEN** the editor reports or skips that package and continues discovering unrelated tracks
+
+### Requirement: Resolve unused declared cutouts from verified stream semantics
+
+The editor SHALL accept a declared cutout template without native draws only when the track's directly verified bindings unambiguously identify its required position and texture keys. The editor SHALL retain the cutout method and its alpha data and reject partial, contradictory or ambiguous evidence.
+
+#### Scenario: Stage the first masked object on a generated circuit
+
+- **WHEN** a track's verified road streams identify the required keys and the declared cutout method has those keys but no draws
+- **THEN** the first masked object uses the cutout method's own slots and stages without an unbound diffuse stream
+
+#### Scenario: Reject ambiguous or incomplete bindings
+
+- **WHEN** a required key cannot be identified uniquely, or the target has contradictory native evidence
+- **THEN** staging fails with a stream diagnostic instead of guessing slots
+
+### Requirement: Prepare large textured local models as one bounded operation
+
+The editor SHALL accept a supported local GLB across multiple decoded image windows without resampling or changing source order for textured or masked geometry. It SHALL preserve shared image identity and reject per-file and cumulative imported image budget overruns before committing any edit.
+
+#### Scenario: An image spans asset groups
+
+- **WHEN** a textured local model requires more than one asset and more than one decoded image window
+- **THEN** the complete placement uses one pivot, one FSH entry per embedded image and the source resolution and alpha policy
+- **AND** one Undo and one Redo remove and restore the whole import without reading the GLB again
+
+#### Scenario: Failure late in preparation
+
+- **WHEN** the last image cannot decode, the active import budget is exceeded or the placement cannot be validated
+- **THEN** no assets, placements or textures are added and the document revision and history are unchanged
+
+### Requirement: Bind primitive streams to the material's render method
+
+Newly written CRP primitives SHALL reference vertex-stream slots by the semantics of their material's render method, resolved from the track's own render-method records and the bindings its native primitives already use. Export SHALL NOT assume a fixed method's slot layout.
+
+#### Scenario: Export an Opaque article
+
+- **WHEN** an imported or generated article binds a material whose render method is `Opaque`
+- **THEN** the staged primitive descriptors name the slots of the `Opaque` key table and the package round-trips byte-identically to the previous exporter
+
+#### Scenario: Export a cutout article with a different method
+
+- **WHEN** an `alphaMode=MASK` material resolves to a cutout template whose render method is `FullAmbient`
+- **THEN** the staged primitives name that method's UV and VT slots and carry no descriptor for a kind the method does not bind
+- **AND** the exported package keeps the cutout method and the texture alpha
+
+### Requirement: Reject incompatible material and stream bindings
+
+Export SHALL fail with a diagnostic naming the material, method and stream kind when a primitive needs a kind its material's render method cannot bind and the material's built options consume that kind. A kind the method cannot bind SHALL be omitted only when unused. Staged descriptors out of range for the material's key table SHALL fail the export. Alpha-mask materials SHALL keep their cutout render method.
+
+#### Scenario: Reject an incompatible material and stream pair
+
+- **WHEN** a primitive needs a stream kind its material's render method cannot bind and the material's built options consume that kind
+- **THEN** the export fails with the diagnostic and no broken package is written
+
+#### Scenario: Reject mismatched staged descriptors
+
+- **WHEN** a staged primitive's descriptor is out of range for its material's key table or names a slot the method does not bind for that kind
+- **THEN** the export fails instead of producing the package

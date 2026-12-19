@@ -33,6 +33,7 @@ use std::{
 
 mod resources;
 
+pub(crate) use self::resources::check_loader_resource;
 use self::resources::{ResourceScope, check_resources};
 
 /// Distance between dense route samples.

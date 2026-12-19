@@ -204,7 +204,14 @@ struct Draft {
     fields: [String; 3],
 }
 
+impl Draft {
+    fn pristine(&self) -> bool {
+        self.fields == self.position.map(|axis| axis.to_string())
+    }
+}
+
 struct EdgeDraft {
+    original: [Position; 2],
     revision: u64,
     id: usize,
     /// Monotonic token for one concrete draft. Included in the widget scope so
@@ -221,9 +228,18 @@ impl EdgeDraft {
             revision,
             id,
             generation,
+            original: endpoints,
             fields: endpoints.map(|point| point.map(|axis| axis.to_string())),
             material: None,
         }
+    }
+
+    fn pristine(&self) -> bool {
+        self.material.is_none()
+            && self.fields
+                == self
+                    .original
+                    .map(|point| point.map(|axis| axis.to_string()))
     }
 
     /// Widget scope for the endpoint fields. `TextEdit` keeps its own text
@@ -634,7 +650,7 @@ impl Editor {
             mut document,
             render_track,
             view,
-            status: _,
+            status,
         } = prepared;
         let shared;
         let mut guard;
@@ -667,6 +683,7 @@ impl Editor {
         document.set_objects_mode(self.scene_tab == SceneTab::Objects);
         *active = Some(document);
         self.reset_after_track_open();
+        self.report(Ok(status));
         if let Some(previous) = previous {
             destroy_preview(&previous, gl);
         }
@@ -691,9 +708,15 @@ impl Editor {
     fn has_pending_editor_input(&self) -> bool {
         self.pending_track_open.is_some()
             || self.glb_import.is_open()
-            || self.draft.is_some()
-            || self.edge_draft.is_some()
-            || self.object_draft.is_some()
+            || self.draft.as_ref().is_some_and(|draft| !draft.pristine())
+            || self
+                .edge_draft
+                .as_ref()
+                .is_some_and(|draft| !draft.pristine())
+            || self
+                .object_draft
+                .as_ref()
+                .is_some_and(|draft| !draft.pristine())
             || self.create_object_draft.is_some()
             || self.object_drag.is_some()
             || self.delete_request.is_some()
@@ -959,11 +982,11 @@ impl Editor {
         let outcome = (|| {
             let gl = gl.context("OpenGL is required for the track viewport")?;
             let prepared = self.prepare_track(id, LoadPolicy::new(true))?;
-            let status = prepared.status.clone();
-            self.commit_prepared_track(prepared, Some(gl), None, None, Some(&mut active))?;
-            Ok(status)
+            self.commit_prepared_track(prepared, Some(gl), None, None, Some(&mut active))
         })();
-        self.report(outcome);
+        if let Err(error) = outcome {
+            self.report(Err(error));
+        }
     }
 
     /// Runs one shared history transition for toolbar clicks and MCP requests.
@@ -2142,8 +2165,7 @@ impl Editor {
             fields: camera.position.map(|axis| axis.to_string()),
         });
         let is_stale = draft.revision != revision;
-        let is_pristine = draft.fields == draft.position.map(|axis| axis.to_string());
-        if is_stale && is_pristine {
+        if is_stale && draft.pristine() {
             draft.revision = revision;
             draft.position = camera.position;
             draft.fields = camera.position.map(|axis| axis.to_string());
@@ -3987,6 +4009,7 @@ mod tests {
             fields: ["1".into(), "2".into(), "3".into()],
         });
         editor.edge_draft = Some(EdgeDraft {
+            original: [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]],
             revision: 0,
             id: 0,
             generation: 0,
@@ -4956,6 +4979,28 @@ mod tests {
     }
 
     #[test]
+    fn track_switch_blocks_edited_fields_but_allows_untouched_selections() {
+        let mut editor = test_editor(crate::textures::test_support::document(Path::new("old")));
+        fill_history_drafts(&mut editor);
+        editor.object_drag = None;
+        editor.delete_request = None;
+        editor.edge_draft.as_mut().unwrap().material = None;
+        assert!(!editor.has_pending_editor_input());
+        editor.object_draft.as_mut().unwrap().position[0].clear();
+        assert!(editor.has_pending_editor_input());
+        editor.object_draft = None;
+        editor.draft.as_mut().unwrap().fields[0].clear();
+        assert!(editor.has_pending_editor_input());
+        editor.draft = None;
+        editor.edge_draft.as_mut().unwrap().material = Some(0);
+        assert!(editor.has_pending_editor_input());
+        let edge = editor.edge_draft.as_mut().unwrap();
+        edge.material = None;
+        edge.fields[1][0].clear();
+        assert!(editor.has_pending_editor_input());
+    }
+
+    #[test]
     fn open_track_reports_a_busy_editor_for_a_pending_dialog() {
         let source = tempfile::tempdir().unwrap();
         let installation = catalogue_fixture(source.path());
@@ -5211,6 +5256,7 @@ mod tests {
                 .selected_edge,
             None
         );
+        assert_eq!(editor.status, "replacement");
         assert!(!editor.edge_diagnostics_only);
         assert!(editor.edge_filter.is_empty());
         assert_eq!(editor.texture_previews.object, None);

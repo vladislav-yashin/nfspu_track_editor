@@ -190,3 +190,39 @@ The desktop editor SHALL create a schema 1 package under `CustomTracks/<track-id
 
 - **WHEN** the new route matches an installed ID or its destination folder already exists
 - **THEN** the editor reports the conflict and preserves existing resources
+
+### Requirement: Stage spatially local circuit visuals without changing draw semantics
+
+The editor SHALL build bounded static visibility groups from referenced transformed geometry when staging imported circuit visuals. It SHALL preserve material and shading assignments, triangle order and winding, independent corner attributes, gameplay and source data.
+
+#### Scenario: Stage distant sections from one placement
+
+- **WHEN** a model includes separate clusters of nearby faces far apart in game space
+- **THEN** the emitted draw windows and visibility bounds isolate local groups rather than reusing the whole model's bounds
+- **AND** each group has a conservative enclosing box, centre and radius
+
+#### Scenario: Retain doubled faces and seams
+
+- **WHEN** positions repeat with different UVs or colors, including adjacent opposite-winding faces
+- **THEN** each original corner retains its attributes and the faces retain their order
+- **AND** identical baked position records are shared within a draw without exceeding index limits
+
+#### Scenario: Keep sparse and alpha geometry safe
+
+- **WHEN** a scene interleaves sparse or blended surfaces and compact detail
+- **THEN** grouping preserves all oriented triangles and their submission order within bounded windows
+- **AND** the gameplay resources and source installation remain unchanged
+
+### Requirement: Stage a regenerated circuit under its existing identity
+
+The editor SHALL stage an updated generated circuit using its current route marker, road, simulation slices, map, barriers, starts and both racing lines. It SHALL retain compatible authored content and run existing package validation before publication.
+
+#### Scenario: Reopen a regenerated package
+
+- **WHEN** an updated circuit with scene edits is staged successfully and reopened
+- **THEN** the route, collision and directional gameplay agree with the committed revision, scene edits and registration identity survive, and the original package remains intact
+
+#### Scenario: Withhold invalid output
+
+- **WHEN** a regenerated package fails coverage or gameplay validation
+- **THEN** the editor reports the failing location and publishes no replacement package

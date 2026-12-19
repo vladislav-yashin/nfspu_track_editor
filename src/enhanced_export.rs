@@ -23,7 +23,8 @@ const MAX_AUTHOR_LEN: usize = 64;
 const TRACK_DIR: &str = "GameData/Track";
 pub(crate) const PACKAGE_ROOT: &str = "CustomTracks";
 pub(crate) const MANIFEST: &str = "manifest.json";
-const README: &str = "README.txt";
+pub(crate) const README: &str = "README.txt";
+pub(crate) const ALTERNATE_README: &str = "TRACK-LOADER-README.txt";
 pub const LOADER: &str = "nfs5_custom_tracks.asi";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, rmcp::schemars::JsonSchema)]
@@ -527,7 +528,7 @@ fn write_archive(
         .files()
         .any(|(_, name)| name.eq_ignore_ascii_case(README))
     {
-        "TRACK-LOADER-README.txt"
+        ALTERNATE_README
     } else {
         README
     };
@@ -717,6 +718,10 @@ impl<W: Write> ZipWriter<W> {
             self.write_u32(0)?;
             self.write_u32(offset)?;
             self.writer.write_all(&self.entries[index].name)?;
+            self.offset = self
+                .offset
+                .checked_add(46 + u32::from(name_len))
+                .context("The package archive exceeds the ZIP size limit")?;
         }
         let size = self
             .offset
@@ -763,7 +768,7 @@ const CRC32_TABLE: [u32; 256] = {
     table
 };
 
-fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+pub(crate) fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
     for &byte in bytes {
         crc = CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
     }
@@ -844,8 +849,19 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) fn zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Vec::new());
+        for (path, data) in entries {
+            zip.add(path, data).unwrap();
+        }
+        zip.finish().unwrap()
+    }
+
     pub(crate) fn unzip(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
         let end = bytes.len() - 22;
+        let directory_size = u32::from_le_bytes(bytes[end + 12..end + 16].try_into().unwrap());
+        let start = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap());
+        assert_eq!((start + directory_size) as usize, end);
         assert_eq!(&bytes[end..end + 4], b"PK\x05\x06");
         let count = u16::from_le_bytes(bytes[end + 10..end + 12].try_into().unwrap()) as usize;
         let start = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;

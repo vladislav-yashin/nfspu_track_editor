@@ -399,3 +399,456 @@ The MCP endpoint SHALL expose a non-mutating registration preflight for each sel
 - **WHEN** a target's saved records differ from its catalogue or the circuit name or IDs conflict
 - **THEN** the tool returns a structured diagnostic with the target, record ID, and conflict
 - **AND** the target files remain unchanged
+
+### Requirement: Read complete track geometry through MCP
+
+`get_track_geometry` SHALL require `document_id`, `expected_revision`, a section (`slices`, `vertices`, `polygons` or `instances`), a zero-based offset and a positive bounded limit. It SHALL return document and track IDs, revision, section total, entries, nullable next offset and completeness diagnostics without changing selection, history, dirty state or revision.
+
+#### Scenario: Read a banked road
+
+- **WHEN** a client reads slices of a generated circuit with a displaced start
+- **THEN** each record gives original and CRP indices, centerline XYZ, both edge XYZ coordinates, width and elevations in metres with Y up
+
+#### Scenario: Reassemble the mesh
+
+- **WHEN** the client follows all pages of a supported track
+- **THEN** every committed instance (`object_id` and local-to-world transform), mesh vertex (`mesh_id`, `vertex_id`, local XYZ) and polygon (`mesh_id`, `polygon_id`) is addressable exactly once per source identity, with ordered vertex references, UV and material or texture bindings where present, and visual or collision role
+
+#### Scenario: Read installed geometry
+
+- **WHEN** an installed track lacks authored edges or contains unsupported primitives
+- **THEN** the response distinguishes native, derived and unavailable data and identifies omissions without claiming complete coverage
+
+#### Scenario: Prevent mixed snapshots
+
+- **WHEN** a page request is stale, out of bounds, exceeds limits or has no active document
+- **THEN** the tool returns a structured error without data from a different revision
+
+### Requirement: Assign a texture locally through MCP
+
+`assign_texture` SHALL require `document_id`, `expected_revision`, `object_id`, a compatible existing track texture name and an explicit whole-placement or single-polygon target. Polygon targets SHALL include mesh and polygon IDs. The tool SHALL preserve pixels, UVs, alpha mode, material flags and unrelated instances.
+
+#### Scenario: Retexture a single triangle
+
+- **WHEN** a client selects one triangle within a shared primitive
+- **THEN** only that triangle samples the chosen texture in the viewport and staged reopen, and the response reports the revision and changed face count
+
+#### Scenario: Retexture an object
+
+- **WHEN** all faces of an imported placement accept a new binding
+- **THEN** one undoable edit updates every face of that placement and object texture discovery reflects its new binding
+
+#### Scenario: Reject partial assignment
+
+- **WHEN** any targeted face cannot use the texture, the texture is missing or the document context is stale
+- **THEN** the tool reports the conflict or incompatible target without changing any face or history
+
+### Requirement: Edit visual UV corners through MCP
+
+`edit_uv` SHALL require `document_id`, `expected_revision`, object and mesh IDs and a bounded list of absolute finite UV0 pairs by polygon ID and ordered corner index 0 through 2. Repeat addressing SHALL retain out-of-range values.
+
+#### Scenario: Separate a shared corner
+
+- **WHEN** one corner sharing a UV index is changed to [1.5, 0.25] on a repeating material
+- **THEN** only that corner changes in inspection, viewport and staged reopen, the response reports count and revision, and one undo restores original UVs
+
+#### Scenario: Reject invalid corner changes
+
+- **WHEN** a corner is repeated or missing, context is stale, values are invalid, a budget is exceeded or the layout is unsupported
+- **THEN** the whole operation fails with a diagnostic and unchanged geometry, revision and history
+
+### Requirement: Inspect and reshape surrounding visual terrain through MCP
+
+`edit_terrain` SHALL require `document_id` and `expected_revision`. Inspection SHALL page through explicitly selected static visual ground meshes with revision-scoped object, mesh and vertex IDs, world XYZ metres, shared seam membership, limits and eligibility. Writes SHALL accept bounded absolute world Y values by those IDs, preserving XZ and topology.
+
+#### Scenario: Inspect a decorative landscape
+
+- **WHEN** a client inspects a placed static landscape and an ambiguous road border
+- **THEN** the result identifies eligible vertices and protected boundaries with reasons, without changing history, revision or selection
+
+#### Scenario: Raise adjacent tiles
+
+- **WHEN** a client raises a seam joining two selected editable tiles
+- **THEN** both copies reach the same height in the viewport and staged reopen with updated normals, unchanged UVs and no changes to road, collision, start or racing lines
+
+#### Scenario: Reverse an edit
+
+- **WHEN** a height edit changes multiple tiles
+- **THEN** the response reports all affected IDs and the new revision, one undo restores both tiles and redo restores the heights
+
+#### Scenario: Reject an incomplete or unsafe edit
+
+- **WHEN** a request is stale, too large, conflicts at a seam, omits a required tile, crosses a protected boundary, affects gameplay, produces invalid triangles or supplies nonfinite heights
+- **THEN** a diagnostic identifies the problem and no geometry, history or revision changes
+
+### Requirement: Transform supported scene placements through MCP
+
+`scale_object`, `duplicate_object` and `snap_object_to_ground` SHALL require `document_id`, `expected_revision` and `object_id`. One effective call SHALL update all live members of a split model together, refresh the viewport and return affected IDs, resulting transforms and revision in one undoable edit.
+
+#### Scenario: Reject a conflicting or unsupported request
+
+- **WHEN** the revision or document differs, an ID is absent, a world article is targeted or a group member cannot be serialized
+- **THEN** the response identifies the conflict or unsupported target and leaves selection, revision, placements and history intact
+
+#### Scenario: Scale on local axes
+
+- **WHEN** a client sets `scale` to [2, 1, 0.5] on a capable rotated GEOM placement
+- **THEN** the absolute local scale changes about its pivot, list and selection reads show the scale and a subsequent move preserves it through staging and reopening
+
+#### Scenario: Preserve legacy scale
+
+- **WHEN** a scale is nonpositive, nonfinite or anisotropic on a uniform-only record
+- **THEN** the entire call fails without approximating the scale or modifying history
+
+#### Scenario: Clone an imported group
+
+- **WHEN** the client duplicates one member with an optional finite world XYZ offset defaulting to zero
+- **THEN** all live parts get fresh IDs and a separate group with matching assets, orientation and scale at the offset positions, and undo then redo restores the same clone IDs without changing the original
+
+#### Scenario: Ground a raised placement
+
+- **WHEN** the client snaps a prop above multiple drivable patches within the numerical support contract
+- **THEN** the highest drivable patch covering the target pivot in XZ and at or below its Y supplies the reported contact height and source, excluding the moving group's own scene triangles
+- **AND** only Y changes until the lowest transformed vertex of the group reaches that height
+
+#### Scenario: Avoid spurious movement
+
+- **WHEN** no patch or drawable bounds exist, or the prop already rests at the target height
+- **THEN** the first two cases return an error and the last reports unchanged, with no revision or history change in any case
+
+#### Scenario: Reject an unsupported numerical contact
+
+- **WHEN** the target pivot has nonfinite X or Z or either exceeds ±100,000 metres, a member pivot, contact, drawable lower bound or proposed placement has absolute Y greater than 256 metres, or finite `f32` placements within those ranges cannot preserve one rigid vertical group translation and an immediate repeated snap without lost offsets, member divergence or buried geometry
+- **THEN** the response identifies the unsupported numerical configuration and leaves selection, revision, placements and history intact
+
+#### Scenario: Stage and reopen transformed placements
+
+- **WHEN** the user stages pending scale, clone or ground snap edits outside the source installation
+- **THEN** reopening the staged resources preserves the effective transforms, scales, shared assets and materials, and staging leaves the original installation, document dirty state and history intact regardless of selection
+- **AND** an in-place save attempted while those edits are pending SHALL fail without saving any resource
+
+### Requirement: Read a directional racing line through MCP
+
+`get_racing_line` SHALL accept the current `document_id`, `expected_revision` and `direction` (`forward` or `backward`) and return document and track IDs, revision, direction, point count, ordered points in game-space metres, source and index convention. Reads SHALL preserve selection, revision, history and dirty state.
+
+#### Scenario: Inspect a pending edit
+
+- **WHEN** a generated circuit with a shifted start has an explicit backward line
+- **THEN** the tool returns its current XYZ points in original slice order with CRP indices, suitable for the existing setter, and Undo restores the previous read result
+
+#### Scenario: Inspect generated defaults
+
+- **WHEN** the requested direction uses a generated default
+- **THEN** the response labels it derived and its XZ values agree with the staged LSP after index mapping
+
+#### Scenario: Inspect a native resource
+
+- **WHEN** a stock or installed package has a valid requested LSP only
+- **THEN** the tool returns that direction in native CRP order with XZ points and indicates unavailable heights
+
+#### Scenario: Reject unreliable data
+
+- **WHEN** the document is absent or stale, the direction invalid, or the requested resource missing, malformed, non-finite or mis-sized
+- **THEN** a structured diagnostic distinguishes the cause without substituting a different line
+
+### Requirement: Inspect a placed visual mesh through MCP
+
+`edit_mesh` in inspect mode SHALL take `document_id`, `expected_revision`, `object_id`, `section`, `offset` and `limit`. It SHALL expose revision-scoped mesh, vertex and polygon IDs, editing capabilities, limits and totals for a selected placement without changing editor state.
+
+#### Scenario: Find seam corners
+
+- **WHEN** a client pages through vertices and polygons of an imported static placement
+- **THEN** pages cover each item once, showing local XYZ metres, ordered triangle indices, per-corner UVs, texture names and material references
+
+#### Scenario: Continue after an intervening edit
+
+- **WHEN** the client requests another page with an obsolete revision
+- **THEN** the response reports a conflict without mixing snapshots
+
+### Requirement: Change a placed visual mesh through MCP
+
+`edit_mesh` in write mode SHALL accept the current document ID, expected revision, object and mesh IDs and a bounded list of absolute local vertex moves and triangle additions, replacements or removals. Each new face SHALL reference three existing vertices, a compatible material and three UV pairs. Edits SHALL affect only the targeted static decorative placement.
+
+#### Scenario: Revise a shared imported model
+
+- **WHEN** one of two placements sharing an asset receives a vertex move and a triangle replacement
+- **THEN** one undoable revision reports affected counts, the viewport and staged reopen show the new shape only on the target and gameplay resources remain unchanged
+
+#### Scenario: Reject an unsafe edit
+
+- **WHEN** any operation has a stale or repeated target, missing index, invalid attribute, degenerate result, empty mesh, unsupported layout, gameplay dependency or exceeded budget
+- **THEN** an error identifies the failed target or limit and no part of the change, private asset or undo entry remains
+
+#### Scenario: Restore binding on undo
+
+- **WHEN** the client undoes the first effective mesh edit and redoes it
+- **THEN** undo restores the original asset reference and redo restores the modified geometry and attributes
+
+### Requirement: Traverse one shared history entry through MCP
+
+The endpoint SHALL expose `undo` and `redo` with required `document_id` and `expected_revision`. Each successful traversal SHALL use the toolbar history, increment revision once, invalidate transient editor drafts as the toolbar does and return `document_id`, `revision`, `changed`, `can_undo` and `can_redo`. Context SHALL include both availability flags, false without a document. Traversal SHALL leave disk contents unchanged.
+
+#### Scenario: Reverse a manual change
+
+- **WHEN** the client calls `undo` at the current revision after a toolbar edit
+- **THEN** the viewport and document show the prior state and `changed` and `can_redo` are true
+
+#### Scenario: Restore a compound entry
+
+- **WHEN** the client calls `redo` after a split import was undone in the editor
+- **THEN** all imported assets, textures and placements return together in one revision
+
+#### Scenario: Reach a boundary
+
+- **WHEN** the requested stack is empty at a matching revision
+- **THEN** `changed` is false and revision, drafts and both stacks are preserved
+
+#### Scenario: Reject a race
+
+- **WHEN** the document is absent, replaced or edited before a queued traversal runs
+- **THEN** a structured missing-context or conflict error leaves the current document and history intact
+
+#### Scenario: Branch after undo
+
+- **WHEN** a new edit commits after an undo
+- **THEN** context reports `can_redo` false and redo cannot revive the discarded branch
+
+### Requirement: Change EDG membership through MCP
+
+`create_collision_edges` and `delete_collision_edges` SHALL require `document_id`, `expected_revision` and a nonempty bounded array of ordered endpoint pairs with material or unique existing IDs respectively. Each success SHALL return affected IDs, resulting count and revision and produce one shared undo entry.
+
+#### Scenario: Append walls
+
+- **WHEN** two valid edges are submitted together
+- **THEN** the tool appends them in order, returns their new IDs and exposes both to listing, overlay and contact probes
+
+#### Scenario: Delete nonadjacent records
+
+- **WHEN** a client deletes two records by current IDs
+- **THEN** the tool returns deleted IDs in the previous numbering, compacts survivors in order and clears or remaps the selection without retargeting it
+
+#### Scenario: Reject an unsafe edit
+
+- **WHEN** the context is stale, EDG absent, an ID duplicate or missing, an endpoint invalid or collapsed, material unsupported, a limit exceeded or no usable wall would remain
+- **THEN** the tool identifies the failure and leaves all edges, revision, selection and history unchanged
+
+### Requirement: Commit heterogeneous MCP edits atomically
+
+`batch_edit` SHALL require `document_id`, `expected_revision` and 1–256 ordered `operations` tagged by `tool` with `arguments`. It SHALL support `move_camera`, `move_object`, `rotate_object`, `delete_object`, `replace_collision_edges` and `assign_surfaces` under their existing constraints. It SHALL return the document ID, final revision, `changed` and ordered step results. No intermediate state SHALL be visible.
+
+#### Scenario: Commit mixed changes
+
+- **WHEN** a valid batch moves a placement, rotates that placement and changes an edge
+- **THEN** the rotation preserves the move, one revision is added and one Undo or Redo traverses the whole batch
+
+#### Scenario: Fail after a valid prefix
+
+- **WHEN** a later step targets an object deleted earlier in the batch
+- **THEN** the error includes the zero-based failing index, tool and cause and preserves the original state, selection, dirty flags, revision and both stacks
+
+#### Scenario: Cancel the net effect
+
+- **WHEN** valid operations restore all touched fields to their initial values
+- **THEN** `changed` is false and revision, undo and redo are unchanged
+
+#### Scenario: Reject an unsafe envelope
+
+- **WHEN** the target is stale, the list is empty or oversized, or an operation requests nesting or a file write
+- **THEN** the request fails without edits or external effects and identifies the offending step when applicable
+
+### Requirement: Preview models and textures through MCP
+
+`get_asset_preview` SHALL take `document_id`, `expected_revision`, optional `max_dimension` (1–2048) and either `kind=model` with `asset_tag` or `kind=texture` with `texture_name`. It SHALL return a single inline PNG with the resolved target, document ID, revision and pixel dimensions without altering the viewport, selection, document, history or disk.
+
+#### Scenario: Frame a library model
+
+- **WHEN** a client requests a drawable library tag
+- **THEN** the complete model appears in isolation at a repeatable angle with current materials and no other placements
+
+#### Scenario: Inspect replacement pixels
+
+- **WHEN** a client requests a named texture after replacement and again at the revision after Undo
+- **THEN** the first image reflects the replacement and the second the restored pixels, with alpha preserved and original source dimensions reported for each effective image
+
+#### Scenario: Reject unusable targets
+
+- **WHEN** the context is stale, target ambiguous or missing, mesh undrawable, size invalid or required rendering unavailable
+- **THEN** a structured error identifies the cause without returning a placeholder or prior preview
+
+### Requirement: Capture the live editor viewport through MCP
+
+`get_viewport_screenshot` SHALL return one inline `image/png` block and `document_id`, `track_id`, `revision`, `width` and `height` for the next complete active viewport. Optional `document_id` and `expected_revision` SHALL be checked together when supplied. The tool SHALL accept optional `max_dimension` from 1 to 2048 and preserve orientation and aspect ratio. It SHALL leave view, selection, history, document and files unchanged.
+
+#### Scenario: Inspect a committed edit
+
+- **WHEN** a client requests an image after an object move with the returned revision
+- **THEN** the image shows the new placement from the current view, including visible selection and viewport overlays, without controls outside the viewport
+
+#### Scenario: Exclude unrelated pixels
+
+- **WHEN** a high-DPI viewport is resized or partially covered by a dialog
+- **THEN** the response contains only correctly clipped viewport pixels or a structured unavailable error without an image
+
+#### Scenario: Reject stale frames
+
+- **WHEN** the document changes between request and reply
+- **THEN** a conflict is returned without an image
+
+#### Scenario: Handle unavailable capture
+
+- **WHEN** no document, an active drag, busy queue, missing renderer, invalid size, resource limit or deadline prevents capture
+- **THEN** the client receives a bounded structured failure and subsequent captures remain possible
+
+### Requirement: List the selected installation through MCP
+
+`list_tracks` SHALL return sorted editable IDs, stock or Track Loader origin, active ID if any and a catalogue token without opening a track, changing history or accepting a filesystem path.
+
+#### Scenario: Mixed catalogue
+
+- **WHEN** a stock track, a valid package without cameras and malformed or conflicting packages coexist
+- **THEN** the result matches desktop discovery and includes the valid package only once alongside the stock track
+
+#### Scenario: No installation selected
+
+- **WHEN** the editor has no selected installation
+- **THEN** the call reports `no_installation` and does not search the machine
+
+### Requirement: Switch the active track through MCP
+
+`open_track` SHALL require a listed ID, current catalogue token and matching active document identity and revision or explicit absence. It SHALL open a fresh document and viewport only for a clean, idle editor, without writing to disk or joining a batch.
+
+#### Scenario: Successful switch
+
+- **WHEN** the client opens a discovered package with no cameras from a clean session
+- **THEN** the editor uses manifest filenames, replaces the viewport, resets selection and history, returns a fresh UUID and revision, and rejects edits addressed to the previous UUID
+
+#### Scenario: Switch with an untouched selection
+
+- **WHEN** the current document is clean and the selected item's inspector fields are unchanged
+- **THEN** opening another track clears selection and displays the new camera and object counts
+- **AND** unapplied field edits still block switching
+
+#### Scenario: Refuse replacement
+
+- **WHEN** the catalogue or document changed, an edit or dialog is pending, the document is dirty or the ID is unknown
+- **THEN** the call reports the reason without showing a confirmation dialog or changing the active session
+
+#### Scenario: Read-only failure
+
+- **WHEN** a recovery journal requires action, a resource fails to load or preview construction fails
+- **THEN** the previous document, history, viewport and installation files remain intact and the client receives an actionable error
+
+### Requirement: Patch existing environment records through MCP
+
+`set_environment` SHALL accept a nonempty named patch with document ID and expected revision. The editor context SHALL identify verified controls, selectors, bounds, units and current values or explain why editing is unavailable. A verified fixture SHALL support sun lighting direction through sun offsets, sky colour endpoints, scene and sky fog, rain and snow.
+
+#### Scenario: Edit several controls
+
+- **WHEN** a current request changes sun offset, a sky colour, scene fog and rain at an existing weather key
+- **THEN** the response reports resulting values and revision, the change forms one undoable edit and untouched keys, sky fog and snow remain unchanged
+
+#### Scenario: Change the full weather curve
+
+- **WHEN** a client applies snow to all existing weather keys
+- **THEN** every selected key changes without inserting keys or altering key positions
+
+#### Scenario: Reject an unsafe edit
+
+- **WHEN** the revision is stale, the sky group is incomplete, a field or layout is unsupported, selectors overlap or one value is out of range
+- **THEN** the response identifies the problem and leaves all resource bytes, history and revision unchanged
+
+### Requirement: Preserve environment changes through staging and export
+
+The editor SHALL stage edited sky bytes with their complete sky group, propagate them into eligible Track Loader exports under the expected resource names, preserve all unrelated data and leave the source installation unchanged.
+
+#### Scenario: Round-trip a patch
+
+- **WHEN** a patched document is staged and an eligible package is exported and reopened
+- **THEN** decoded values match the patch, untouched binary spans and companion files are byte-identical and no environment texture archive changed
+
+#### Scenario: Undo and redo before staging
+
+- **WHEN** the environment patch is undone and then redone
+- **THEN** snapshots after each operation respectively contain the original and the edited sky bytes
+
+#### Scenario: Source drift
+
+- **WHEN** a sky resource changes externally after editing
+- **THEN** publication is refused with a resource diagnostic and the pending patch is retained
+
+### Requirement: Bound and cancel path preparation through MCP
+
+The editor SHALL prepare a self-contained high-resolution local model through a single path request without increasing the inline GLB limits. Preparation SHALL be cancellable before committing the edit and SHALL recheck the document revision.
+
+#### Scenario: Accept one source file
+
+- **WHEN** the local GLB exceeds one decode window but fits the path and active document budgets
+- **THEN** inspection and import use the same plan and report the decoded mip workload
+- **AND** one successful import adds one revision for all groups
+
+#### Scenario: Cancel while preparing
+
+- **WHEN** the worker observes cancellation before it publishes the edit
+- **THEN** the editor discards the prepared data and retains the old revision, history and resources
+
+### Requirement: Update an authored circuit through MCP
+
+`update_circuit` SHALL require `document_id`, `expected_revision` and a complete replacement route in game-space metres for the active generated circuit. It SHALL preserve identity and unrelated edits and return changed status, revision and slice count. It SHALL NOT publish files.
+
+#### Scenario: Regenerate a route
+
+- **WHEN** a valid route with compatible dependencies changes
+- **THEN** the viewport and collision reflect the new road at one new revision and one Undo or Redo switches the complete state
+
+#### Scenario: Keep identical data
+
+- **WHEN** an equivalent unchanged route is submitted
+- **THEN** the result indicates no change and preserves revision and history
+
+#### Scenario: Protect existing work
+
+- **WHEN** the document is stale or lacks a valid marker, route shapes are mixed, a bend folds, or dependent edits cannot be preserved
+- **THEN** the tool reports the conflict or failing dependency and leaves the document, history and packages intact
+
+### Requirement: Install a Track Loader archive into managed staging via MCP
+
+`install_track` SHALL publish one validated schema 1 ZIP from the configured inbox into a separate configured staging root only. It SHALL check the expected digest, refuse overwrite, preserve declared filenames and return a durable receipt, ID, relative location and warnings. No game files, plugins or document state SHALL change. It SHALL require a supported Track Loader target profile and report the checked profile, compatibility findings and runtime prerequisites.
+
+#### Scenario: Stage a valid export
+
+- **WHEN** the archive has custom resource names and a complete optional sky group
+- **THEN** the staged package is discoverable by the loader package reader with the original bytes and a receipt valid across editor restarts
+
+#### Scenario: Reject unsafe input
+
+- **WHEN** the target overlaps a game directory, a name aliases another entry, a path escapes, a link intervenes, a limit is exceeded or the digest differs
+- **THEN** the operation reports the cause and publishes nothing
+
+#### Scenario: Reject validation or destination conflicts
+
+- **WHEN** the manifest or resources fail validation or the ID or directory already exists
+- **THEN** the result identifies the failure and leaves all existing packages unchanged
+
+#### Scenario: Incompatible loader
+
+- **WHEN** the requested profile cannot read the manifest metadata or texture sizes
+- **THEN** the tool identifies the unsupported feature and publishes nothing without silently changing the archive
+
+### Requirement: Remove only intact managed packages via MCP
+
+`uninstall_track` SHALL accept a matching receipt and track ID only, verify the entire installation against the recorded inventory and remove only that managed package. Both tools SHALL reject batch execution and recover interruptions without exposing incomplete packages.
+
+#### Scenario: Remove the managed copy
+
+- **WHEN** a matching, unchanged installation is removed
+- **THEN** the package disappears from staging, its receipt is retired and the archive, siblings and game remain unchanged
+
+#### Scenario: Refuse ambiguous ownership
+
+- **WHEN** the receipt is unknown or reused, the root or ID differs, or any file was added, removed, replaced by a link or modified
+- **THEN** the tool reports a conflict and removes nothing
+
+#### Scenario: Recover a failed transaction
+
+- **WHEN** the process stops during publication or removal
+- **THEN** recovery reconciles the recorded operation to an intact managed package or its absence without touching unmanaged data

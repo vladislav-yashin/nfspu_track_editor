@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::{
     circuit_gameplay::{PrimitiveSurfaceAssignment, SurfaceAssignment, SurfaceEntry},
     collision_edges::{self, CollisionEdges},
-    collision_probe,
+    collision_probe, environment,
     file_transaction::{self, PendingWrite},
     import::TrackFiles,
     mesh_edit::{self, MeshOperation, PrivateMaterialRecord, PrivateMeshAsset},
@@ -59,6 +59,10 @@ struct Move {
 
 enum Edit {
     Camera(Move),
+    Environment {
+        before: environment::State,
+        after: environment::State,
+    },
     Edges(collision_edges::EdgeEdit),
     Compound(Vec<Edit>),
     Gameplay {
@@ -399,6 +403,7 @@ pub struct Document {
     circuit_road_generation: u64,
     pub edges: Option<CollisionEdges>,
     gameplay: Arc<gameplay::GameplayEdits>,
+    environment: Result<environment::State, String>,
     saved_cameras: Option<Saved<Vec<Position>>>,
     saved_scene: Option<Saved<Vec<Option<ObjectTransform>>>>,
     saved_geometry: Option<Saved<BTreeMap<usize, Option<ObjectTransform>>>>,
@@ -516,6 +521,10 @@ pub struct MoveResult {
 }
 
 impl Document {
+    pub(crate) fn installation(&self) -> &Path {
+        &self.installation
+    }
+
     pub fn new(
         installation: PathBuf,
         files: TrackFiles,
@@ -568,6 +577,8 @@ impl Document {
             .collect::<Result<_>>()?;
         Ok(Self {
             id: Uuid::new_v4(),
+            environment: environment::State::load(&installation, &files)
+                .map_err(|error| format!("{error:#}")),
             revision: 0,
             selected: None,
             selected_object_id: None,
@@ -665,6 +676,7 @@ impl Document {
             circuit_road_generation: self.circuit_road_generation,
             edges: self.edges.clone(),
             gameplay: Arc::clone(&self.gameplay),
+            environment: self.environment.clone(),
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
@@ -2228,6 +2240,35 @@ impl Document {
         }
     }
 
+    pub fn environment_context(&self) -> serde_json::Value {
+        match &self.environment {
+            Ok(state) => state.context(),
+            Err(reason) => serde_json::json!({"supported": false, "reason": reason}),
+        }
+    }
+
+    fn environment_changed(&self) -> bool {
+        self.environment
+            .as_ref()
+            .is_ok_and(environment::State::changed)
+    }
+
+    pub fn set_environment(&mut self, patch: environment::Patch) -> Result<bool> {
+        let before = self
+            .environment
+            .as_ref()
+            .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+        let Some(after) = before.patched(patch)? else {
+            return Ok(false);
+        };
+        before.check_source(&self.installation, &self.files)?;
+        self.commit(Edit::Environment {
+            before: before.clone(),
+            after,
+        });
+        Ok(true)
+    }
+
     pub fn selected_camera(&self) -> Option<&Camera> {
         self.selected.and_then(|id| self.cameras.get(id))
     }
@@ -2492,6 +2533,12 @@ impl Document {
                     self.selected_edge = selection;
                 }
             }
+            Edit::Environment {
+                ref before,
+                ref after,
+            } => {
+                self.environment = Ok(if forward { after } else { before }.clone());
+            }
             Edit::Gameplay {
                 ref before,
                 ref after,
@@ -2644,7 +2691,10 @@ impl Document {
     /// answer would be meaningless. Use [`WorkingState::differs_from`] before
     /// publishing a prepared batch instead.
     pub fn has_unsaved_changes(&self) -> bool {
-        self.has_in_place_changes() || self.has_edge_changes() || self.gameplay.changed()
+        self.has_in_place_changes()
+            || self.has_edge_changes()
+            || self.gameplay.changed()
+            || self.environment_changed()
     }
 
     /// Compares the state that the batch edit allowlist can change. Revision,
@@ -2828,7 +2878,7 @@ impl Document {
 
     pub fn can_stage_track(&self) -> bool {
         self.can_import_objects()
-            || (self.gameplay.changed() && self.textures.is_some())
+            || ((self.gameplay.changed() || self.environment.is_ok()) && self.textures.is_some())
             || (self.edges.is_some() && self.files.edg.is_some() && self.textures.is_some())
     }
 
@@ -3028,17 +3078,21 @@ impl Document {
                     paths.push(path);
                 }
             }
-            paths.extend(
-                crate::circuit::SKY_EXTENSIONS
-                    .iter()
-                    .filter_map(|extension| {
-                        let path = crate::circuit::sky_path(&self.files.id, extension);
-                        self.files
-                            .source_path(&path)
-                            .is_some_and(|source| self.installation.join(source).is_file())
-                            .then_some(path)
-                    }),
-            );
+            // Unrecognised skies still pass through the existing whole-group
+            // validation. Editable groups use the verified snapshot below.
+            if self.environment.is_err() {
+                paths.extend(
+                    crate::circuit::SKY_EXTENSIONS
+                        .iter()
+                        .filter_map(|extension| {
+                            let path = crate::circuit::sky_path(&self.files.id, extension);
+                            self.files
+                                .source_path(&path)
+                                .is_some_and(|source| self.installation.join(source).is_file())
+                                .then_some(path)
+                        }),
+                );
+            }
             for path in paths {
                 let source = self
                     .files
@@ -3048,6 +3102,9 @@ impl Document {
                     .with_context(|| format!("Missing circuit resource {}", path.display()))?;
                 resources.push((path, bytes));
             }
+        }
+        if let Ok(state) = &self.environment {
+            resources.extend(state.snapshot(&self.installation, &self.files)?);
         }
         let snapshot = tempfile::Builder::new()
             .prefix(".track-pending-")
@@ -3141,6 +3198,12 @@ impl Document {
             && edges.changed()
         {
             add_edit(path, edges.serialize()?)?;
+        }
+        if let Ok(state) = &self.environment {
+            for (native, bytes) in state.snapshot(&self.installation, &self.files)? {
+                let relative = package.resource(&native).context("Missing Sky resource")?;
+                add_edit(relative, bytes)?;
+            }
         }
         for (native, name) in package.manifest.files() {
             let relative = package
@@ -3397,6 +3460,12 @@ impl Document {
 
     pub fn save_changes(&mut self) -> SaveReport {
         let mut report = SaveReport::default();
+        if self.environment_changed() {
+            report.failed.push(
+                "Pending environment edits require Stage track or a Track Loader export".to_owned(),
+            );
+            return report;
+        }
         if self.circuit_road.is_some() {
             report
                 .failed
@@ -11967,6 +12036,217 @@ pub(crate) mod tests {
         assert!(!document.has_unsaved_changes());
         assert_eq!(document.history_lengths(), (0, 0));
         document
+    }
+
+    #[test]
+    fn environment_stock_staging_and_source_drift() {
+        use crate::circuit::{marker, sky_path};
+        let root = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        circuit_template(root.path());
+        fs::remove_file(root.path().join(marker("coastal"))).unwrap();
+        let sky = |ext| sky_path("coastal", ext);
+        write_resource(root.path(), &sky("bin"), &environment::fixture());
+        let mut doc = reopen_circuit(root.path(), "coastal");
+        assert!(!doc.is_generated_circuit());
+        let patch = || serde_json::from_value(serde_json::json!({"sun_offset":[20,30]})).unwrap();
+        doc.set_environment(patch()).unwrap();
+        let staged = doc.stage_track(output.path()).unwrap();
+        let edited = fs::read(staged.join(sky("bin"))).unwrap();
+        assert_eq!(
+            nfs_formats::sky::SkyBin::parse(&edited).unwrap().sun_offset,
+            [20., 30.]
+        );
+        for ext in ["fsh", "txt"] {
+            assert_eq!(
+                fs::read(staged.join(sky(ext))).unwrap(),
+                fs::read(root.path().join(sky(ext))).unwrap()
+            );
+        }
+        assert!(doc.has_unsaved_changes());
+        doc.undo();
+        let undone = doc.stage_track(output.path()).unwrap();
+        assert_eq!(
+            fs::read(undone.join(sky("bin"))).unwrap(),
+            environment::fixture()
+        );
+        doc.redo();
+        let redone = doc.stage_track(output.path()).unwrap();
+        assert_eq!(fs::read(redone.join(sky("bin"))).unwrap(), edited);
+        assert_eq!(
+            fs::read(root.path().join(sky("bin"))).unwrap(),
+            environment::fixture()
+        );
+        for ext in ["bin", "fsh", "txt"] {
+            let path = root.path().join(sky(ext));
+            let original = fs::read(&path).unwrap();
+            fs::write(&path, vec![0; original.len()]).unwrap();
+            let error = doc.stage_track(output.path()).unwrap_err();
+            assert!(
+                error.to_string().contains(&format!("coastal.{ext}")),
+                "{error:#}"
+            );
+            assert_eq!(doc.revision(), 3);
+            assert!(doc.has_unsaved_changes());
+            fs::write(&path, original).unwrap();
+        }
+        fs::remove_file(root.path().join(sky("txt"))).unwrap();
+        assert!(doc.stage_track(output.path()).is_err());
+        assert_eq!(fs::read_dir(output.path()).unwrap().count(), 3);
+        let mut incomplete = reopen_circuit(root.path(), "coastal");
+        assert_eq!(incomplete.environment_context()["supported"], false);
+        assert!(
+            incomplete
+                .set_environment(patch())
+                .unwrap_err()
+                .to_string()
+                .contains("coastal.txt")
+        );
+        assert_eq!(incomplete.history_lengths(), (0, 0));
+    }
+
+    #[test]
+    fn environment_reopens_generated_and_aliased_loader_exports() {
+        use crate::{
+            circuit,
+            enhanced_export::{Metadata, tests::unzip},
+            import::package_track_path,
+        };
+        use serde_json::json;
+        let template = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        circuit_template(template.path());
+        write_resource(
+            template.path(),
+            &circuit::sky_path("coastal", "bin"),
+            &environment::fixture(),
+        );
+        let route = circuit::tests::oval();
+        let id = &route.id;
+        let metadata = Metadata::for_id(id);
+        let source =
+            circuit::generate(&route, template.path(), "coastal", output.path(), &[]).unwrap();
+        let mut doc = reopen_circuit(&source, id);
+        let patch =
+            |rain| serde_json::from_value(json!({"weather":[{"key":"all","rain":rain}]})).unwrap();
+        doc.set_environment(patch(0.5)).unwrap();
+        let staged = doc.stage_track(output.path()).unwrap();
+        let sky = |ext| circuit::sky_path(id, ext);
+        let bytes = fs::read(staged.join(sky("bin"))).unwrap();
+        let env = fs::read(source.join(package_track_path(id, ".env"))).unwrap();
+        assert_eq!(
+            fs::read(staged.join(package_track_path(id, ".env"))).unwrap(),
+            env
+        );
+        assert_eq!(
+            reopen_circuit(&staged, id).environment_context()["weather"][0]["rain"],
+            0.5
+        );
+        let unpack = |archive: &Path| {
+            let root = tempfile::tempdir().unwrap();
+            for (name, data) in unzip(&fs::read(archive).unwrap()) {
+                write_resource(root.path(), Path::new(&name), &data);
+            }
+            root
+        };
+        let export = doc
+            .export_enhanced_package(output.path(), &metadata)
+            .unwrap();
+        assert!(doc.has_unsaved_changes());
+        let installed = unpack(&export.archive);
+        let dir = installed.path().join("CustomTracks").join(id);
+        let mut manifest = export.manifest;
+        for (resource, ext) in [
+            ("sky_geometry", "bin"),
+            ("sky_config", "txt"),
+            ("sky_textures", "fsh"),
+            ("environment", "env"),
+        ] {
+            let name = &mut manifest["resources"][resource];
+            let renamed = format!("custom.{ext}");
+            fs::rename(dir.join(name.as_str().unwrap()), dir.join(&renamed)).unwrap();
+            *name = json!(renamed);
+        }
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(fs::read(dir.join("custom.bin")).unwrap(), bytes);
+        let mut loaded = reopen_circuit(installed.path(), id);
+        assert!(!loaded.is_generated_circuit());
+        assert_eq!(loaded.environment_context()["weather"][1]["rain"], 0.5);
+        loaded.set_environment(patch(1.)).unwrap();
+        let exported = loaded
+            .export_enhanced_package(output.path(), &metadata)
+            .unwrap();
+        assert_eq!(exported.manifest["resources"], manifest["resources"]);
+        let round_trip = unpack(&exported.archive);
+        let other = round_trip.path().join("CustomTracks").join(id);
+        assert_eq!(
+            reopen_circuit(round_trip.path(), id).environment_context()["weather"][1]["rain"],
+            1.
+        );
+        for ext in ["txt", "fsh"] {
+            assert_eq!(
+                fs::read(other.join(format!("custom.{ext}"))).unwrap(),
+                fs::read(source.join(sky(ext))).unwrap()
+            );
+        }
+        assert_eq!(fs::read(other.join("custom.env")).unwrap(), env);
+        assert_eq!(fs::read(dir.join("custom.bin")).unwrap(), bytes);
+        assert_eq!(
+            fs::read(source.join(sky("bin"))).unwrap(),
+            environment::fixture()
+        );
+        fs::write(dir.join("custom.txt"), b"drift").unwrap();
+        assert!(
+            loaded
+                .export_enhanced_package(output.path(), &metadata)
+                .is_err()
+        );
+        assert!(loaded.has_unsaved_changes());
+        fs::write(source.join(sky("fsh")), b"drift").unwrap();
+        assert!(
+            doc.export_enhanced_package(output.path(), &metadata)
+                .is_err()
+        );
+        assert!(doc.has_unsaved_changes());
+    }
+
+    #[test]
+    #[ignore = "Requires an isolated Coastal installation and separate staging folder"]
+    fn environment_coastal_replay_snapshots() {
+        use serde_json::json;
+        let root = PathBuf::from(std::env::var_os("TRACK_EDITOR_ENVIRONMENT_FIXTURE").unwrap());
+        let output = PathBuf::from(std::env::var_os("TRACK_EDITOR_ENVIRONMENT_STAGE").unwrap());
+        let mut doc = reopen_circuit(&root, "coastal");
+        for (name, patch) in [
+            ("sun", json!({"sun_offset":[250,100]})),
+            (
+                "colour",
+                json!({"colours":(0..3).map(|record| json!({"record":record,"view":"main","top":[5,220,15],"bottom":[5,220,15]})).collect::<Vec<_>>()}),
+            ),
+            (
+                "fog",
+                json!({"weather":[{"key":"all","scene_fog":{"strength":0.25,"rgb":[45,145,240]}}]}),
+            ),
+            (
+                "sky_fog",
+                json!({"weather":[{"key":"all","sky_fog":{"strength":0.25,"rgb":[80,210,120]}}]}),
+            ),
+            ("rain", json!({"weather":[{"key":"all","rain":1}]})),
+            ("snow", json!({"weather":[{"key":"all","snow":1}]})),
+        ] {
+            assert!(
+                doc.set_environment(serde_json::from_value(patch).unwrap())
+                    .unwrap()
+            );
+            let staged = doc.stage_track(&output).unwrap();
+            eprintln!("{name} {}", staged.display());
+            doc.undo();
+            assert!(!doc.has_unsaved_changes());
+        }
     }
 
     fn replace_circuit_route(document: &mut Document, route: &crate::circuit::Circuit) {

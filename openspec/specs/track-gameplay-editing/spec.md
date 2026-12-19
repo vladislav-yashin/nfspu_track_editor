@@ -30,7 +30,7 @@ The editor SHALL expose the drivable surface type of road sections and allow an 
 
 ### Requirement: Replace collision edges in a batch
 
-The editor SHALL allow an author to replace the endpoints or wall material of multiple existing EDG records in one edit. The operation SHALL validate every record before applying any change, preserve the EDG header, record order, and bytes outside changed fields, and SHALL NOT add or remove records in this change.
+The editor SHALL allow an author to replace the endpoints or wall material of multiple existing EDG records in one edit. The operation SHALL validate every record before applying any change, preserve the EDG header, record order, and bytes outside changed fields, and SHALL NOT add or remove records through replacement.
 
 #### Scenario: Apply a valid batch
 
@@ -47,8 +47,8 @@ The editor SHALL allow an author to replace the endpoints or wall material of mu
 
 #### Scenario: Reject adding or removing records
 
-- **WHEN** a request attempts to add or delete an EDG record
-- **THEN** the editor reports that record addition and removal are unavailable
+- **WHEN** a replacement request attempts to add or delete an EDG record
+- **THEN** the editor reports that record addition and removal are unavailable through replacement
 - **AND** the existing EDG remains unchanged
 
 ### Requirement: Set the start position and direction
@@ -136,3 +136,13 @@ The editor SHALL expose a read-only collision probe for a game-space point and o
 - **WHEN** no EDG record crosses the tested segment or the normal velocity does not point into the wall
 - **THEN** the probe reports no contact
 - **AND** it leaves the document unchanged
+
+### Requirement: Change collision edge membership
+
+The editor SHALL support separate append and delete operations on existing EDG data with shared history and staging-only persistence. It SHALL preserve the header, survivor order and untouched record bytes.
+
+#### Scenario: Stage and revert a topology edit
+
+- **WHEN** an author adds and removes edges, stages valid data and undoes both edits
+- **THEN** the snapshot contains the edited sequence, the source is unchanged and restaging the reverted sequence recovers the original bytes
+- **AND** Redo restores the same sequence and barrier validation still applies
