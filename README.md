@@ -150,6 +150,12 @@ openspec validate --specs --strict
 
 The OpenSpec CLI is optional for using the editor; it validates the specifications under `openspec/`. Tests that need a game installation are marked `ignore` and describe their environment variables in the sections above.
 
+## GitHub Actions
+
+Pushes to `main`, pull requests to `main`, and manual runs validate the specifications, check formatting, run Clippy and tests, and build the Windows x64 editor. The [workflow](.github/workflows/windows.yml) pins the [Track Loader release](https://github.com/vladislav-yashin/nfs5_track_loader/releases/tag/v0.1.0-beta.1) by SHA-256. Packaging verifies the complete ASI inside the EXE. Download the ZIP and its checksum from the **windows-x64** artifact.
+
+To publish a GitHub Release, push a tag matching the package version in `Cargo.toml` with a leading `v`. A tag such as `v0.1.0-beta.1` requires package version `0.1.0-beta.1` and creates a prerelease. A failed check blocks publication. The ZIP includes editor and loader sources, guides, and loader notices.
+
 ## Dependencies and distribution
 
 The editor uses the Open-Unleashed Rust asset loader and scene parser pinned in `Cargo.toml`. Its OpenGL viewport uses the decoded track meshes and textures alongside the camera inspector and MCP controls.
