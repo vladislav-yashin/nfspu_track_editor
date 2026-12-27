@@ -5191,7 +5191,7 @@ impl EditorTools {
 impl ServerHandler for EditorTools {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("porsche-track-editor", env!("CARGO_PKG_VERSION")),
+            Implementation::new("nfspu-track-editor", env!("CARGO_PKG_VERSION")),
         )
     }
 }
@@ -7821,7 +7821,7 @@ mod tests {
     }
 
     #[test]
-    fn readme_update_circuit_example_matches_http_responses() {
+    fn circuits_guide_update_circuit_example_matches_http_responses() {
         use crate::{
             circuit::{generate, tests::oval},
             document::tests::{circuit_template, reopen_circuit, with_unchanged_sources},
@@ -7840,12 +7840,12 @@ mod tests {
         let context = call(2, "tools/call", json!({"name": "get_editor_context"}));
         let context = &context["result"]["structuredContent"];
 
-        let example = include_str!("../README.md")
+        let example = include_str!("../docs/CIRCUITS.md")
             .split_once("#### Example: Widen the test oval")
-            .unwrap()
+            .expect("missing update_circuit example in the circuits guide")
             .1
             .split_once("### Export a Track Loader package")
-            .unwrap()
+            .expect("missing section after the update_circuit example")
             .0;
         let [mut request, mut changed, mut unchanged]: [Value; 3] = example
             .split("```json")
@@ -14500,6 +14500,24 @@ mod tests {
             }),
         );
         assert_ne!(imported["isError"], true, "{imported:#}");
+        // The template may already use i000 or i001. Follow each placement's
+        // actual binding through staging instead of assuming allocator offsets.
+        let texture_name = |request_id, placement: &Value| {
+            let result = tool(
+                request_id,
+                "list_object_textures",
+                json!({"document_id": context["document_id"], "object_id": placement}),
+            );
+            assert_ne!(result["isError"], true, "{result:#}");
+            let textures = result["structuredContent"]["textures"].as_array().unwrap();
+            assert_eq!(textures.len(), 1);
+            textures[0]["name"].as_str().unwrap().to_owned()
+        };
+        let props = &large["structuredContent"]["placement_ids"];
+        let prop_texture = texture_name(17, &props[0]);
+        assert_eq!(texture_name(18, &props[1]), prop_texture);
+        let road_texture = texture_name(19, &imported["structuredContent"]["placement_ids"][0]);
+        assert_ne!(road_texture, prop_texture);
         let staged = tool(
             8,
             "stage_track",
@@ -14541,7 +14559,7 @@ mod tests {
         let (index, cutout) = staged_materials
             .iter()
             .enumerate()
-            .find(|(_, material)| material.texture == *b"i001")
+            .find(|(_, material)| material.texture == road_texture.as_bytes())
             .unwrap();
         assert_eq!(cutout.flags, template.flags & !0xf);
         assert_eq!(cutout.address, [0, 1]);
@@ -14561,7 +14579,8 @@ mod tests {
                 .world
                 .iter()
                 .flat_map(|article| article.meshes())
-                .filter(|mesh| staged_materials[usize::from(mesh.material)].texture == *b"i000")
+                .filter(|mesh| staged_materials[usize::from(mesh.material)].texture
+                    == prop_texture.as_bytes())
                 .map(|mesh| mesh.mesh.indices.len() / 3)
                 .sum::<usize>(),
             96_000,
@@ -14569,7 +14588,7 @@ mod tests {
         let texture = staged_asset
             .textures
             .iter()
-            .find(|image| image.name == "i001")
+            .find(|image| image.name == road_texture)
             .unwrap();
         assert!(texture.has_alpha);
         assert_eq!(texture.mips[0][3], 0);

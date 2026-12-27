@@ -16,7 +16,7 @@ Delete token generation, the authorization middleware, and the copy-token contro
 
 ### Persist the MCP port
 
-Store `mcp_port` in a JSON settings file in the user configuration directory: `%APPDATA%\PorscheTrackEditor\settings.json` on Windows, and `$XDG_CONFIG_HOME` or `~/.config` elsewhere. The setting stays outside the repository.
+Store `mcp_port` in a JSON settings file in the user configuration directory: `%APPDATA%\NFSPUTrackEditor\settings.json` on Windows, and `$XDG_CONFIG_HOME` or `~/.config` elsewhere. The setting stays outside the repository.
 
 When no port is saved, bind port 0, read the assigned port, and save it. When a port is saved, bind that exact port. If the port is unavailable, fail the start request and keep the saved value; the user can change it in the MCP menu.
 

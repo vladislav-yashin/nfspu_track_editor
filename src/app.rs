@@ -278,7 +278,7 @@ pub fn run(installation: Option<PathBuf>, track_id: Option<String>) -> Result<()
         ..Default::default()
     };
     eframe::run_native(
-        "Porsche Track Editor",
+        "NFSPU Track editor",
         options,
         Box::new(move |creation| {
             let mut editor = Editor::new(creation);
@@ -1623,7 +1623,7 @@ impl Editor {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(
-                    "Players need nfs5_custom_tracks.asi. The ZIP includes the loader requirements and installation instructions.",
+                    "Players need nfs5_track_loader.asi. The ZIP includes the loader requirements and installation instructions.",
                 )
                 .color(palette.muted),
             );

@@ -23,7 +23,7 @@ use std::{
 const ENHANCED: &str = "nfs5_enhanced.asi";
 pub const ENHANCED_RELEASES: &str = "https://github.com/iArtorias/nfs5_enhanced/releases";
 pub(crate) const BUNDLED_LOADER: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/nfs5_custom_tracks.asi"));
+    include_bytes!(concat!(env!("OUT_DIR"), "/nfs5_track_loader.asi"));
 
 #[derive(Debug)]
 pub struct MissingEnhanced(PathBuf);

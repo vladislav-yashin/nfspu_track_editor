@@ -2,7 +2,7 @@
 
 ## 1. Baseline evidence
 
-- [x] 1.1 Build the current tree with `cargo build --release --locked` and record the size of `target/release/porsche-track-editor.exe`; verification: the recorded value reproduces the 45,896,750 B baseline (a few kilobytes of drift is acceptable and is noted).
+- [x] 1.1 Build the current tree with `cargo build --release --locked` and record the size of `target/release/nfspu-track-editor.exe`; verification: the recorded value reproduces the 45,896,750 B baseline (a few kilobytes of drift is acceptable and is noted).
 - [x] 1.2 Inspect the PE headers of that build and record `PointerToSymbolTable`, `NumberOfSymbols`, and the raw sizes of `.text`, `.rdata`, `.xdata`, and `.pdata`; verification: the symbol table holds roughly 119,834 entries and about 14.7 MB, and the sections sum to roughly 31.2 MB.
 
 ## 2. Candidate measurements
@@ -16,7 +16,7 @@
 ## 3. Apply the profile
 
 - [x] 3.1 Add the `[profile.release]` section with the chosen values to `Cargo.toml` and build with `cargo build --release --locked`; verification: the build succeeds, the executable is at most 30 MB, and its PE `PointerToSymbolTable` is zero.
-- [x] 3.2 Run the stripped release binary's inspection mode, `target\release\porsche-track-editor.exe --inspect "<game-installation>"`, and verify it lists track IDs and exits successfully.
+- [x] 3.2 Run the stripped release binary's inspection mode, `target\release\nfspu-track-editor.exe --inspect "<game-installation>"`, and verify it lists track IDs and exits successfully.
 - [x] 3.3 Document the release build expectations in `README.md` (size-optimized, stripped, slower clean build, unsymbolized shipped backtraces) and verify the documented `cargo build --release --locked` command still builds the described artifact.
 
 ## 4. Verification
@@ -28,7 +28,7 @@
 ## Measured results
 
 Recorded on `x86_64-pc-windows-gnu`, rustc 1.99.1, 25 November 2026. Sizes are bytes of
-`target/release/porsche-track-editor.exe`. PE figures come from the COFF file header and
+`target/release/nfspu-track-editor.exe`. PE figures come from the COFF file header and
 section table of the image named in the row.
 
 | Step | Profile | Executable size | PE notes |

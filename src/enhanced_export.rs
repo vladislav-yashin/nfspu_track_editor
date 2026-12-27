@@ -26,7 +26,7 @@ pub(crate) const PACKAGE_ROOT: &str = "CustomTracks";
 pub(crate) const MANIFEST: &str = "manifest.json";
 pub(crate) const README: &str = "README.txt";
 pub(crate) const ALTERNATE_README: &str = "TRACK-LOADER-README.txt";
-pub const LOADER: &str = "nfs5_custom_tracks.asi";
+pub const LOADER: &str = "nfs5_track_loader.asi";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, rmcp::schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]

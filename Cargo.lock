@@ -2482,7 +2482,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "porsche-track-editor"
+name = "nfspu-track-editor"
 version = "0.1.0"
 dependencies = [
  "anyhow",

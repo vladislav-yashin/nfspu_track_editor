@@ -22,7 +22,7 @@ The editor SHALL export a ZIP whose root mirrors the game root and contains `Cus
 
 - **WHEN** the editor writes the archive
 - **THEN** the archive does not contain an ASI file
-- **AND** the README states that NFS5 Enhanced and `nfs5_custom_tracks.asi` are required, names the supported manifest schema and the racing-line resources the package declares, and gives the extraction steps
+- **AND** the README states that NFS5 Enhanced and `nfs5_track_loader.asi` are required, names the supported manifest schema and the racing-line resources the package declares, and gives the extraction steps
 - **AND** the result identifies the loader file as an external requirement
 
 ### Requirement: Author package metadata

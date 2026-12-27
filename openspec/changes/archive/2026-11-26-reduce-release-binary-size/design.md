@@ -2,7 +2,7 @@
 
 ## Context
 
-See `proposal.md` for motivation. The facts that shape the approach come from reading the current release image (`target/release/porsche-track-editor.exe`, built by `cargo build --release --locked` on `x86_64-pc-windows-gnu` with rustc 1.99.1 and no `[profile.release]`):
+See `proposal.md` for motivation. The facts that shape the approach come from reading the current release image (`target/release/nfspu-track-editor.exe`, built by `cargo build --release --locked` on `x86_64-pc-windows-gnu` with rustc 1.99.1 and no `[profile.release]`):
 
 ```
 45,896,750 B total

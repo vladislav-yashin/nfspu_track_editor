@@ -9479,7 +9479,10 @@ pub(crate) mod tests {
         let installed = circuit::install(&route, &source, "coastal")
             .unwrap_or_else(|error| panic!("Could not install fixture: {error:#}"));
         assert_eq!(installed.loader_installed, bundled);
-        let loader = fs::read(root.join(enhanced_export::LOADER)).unwrap();
+        let loader = fs::read(root.join("nfs5_track_loader.asi")).unwrap();
+        if bundled {
+            assert!(loader == track_loader::BUNDLED_LOADER);
+        }
         assert!(!track_loader::ensure_loader(&source.root).unwrap());
         assert_eq!(
             fs::read(root.join(enhanced_export::LOADER)).unwrap(),

@@ -38,6 +38,6 @@ impl Settings {
         let base = env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-        base.map(|base| base.join("PorscheTrackEditor").join("settings.json"))
+        base.map(|base| base.join("NFSPUTrackEditor").join("settings.json"))
     }
 }

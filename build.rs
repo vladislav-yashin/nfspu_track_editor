@@ -6,10 +6,10 @@ fn main() {
     let supplied = env::var_os(SOURCE_VAR).map(PathBuf::from);
     let source = supplied
         .clone()
-        .unwrap_or_else(|| PathBuf::from("../nfs5_track_loader/dist/nfs5_custom_tracks.asi"));
+        .unwrap_or_else(|| PathBuf::from("../nfs5_track_loader/dist/nfs5_track_loader.asi"));
     println!("cargo:rerun-if-changed={}", source.display());
     let output =
-        PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("nfs5_custom_tracks.asi");
+        PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("nfs5_track_loader.asi");
     if source.is_file() || supplied.is_some() {
         fs::copy(&source, output).unwrap_or_else(|error| {
             panic!(
@@ -19,7 +19,7 @@ fn main() {
         });
     } else {
         println!(
-            "cargo:warning=Track Loader ASI was not bundled. Set {SOURCE_VAR} or ship nfs5_custom_tracks.asi next to the editor."
+            "cargo:warning=Track Loader ASI was not bundled. Set {SOURCE_VAR} or ship nfs5_track_loader.asi next to the editor."
         );
         fs::write(output, []).expect("Cannot prepare the optional Track Loader payload");
     }
