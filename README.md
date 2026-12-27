@@ -27,6 +27,10 @@ NFSPU Track editor is a desktop editor for **Need for Speed: Porsche Unleashed**
 
 ## Run on Windows
 
+Download the **win64.zip** package from [GitHub Releases](https://github.com/vladislav-yashin/nfspu_track_editor/releases), extract it and run `nfspu-track-editor.exe`. You need a graphics driver with OpenGL 3.3 support and your own PC v3.5 game files. For the beta, open a separate copy of the game folder because **Save changes** writes directly to it.
+
+### Build from source
+
 Use Rust 1.95 or later, a working Windows Rust linker toolchain, and a graphics driver with OpenGL 3.3 support. With the usual MSVC Rust target, install the C++ build tools and Windows SDK. The GNU Rust target needs MinGW-w64 tools, including `dlltool`, on `PATH`.
 
 ```powershell

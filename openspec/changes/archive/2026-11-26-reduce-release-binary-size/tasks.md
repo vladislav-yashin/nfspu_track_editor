@@ -86,7 +86,7 @@ hash of the dependency graph and therefore rebuilds all 536 crates.
   release-optimized code. Cargo keeps `unwind` for test binaries, so panic reporting is unaffected.
 - `openspec validate reduce-release-binary-size --strict`: valid (`skip_specs`; this change declares
   no spec-level behavior).
-- Release binary on an isolated installation (`E:\Games\test\ui-check-alps`, a copy of the installed
+- Release binary on an isolated installation (`<isolated-game-copy>`, a copy of the installed
   Alps track files): the window opens, the track loads (56 cameras, 1684 objects), and the viewport
   renders the textured road, terrain, and scenery. Confirmed from a `PrintWindow` capture.
 - The interactive save click (task 4.2) was not performed, and the project accepted this evidence by
@@ -94,7 +94,7 @@ hash of the dependency graph and therefore rebuilds all 536 crates.
   file-transaction path runs under the release profile in `cargo test --release --locked`. This
   session cannot drive the GUI: the window can be raised to the foreground, but the viewport reads
   the physical cursor, so posted `WM_LBUTTONDOWN`/`WM_MOUSEMOVE` messages are ignored. Click
-  **Save changes** by hand on `E:\Games\test\ui-check-alps` if a click-through confirmation is ever
+  **Save changes** by hand on `<isolated-game-copy>` if a click-through confirmation is ever
   needed.
 
 ## Workflow follow-up

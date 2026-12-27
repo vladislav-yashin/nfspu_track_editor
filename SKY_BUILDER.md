@@ -85,7 +85,7 @@ input and decoder budget and checks IHDR before allocating any frame buffer.
 To compare with original files, read-only, on a machine with a stock game:
 
 ```powershell
-$env:TRACK_EDITOR_TEST_INSTALLATION = "E:\Games\Need For Speed - Porsche Unleashed"
+$env:TRACK_EDITOR_TEST_INSTALLATION = "<game-installation>"
 cargo test --locked installed_canyon_geometry_layers_and_alps_maps_match -- --ignored
 ```
 
