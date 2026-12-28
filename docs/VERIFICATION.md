@@ -24,3 +24,15 @@ $env:NFS_VIEW = "12"
 1. Record the baseline scene's hash with `Get-FileHash` and save a copy of the scene. Render the baseline at a time when the edited camera is active. Adjust the `--autotest` duration for your replay if necessary.
 2. Open the track from the isolated copy in the editor, edit the camera, and click **Save changes**. Render `<candidate.png>` using the same replay, duration, and camera mode. Check that the framing reflects the edit.
 3. Restore the baseline scene and verify its original hash. Render once more and compare that frame with the baseline.
+
+## Check a native collision edit without launching the game
+
+The default HTTP regression exercises the real localhost MCP endpoint, preview/apply, in-place saving, undo/redo, a staged ZIP, reopening and external conflicts using a synthetic installed track.
+
+For a real asset, first make a **disposable** game root named `native-road-mcp-disposable` containing a copy of the complete original `CustomTracks/<package>` (not a junction or hard link), its valid original CRP markers, and no active installation. Write the exact ASCII text `ephemeral test; no game data is live` (without a newline) into `.isolated-test-only`. Place a JSON array of inspected `GridEdit` requests in `grid-plan.json` in this root. Set `NFSPU_TEST_NATIVE_GAME_ROOT` to this directory and `NFSPU_TEST_NATIVE_TRACK_ID` to the manifest ID. Then:
+
+```text
+cargo test --locked native_road_external_fixture_over_http -- --ignored --nocapture
+```
+
+This opt-in test actually overwrites the disposable package, verifies both persisted digests and checks every requested height after reparsing the saved CRP. Restore the disposable baseline before repeating it. To verify the accelerated visual path independently, compare the pre/post CRPs with the Track Loader package parser and ensure material groups, vertices, indices and draw ranges are identical when the matching marker modes are enabled. This check is not a frame-time benchmark or a substitute for a game drive.

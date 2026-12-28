@@ -17,6 +17,7 @@ mod import;
 mod intro_camera;
 mod knockable;
 mod mcp;
+mod native_road;
 // Decoder/address layer for the `edit_mesh` tool registered in a later change.
 pub mod mesh_edit;
 mod object_import;

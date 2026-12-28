@@ -21,6 +21,7 @@ use std::{collections::BTreeMap, sync::Arc};
 pub(super) struct GameplayEdits {
     pub(super) route: Option<Arc<Circuit>>,
     pub(super) installed_surfaces: BTreeMap<PrimitiveId, u8>,
+    pub(super) native_road: BTreeMap<PrimitiveId, crate::native_road::GridEdit>,
 }
 
 pub(super) struct PreparedSurfaces {
@@ -31,7 +32,7 @@ pub(super) struct PreparedSurfaces {
 
 impl GameplayEdits {
     pub(super) fn changed(&self) -> bool {
-        self.route.is_some() || !self.installed_surfaces.is_empty()
+        self.route.is_some() || !self.installed_surfaces.is_empty() || !self.native_road.is_empty()
     }
 }
 
@@ -382,6 +383,55 @@ impl Document {
         crp_export::write_surfaces(self.road_geometry_source(), &overrides)
     }
 
+    pub(crate) fn inspect_native_road(
+        &self,
+        id: PrimitiveId,
+    ) -> Result<crate::native_road::Inspection> {
+        anyhow::ensure!(
+            !self.is_generated_circuit() && self.circuit_road.is_none(),
+            "Open a native track without an authored circuit; generated routes own their collision ribbon"
+        );
+        crate::native_road::inspect(&self.gameplay_geometry_bytes()?, id)
+    }
+    pub(crate) fn refine_native_road(
+        &mut self,
+        edits: Vec<crate::native_road::GridEdit>,
+        commit: bool,
+    ) -> Result<bool> {
+        anyhow::ensure!(
+            !self.is_generated_circuit() && self.circuit_road.is_none(),
+            "Open a native track without an authored circuit; generated routes own their collision ribbon"
+        );
+        anyhow::ensure!(
+            (1..=crate::native_road::MAX_BATCH).contains(&edits.len()),
+            "expected 1..128 target grids"
+        );
+        let mut next = (*self.gameplay).clone();
+        let mut seen = std::collections::BTreeSet::new();
+        for edit in edits {
+            let id = (edit.article_id, edit.primitive_id);
+            anyhow::ensure!(seen.insert(id), "duplicate target {id:?}");
+            anyhow::ensure!(
+                !self
+                    .geometry_objects()
+                    .any(|o| o.source == crate::objects::MeshKey::Crp(id.0) && o.changed()),
+                "target article also has a pending transform"
+            );
+            next.native_road.insert(id, edit);
+        }
+        crate::native_road::drop_unchanged(&self.track_geometry, &mut next.native_road)?;
+        let changed = next.native_road != self.gameplay.native_road;
+        if changed {
+            crate::native_road::write(&self.track_geometry, &next.native_road)?;
+        }
+        if changed && commit {
+            self.commit(Edit::Gameplay {
+                before: Arc::clone(&self.gameplay),
+                after: Arc::new(next),
+            });
+        }
+        Ok(changed)
+    }
     pub(super) fn gameplay_geometry_bytes(&self) -> Result<Vec<u8>> {
         let geometry = self.geometry_without_intro()?;
         crp_export::write_intro_cameras(geometry, &self.intro_cameras)
@@ -391,6 +441,14 @@ impl Document {
         let changed = if let Some(route) = &self.gameplay.route {
             let baseline = self.road_baseline()?;
             let geometry = self.route_geometry(route, &baseline)?;
+            if self.gameplay.installed_surfaces.is_empty() {
+                geometry
+            } else {
+                crp_export::write_surfaces(&geometry, &self.gameplay.installed_surfaces)?
+            }
+        } else if !self.gameplay.native_road.is_empty() {
+            let geometry =
+                crate::native_road::write(&self.track_geometry, &self.gameplay.native_road)?;
             if self.gameplay.installed_surfaces.is_empty() {
                 geometry
             } else {

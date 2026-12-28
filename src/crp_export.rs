@@ -2899,7 +2899,13 @@ mod intro_camera_tests {
         };
         assert_eq!(untouched(&old, &decoded), untouched(&parsed, &updated));
         std::fs::write(&target, updated).unwrap();
-        crate::enhanced_export::preserve_geometry_markers(&path, &target).unwrap();
+        crate::enhanced_export::preserve_geometry_markers_from_snapshot(
+            &path,
+            &std::fs::read(&path).unwrap(),
+            &target,
+            true,
+        )
+        .unwrap();
         println!(
             "External intro CRP: {} -> {}; {} opening shot(s)",
             path.display(),

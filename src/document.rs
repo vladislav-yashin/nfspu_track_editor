@@ -36,6 +36,8 @@ use nfs_physics::collision::TriangleGrid;
 pub(crate) mod circuit_update;
 #[path = "document_gameplay.rs"]
 mod gameplay;
+#[path = "document_native_save.rs"]
+mod native_save;
 
 pub type Position = [f32; 3];
 
@@ -419,6 +421,8 @@ pub struct Document {
     saved_cameras: Option<Saved<Vec<Position>>>,
     saved_scene: Option<Saved<Vec<Option<ObjectTransform>>>>,
     saved_geometry: Option<Saved<BTreeMap<usize, Option<ObjectTransform>>>>,
+    saved_native_road: BTreeMap<crate::crp_export::PrimitiveId, crate::native_road::GridEdit>,
+    native_markers: [native_save::MarkerState; 2],
     saved_textures: Option<Saved<Replacements>>,
     textures: Option<TextureCatalog>,
     replacements: Replacements,
@@ -449,6 +453,7 @@ pub struct SaveReport {
 
 #[derive(Clone, Copy)]
 enum SavedResource {
+    Marker(usize),
     Camera,
     Scene,
     Geometry,
@@ -623,6 +628,11 @@ impl Document {
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
+            saved_native_road: Default::default(),
+            native_markers: [
+                native_save::MarkerState::Missing,
+                native_save::MarkerState::Missing,
+            ],
             saved_textures: None,
             textures: None,
             replacements: Replacements::new(),
@@ -644,6 +654,10 @@ impl Document {
     ) {
         self.objects = objects;
         self.object_scene = object_scene;
+        if self.files.package.is_some() {
+            self.native_markers =
+                native_save::markers(&self.installation.join(&self.files.geometry));
+        }
         self.track_geometry = track_geometry;
     }
 
@@ -701,6 +715,11 @@ impl Document {
             saved_cameras: None,
             saved_scene: None,
             saved_geometry: None,
+            saved_native_road: Default::default(),
+            native_markers: [
+                native_save::MarkerState::Missing,
+                native_save::MarkerState::Missing,
+            ],
             saved_textures: None,
             // Detached edit preparation never reads the texture catalogue.
             textures: None,
@@ -2992,7 +3011,9 @@ impl Document {
     pub fn has_unsaved_changes(&self) -> bool {
         self.has_in_place_changes()
             || self.has_edge_changes()
-            || self.gameplay.changed()
+            || self.gameplay.route.is_some()
+            || !self.gameplay.installed_surfaces.is_empty()
+            || self.gameplay.native_road != self.saved_native_road
             || self.sky.changed()
             || !self.intro_cameras.is_empty()
             || self.has_knockables()
@@ -3079,7 +3100,8 @@ impl Document {
 
     pub fn has_in_place_changes(&self) -> bool {
         self.circuit_road.is_none()
-            && (self.cameras_changed()
+            && (self.gameplay.native_road != self.saved_native_road
+                || self.cameras_changed()
                 || objects_changed(self.scene_objects(), &self.saved_scene)
                 || self.geometry_objects_changed()
                 || self.textures_changed()
@@ -3421,6 +3443,12 @@ impl Document {
             file.sync_all()?;
         }
         self.sky.stage(snapshot.path(), &self.files.id)?;
+        self.stage_native_markers(
+            &snapshot
+                .path()
+                .join(native_path(&self.files.geometry, ".crp")),
+            !generated,
+        )?;
         let (validation_slices, validation_prepared) = match &circuit {
             Some(circuit) => (circuit.slices()?, Some(circuit.prepare_gameplay()?)),
             None => (Vec::new(), None),
@@ -3487,6 +3515,27 @@ impl Document {
         }
     }
 
+    // World transforms/deletion alter positions, normals, bounds or remove
+    // draws, not the remaining diffuse or sampler bindings. Road subdivision,
+    // physics-only material clones, CmAn and native props likewise preserve
+    // them. New materials/private meshes and regenerated roads need proof.
+    fn marker_semantics_preserved(&self) -> bool {
+        self.gameplay.route.is_none()
+            && self.circuit_road.is_none()
+            && self.imports.is_empty()
+            && !self.mesh_assets_changed()
+    }
+    fn stage_native_markers(&self, destination: &Path, native_pipeline: bool) -> Result<()> {
+        crate::enhanced_export::preserve_geometry_markers_from_snapshot(
+            &self.installation.join(&self.files.geometry),
+            self.saved_geometry
+                .as_ref()
+                .map_or(self.track_geometry.as_slice(), |s| s.bytes.as_slice()),
+            destination,
+            native_pipeline && self.marker_semantics_preserved(),
+        )
+    }
+
     fn prepare_installed_export(
         &self,
         package: &InstalledPackage,
@@ -3509,6 +3558,7 @@ impl Document {
         };
         let imports_changed = self.imports_changed();
         if self.gameplay.changed()
+            || self.gameplay.native_road != self.saved_native_road
             || imports_changed
             || self.geometry_objects_changed()
             || !self.intro_cameras.is_empty()
@@ -3568,26 +3618,12 @@ impl Document {
                     .with_context(|| format!("Cannot copy package file {name}"))?;
             }
         }
-        if (!self.intro_cameras.is_empty()
-            || self.has_knockables()
-            || self.native_geometry_edited())
-            && !self.gameplay.changed()
-            && !imports_changed
-            && !self
-                .geometry_objects()
-                .any(|object| object.changed() && object.native_knockable.is_none())
-            && !self.mesh_assets_changed()
-            && self.circuit_road.is_none()
-            && let Some(relative) =
-                package.resource(&crate::import::package_track_path(&self.files.id, ".crp"))
-        {
-            crate::enhanced_export::preserve_geometry_markers(
-                &self.installation.join(relative),
-                &snapshot
-                    .path()
-                    .join(crate::import::package_track_path(&self.files.id, ".crp")),
-            )?;
-        }
+        self.stage_native_markers(
+            &snapshot
+                .path()
+                .join(crate::import::package_track_path(&self.files.id, ".crp")),
+            true,
+        )?;
         self.sky.stage(snapshot.path(), &self.files.id)?;
         let mut report = crate::validation::validate_distributable(snapshot.path(), &self.files.id);
         self.add_blend_warning(&mut report);
@@ -3864,7 +3900,14 @@ impl Document {
     }
 
     pub fn save_changes(&mut self) -> SaveReport {
+        self.save_changes_internal(false)
+    }
+    fn save_changes_internal(&mut self, preview: bool) -> SaveReport {
         let mut report = SaveReport::default();
+        if self.files.package.is_none() && !self.gameplay.native_road.is_empty() {
+            report.failed.push("Native collision on a stock track requires Stage track or an enhanced package export".to_owned());
+            return report;
+        }
         if self.has_knockables() || self.native_geometry_edited() {
             report.failed.push(
                 "Pending native prop placements require Stage track or an enhanced package export"
@@ -3958,19 +4001,36 @@ impl Document {
                     self.scene_bytes(),
                 )?;
             }
-            if geometry_changed || imports_changed {
+            if geometry_changed
+                || imports_changed
+                || self.gameplay.native_road != self.saved_native_road
+            {
                 let expected = self
                     .saved_geometry
                     .as_ref()
                     .map_or_else(|| self.track_geometry.clone(), |saved| saved.bytes.clone());
-                push_prepared(
-                    &mut prepared,
-                    SavedResource::Geometry,
-                    &self.installation,
-                    &self.files.geometry,
-                    expected,
-                    self.geometry_bytes(),
-                )?;
+                let bytes = if self.gameplay.native_road.is_empty() {
+                    self.geometry_bytes()?
+                } else {
+                    anyhow::ensure!(
+                        self.gameplay.route.is_none()
+                            && self.gameplay.installed_surfaces.is_empty(),
+                        "Stage mixed gameplay edits"
+                    );
+                    self.gameplay_geometry_bytes()?
+                };
+                if bytes != expected {
+                    let write = PendingWrite {
+                        path: self.installation.join(&self.files.geometry),
+                        expected,
+                        bytes,
+                    };
+                    self.prepare_geometry_markers(&mut prepared, &write)?;
+                    prepared.push(PreparedSave {
+                        kind: SavedResource::Geometry,
+                        write,
+                    });
+                }
             }
             if textures_changed || imports_changed {
                 let catalog = self
@@ -4001,6 +4061,47 @@ impl Document {
         if prepared.is_empty() {
             return report;
         }
+        if let Some(package) = self.files.package.as_ref() {
+            let verify = (|| -> Result<()> {
+                package.refresh(&self.installation)?;
+                let dir = self.installation.join(&package.directory).canonicalize()?;
+                ensure!(
+                    file_transaction::pending_recovery(&dir)?.is_none(),
+                    "Reopen the package to recover a pending save"
+                );
+                let mut unique = BTreeSet::new();
+                for item in &prepared {
+                    let p = &item.write.path;
+                    let canonical = p.canonicalize()?;
+                    ensure!(
+                        fs::symlink_metadata(p)?.file_type().is_file()
+                            && canonical.parent() == Some(&dir),
+                        "Save target is outside the open package"
+                    );
+                    ensure!(
+                        unique.insert(canonical),
+                        "Two prepared resources refer to the same installed file"
+                    );
+                }
+                Ok(())
+            })();
+            if let Err(e) = verify {
+                report.failed.push(format!("{e:#}"));
+                return report;
+            }
+        }
+        if preview {
+            for i in &prepared {
+                if !fs::read(&i.write.path).is_ok_and(|v| v == i.write.expected) {
+                    report
+                        .failed
+                        .push("Resource changed on disk; reopen the package".into());
+                    return report;
+                }
+            }
+            report.saved = prepared.into_iter().map(|p| p.write.path).collect();
+            return report;
+        }
         let saved = file_transaction::save(
             &self.installation,
             prepared.iter().map(|prepared| &prepared.write),
@@ -4015,6 +4116,9 @@ impl Document {
         for prepared in prepared {
             let bytes = prepared.write.bytes;
             match prepared.kind {
+                SavedResource::Marker(i) => {
+                    self.native_markers[i] = native_save::MarkerState::Bytes(bytes);
+                }
                 SavedResource::Camera => {
                     let state = self.camera_positions().collect();
                     self.saved_cameras = Some(Saved { state, bytes });
@@ -4028,6 +4132,7 @@ impl Document {
                         .geometry_objects()
                         .map(|object| (object.id, object_state(object)))
                         .collect();
+                    self.saved_native_road = self.gameplay.native_road.clone();
                     self.saved_geometry = Some(Saved { state, bytes });
                 }
                 SavedResource::Textures => {

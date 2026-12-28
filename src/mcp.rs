@@ -920,6 +920,15 @@ struct OpenTrackRequest {
 
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct SaveInstalledRequest {
+    document_id: String,
+    expected_revision: u64,
+    /// False previews the exact existing files; true overwrites them in the game.
+    confirm_overwrite: bool,
+}
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
 struct HistoryTarget {
     document_id: String,
     expected_revision: u64,
@@ -1118,6 +1127,29 @@ struct AssetPreviewRequest {
     max_dimension: Option<u32>,
 }
 
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+struct NativeRoadRequest {
+    document_id: String,
+    expected_revision: u64,
+    #[serde(flatten)]
+    action: NativeRoadAction,
+}
+#[derive(Deserialize, rmcp::schemars::JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+enum NativeRoadAction {
+    Inspect {
+        article_id: usize,
+        primitive_id: usize,
+    },
+    Preview {
+        grids: Vec<crate::native_road::GridEdit>,
+    },
+    Apply {
+        grids: Vec<crate::native_road::GridEdit>,
+    },
+}
 #[derive(Deserialize, rmcp::schemars::JsonSchema)]
 #[schemars(crate = "rmcp::schemars")]
 struct TrackGeometryRequest {
@@ -3981,6 +4013,7 @@ impl EditorTools {
         let mut context = json!(Document::context(document.as_ref()));
         if let Some(document) = document.as_ref() {
             context["environment"] = document.environment_context();
+            context["in_place_save"] = json!({"tool":"save_installed_track","target_directory":document.installed_save_target(),"available_for_document":document.installed_save_target().is_some(),"effect":"overwrite existing files inside this installed CustomTracks package"});
         }
         CallToolResult::structured(context)
     }
@@ -4352,6 +4385,77 @@ impl EditorTools {
         }) {
             Ok(page) => CallToolResult::structured(page),
             Err(error) => geometry_error("page_too_large", format!("{error:#}")),
+        }
+    }
+
+    #[tool(
+        description = "Save changes IN PLACE into the currently open existing installed CustomTracks track in the game. This overwrites its on-disk files; it is NOT staging, exporting, creating or installing a track. Read get_editor_context.in_place_save first. confirm_overwrite=false previews exact target paths; true writes them transactionally. No target path may be supplied. Stock tracks and staging-only edits are rejected."
+    )]
+    fn save_installed_track(
+        &self,
+        Parameters(request): Parameters<SaveInstalledRequest>,
+    ) -> CallToolResult {
+        let mut active = self.document.lock().expect("editor state");
+        let result = (|| {
+            let doc = active
+                .as_mut()
+                .context("Open an existing installed track first")?;
+            doc.check_revision(&request.document_id, request.expected_revision)?;
+            let saved = doc.save_installed(request.confirm_overwrite)?;
+            if saved["committed"] == true {
+                self.ui.request_repaint();
+            }
+            Ok(saved)
+        })();
+        match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => gameplay_error(error, "installed_save_failed"),
+        }
+    }
+
+    #[tool(
+        description = "Inspect, preview or apply native collision-only Road grid refinements. Use article_id and primitive_id from probe_collision. XZ and winding are derived from the source; supply world Y metres, row-major along × across. Preview and apply require the same current revision and use the same validation, including shared edges. Does not write files: explicitly call save_installed_track to overwrite this track in the game, or export_enhanced_package for a separate copy."
+    )]
+    fn edit_native_road_collision(
+        &self,
+        Parameters(request): Parameters<NativeRoadRequest>,
+    ) -> CallToolResult {
+        let mut active = self.document.lock().expect("editor state");
+        let result: Result<Value> = (|| {
+            let document = active.as_mut().context("Open a track first")?;
+            document.check_revision(&request.document_id, request.expected_revision)?;
+            let limits = json!({"batch":crate::native_road::MAX_BATCH,"total_targets":crate::native_road::MAX_TOTAL,"corners_per_primitive":crate::native_road::MAX_CORNERS,"max_vertical_metres":5.0});
+            let body = match request.action {
+                NativeRoadAction::Inspect {
+                    article_id,
+                    primitive_id,
+                } => {
+                    json!({"mode":"inspect","target":document.inspect_native_road((article_id,primitive_id))?})
+                }
+                action => {
+                    let (grids, apply) = match action {
+                        NativeRoadAction::Preview { grids } => (grids, false),
+                        NativeRoadAction::Apply { grids } => (grids, true),
+                        _ => unreachable!(),
+                    };
+                    let count = grids.len();
+                    let changed = document.refine_native_road(grids, apply)?;
+                    if apply && changed {
+                        self.ui.request_repaint();
+                    }
+                    json!({"mode":if apply{"apply"}else{"preview"},"would_change":changed,"committed":apply&&changed,"target_count":count})
+                }
+            };
+            let mut out = body;
+            out["revision"] = json!(document.revision());
+            out["document_id"] = json!(request.document_id);
+            out["coordinates"] = json!("world metres: Y up; along rows, across columns");
+            out["limits"] = limits;
+            Ok(out)
+        })();
+        match result {
+            Ok(value) => CallToolResult::structured(value),
+            Err(error) => gameplay_error(error, "invalid_native_road"),
         }
     }
 
@@ -5370,6 +5474,9 @@ impl Drop for Endpoint {
 
 #[cfg(test)]
 mod tests {
+    mod native_road_tests {
+        include!("native_road_http_tests.rs");
+    }
     use super::*;
     use std::{
         collections::HashSet,

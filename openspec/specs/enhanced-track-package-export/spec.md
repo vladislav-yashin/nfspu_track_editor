@@ -254,13 +254,18 @@ Enhanced exports SHALL provide an unchecked desktop option and an optional MCP B
 
 #### Scenario: Legacy export
 
-- **WHEN** the option is omitted or false
-- **THEN** no marker or extra loader requirement is emitted, even if a sidecar exists in the source
+- **WHEN** the option is omitted or false and no valid source marker can be preserved
+- **THEN** no sampler marker or extra loader requirement is emitted, even if an invalid sidecar exists in the source
 
 #### Scenario: Invalid request
 
 - **WHEN** an MCP caller supplies a non-Boolean option
 - **THEN** no archive is published
+
+#### Scenario: Preserve an eligible installed marker
+
+- **WHEN** the option is omitted or false and an existing valid sampler marker can be preserved without changing its rendering semantics
+- **THEN** the exported sampler marker is bound to the exact shipped geometry.
 
 ### Requirement: Export a generated circuit with collision shoulders
 
@@ -285,3 +290,10 @@ The Enhanced MCP exporter SHALL accept an optional local collision sidecar for a
 - **WHEN** a caller selects malformed, oversized or non-overlapping collision data
 - **THEN** the exporter reports the problem and publishes no ZIP
 - **AND** the active editor state and the source files remain unchanged
+
+### Requirement: Preserve digest-bound renderer markers after native collision edits
+Staging, enhanced package export and explicit in-place saving SHALL bind each previously valid renderer marker to the exact exported CRP when the change preserves its rendering semantics. An absent, malformed or stale source marker SHALL NOT be upgraded implicitly.
+
+#### Scenario: Collision refinement changes only invisible geometry
+- **WHEN** a track with correctly bound diffuse and sampler markers is staged after a native collision edit
+- **THEN** both new markers refer to the digest of the staged CRP and the source package is untouched.
