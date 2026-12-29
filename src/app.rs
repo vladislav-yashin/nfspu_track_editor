@@ -38,6 +38,8 @@ use self::glb_import::GlbImportDialog;
 
 const COMPACT_WIDTH: f32 = 1000.0;
 const COMPACT_INSPECTOR_WIDTH: f32 = 244.0;
+const SCENE_PANEL_WIDTH: f32 = 344.0;
+const COMPACT_SCENE_PANEL_WIDTH: f32 = 190.0;
 const SCENE_ROW_HEIGHT: f32 = 28.0;
 const AXIS_X: Color32 = Color32::from_rgb(224, 108, 117);
 const AXIS_Y: Color32 = Color32::from_rgb(152, 195, 121);
@@ -1723,7 +1725,7 @@ impl Editor {
         let shared = self.document.clone();
         let mut state = shared.lock().expect("editor state");
         let previous_tab = self.scene_tab;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.scene_tab, SceneTab::Objects, "Objects");
             ui.selectable_value(&mut self.scene_tab, SceneTab::Cameras, "Cameras");
             ui.selectable_value(&mut self.scene_tab, SceneTab::Edges, "Edges")
@@ -1834,7 +1836,7 @@ impl Editor {
     fn object_list(&mut self, ui: &mut egui::Ui, document: &mut Document, palette: Palette) {
         let mut create = false;
         let mut create_knockable = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let response = ui.add_enabled(
                 document.can_create_objects(),
                 egui::Button::new("Add object…"),
@@ -4042,7 +4044,11 @@ impl eframe::App for Editor {
             )
             .show_inside(ui, |ui| self.footer(ui, palette));
         egui::Panel::left("scene")
-            .exact_size(if compact { 190.0 } else { 224.0 })
+            .exact_size(if compact {
+                COMPACT_SCENE_PANEL_WIDTH
+            } else {
+                SCENE_PANEL_WIDTH
+            })
             .resizable(false)
             .frame(workspace_frame(palette, Chrome::Panel))
             .show_inside(ui, |ui| self.scene_panel(ui, palette));
@@ -5729,6 +5735,107 @@ mod tests {
                 assert_eq!(committed[id].model, preview[id].model);
                 for instances in [&before, &preview, &cancelled, &committed] {
                     assert_eq!(instances[id].selected, id == 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scene_panel_width_is_stable_when_a_track_is_opened() {
+        let root = tempfile::tempdir().unwrap();
+        for (window_width, panel_width) in [
+            (1250.0, SCENE_PANEL_WIDTH),
+            (750.0, COMPACT_SCENE_PANEL_WIDTH),
+        ] {
+            for theme in [egui::Theme::Dark, egui::Theme::Light] {
+                let camera = "CAMERA_ELEMENT 4\n1 2 3\n1 0 0 0 1 0 0 0 1\nLong camera name";
+                let mut document = Document::new(
+                    root.path().to_owned(),
+                    crate::document::track_fixture(),
+                    camera.as_bytes().to_vec(),
+                    &nfs_formats::scn::Scene::parse(camera).unwrap(),
+                )
+                .unwrap();
+                let mut edg = 29087u32.to_le_bytes().to_vec();
+                edg.extend(0x10u32.to_le_bytes());
+                edg.extend(crate::crp_export::floats([0.0, 0.0, 0.0, 0.0, 0.0, 5.0]));
+                document.edges = Some(CollisionEdges::parse(edg).unwrap());
+                let name = "CNK0000L (28 GREYCLIFF_NORM3_SECONDARY)".repeat(4);
+                let objects = vec![crate::objects::Object::scene_placement(
+                    0,
+                    name.clone(),
+                    name,
+                    1213419078,
+                    Transform::new([0.0; 3]),
+                )];
+                document.load_objects(objects, None, Vec::new());
+                let mut editor = test_editor(document);
+                let document = editor.document.lock().unwrap().take().unwrap();
+                let ctx = egui::Context::default();
+                crate::theme::install(&ctx);
+                ctx.set_theme(theme);
+                let input = || egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(window_width, 800.0),
+                    )),
+                    ..Default::default()
+                };
+                let layout = |editor: &mut Editor| {
+                    let mut measurement = (0.0, 0.0);
+                    let output = ctx.run_ui(input(), |ui| {
+                        let start = ui.cursor().min.x;
+                        let palette = Palette::of(theme);
+                        let panel = egui::Panel::left("scene")
+                            .exact_size(panel_width)
+                            .resizable(false)
+                            .frame(workspace_frame(palette, Chrome::Panel))
+                            .show_inside(ui, |ui| editor.scene_panel(ui, palette));
+                        measurement = (panel.response.rect.width(), ui.cursor().min.x - start);
+                    });
+                    if editor.scene_tab == SceneTab::Objects
+                        && editor.document.lock().unwrap().is_some()
+                    {
+                        let mut button_rows = Vec::new();
+                        for label in ["Add object…", "Add knockable", "Import GLB…"] {
+                            let row = output.shapes.iter().find_map(|shape| {
+                                let egui::Shape::Text(text) = &shape.shape else {
+                                    return None;
+                                };
+                                (text.galley.text() == label
+                                    && shape
+                                        .clip_rect
+                                        .expand(1.0)
+                                        .contains_rect(text.visual_bounding_rect()))
+                                .then_some(text.visual_bounding_rect().center().y)
+                            });
+                            button_rows.push(row.unwrap_or_else(|| {
+                                panic!("control {label} is clipped at {panel_width}")
+                            }));
+                        }
+                        if panel_width == SCENE_PANEL_WIDTH {
+                            assert!(
+                                button_rows
+                                    .iter()
+                                    .all(|y| (*y - button_rows[0]).abs() <= 1.0),
+                                "all three actions must share a row: {button_rows:?}"
+                            );
+                        }
+                    }
+                    measurement
+                };
+                let empty = layout(&mut editor);
+                assert!((empty.0 - panel_width).abs() <= 1.0, "empty: {empty:?}");
+                *editor.document.lock().unwrap() = Some(document);
+                for tab in [SceneTab::Objects, SceneTab::Cameras, SceneTab::Edges] {
+                    editor.scene_tab = tab;
+                    for _ in 0..2 {
+                        let loaded = layout(&mut editor);
+                        assert!(
+                            (loaded.0 - empty.0).abs() <= 1.0 && (loaded.1 - empty.1).abs() <= 1.0,
+                            "window {window_width}, theme {theme:?}, empty {empty:?}, loaded {loaded:?}"
+                        );
+                    }
                 }
             }
         }
