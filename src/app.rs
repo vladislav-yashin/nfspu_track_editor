@@ -268,9 +268,42 @@ struct ObjectDrag {
     angle_delta: f32,
 }
 
+fn application_icon() -> Result<egui::IconData> {
+    eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon.png"))
+        .context("Cannot decode the Track Editor icon")
+}
+
+#[cfg(test)]
+#[test]
+fn application_icon_assets() {
+    let icon = application_icon().expect("valid application PNG");
+    assert_eq!((icon.width, icon.height), (256, 256));
+    assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    assert!(icon.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 0));
+    assert!(icon.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255));
+
+    let ico = include_bytes!("../assets/app-icon.ico");
+    assert_eq!(&ico[..4], &[0, 0, 1, 0]);
+    assert_eq!(u16::from_le_bytes([ico[4], ico[5]]), 7);
+    let mut sizes = Vec::new();
+    for entry in ico[6..6 + 7 * 16].as_chunks::<16>().0 {
+        let dim = |v| if v == 0 { 256 } else { u16::from(v) };
+        let width = dim(entry[0]);
+        assert_eq!(width, dim(entry[1]));
+        let length = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
+        let offset = u32::from_le_bytes(entry[12..16].try_into().unwrap()) as usize;
+        assert!(length > 0 && offset >= 6 + 7 * 16 && offset + length <= ico.len());
+        sizes.push(width);
+    }
+    sizes.sort_unstable();
+    assert_eq!(sizes, [16, 24, 32, 48, 64, 128, 256]);
+}
+
 pub fn run(installation: Option<PathBuf>, track_id: Option<String>) -> Result<()> {
+    let icon = application_icon()?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
             .with_inner_size([1250.0, 800.0])
             .with_min_inner_size([750.0, 480.0]),
         depth_buffer: 24,
