@@ -11,6 +11,16 @@ NFSPU Track editor is a desktop editor for **Need for Speed: Porsche Unleashed**
 - **MCP automation.** A loopback-only MCP server exposes context reads, atomic edits and batches, previews, viewport screenshots, exports, and staged track installation.
 - **Transactional output.** Validate and publish changes atomically, with recovery journals for interrupted saves and source-preserving edits for untouched bytes.
 
+## Screenshots
+
+**Object editing on Farmland:** select a scenery object, adjust its transform using the gizmo or inspector, and inspect its textures.
+
+![NFSPU Track Editor object editing on Farmland, with selection and transform gizmo](docs/screenshots/farmland-object-editor.png)
+
+**Collision-edge editing in Monaco:** inspect the selected edge, edit endpoints and choose the wall material.
+
+![NFSPU Track Editor collision-edge editing in Monaco, with highlighted boundaries](docs/screenshots/monaco-collision-edges.png)
+
 ## Contents
 
 - [Run on Windows](#run-on-windows)
