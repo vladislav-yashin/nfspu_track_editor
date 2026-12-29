@@ -20,6 +20,8 @@ This reference covers the local loopback MCP server and its editor tools. See [R
 - [Inspect, import or clear a sky](#inspect-import-or-clear-a-sky)
 - [Create a sky without a donor](#create-a-sky-without-a-donor)
 - [Edit and probe gameplay through MCP](#edit-and-probe-gameplay-through-mcp)
+  - [Refine native road collision](#refine-native-road-collision)
+  - [Save the existing track in the game](#save-the-existing-track-in-the-game)
   - [Add, delete, or replace collision edges](#add-delete-or-replace-collision-edges)
   - [Read a racing line](#read-a-racing-line)
 
@@ -48,7 +50,7 @@ No credential is required. The endpoint accepts connections only from loopback, 
 
 Document-changing tools require the current `document_id` and `expected_revision` from a read such as `get_editor_context` or `list_objects`. A stale target, another open document or a missing document returns `conflict` without changing the revision, history, selection, pending editor input or dirty state.
 
-Every successful edit creates exactly one entry in the same Undo and Redo history as the toolbar, increments the revision once and clears Redo. Read-only inspection and probe tools leave the revision and history unchanged. MCP edits change the in-memory document only; use **Save changes** or an export or staging tool to write files. `get_editor_context` reports `can_undo` and `can_redo`; both are false when no track is open.
+Every successful edit creates exactly one entry in the same Undo and Redo history as the toolbar, increments the revision once and clears Redo. Read-only inspection and probe tools leave the revision and history unchanged. MCP edits change the in-memory document only; use the desktop **Save changes**, explicit MCP `save_installed_track` for the existing game-installed custom package, or an export/staging tool to write files. `get_editor_context` reports `can_undo` and `can_redo`; both are false when no track is open.
 
 Call `undo` or `redo` with the current document ID and revision to traverse that shared history. The endpoint queues one history request at a time and returns `editor_busy` if another is already waiting.
 
@@ -1322,3 +1324,31 @@ A failed read changes no editor state and can be retried after the cause is corr
 The result contains `document_id`, `revision`, and a `probes` array with one point or eight corner results. Each entry includes `reason`, `contact`, `on_road_suppressed`, and the tested `segment`. The `patch` under the point and the `start_patch` used for a sweep give flags, height, surface type, and source IDs when available. An `edge` gives the record ID, material, and projected contact point. On a crossing, `push_target`, `push_target_patch`, `push`, and `normal_speed` describe the response. A static point query includes the nearest EDG edge.
 
 The pinned OpenUnleashed wall rules report `wall_contact`, `on_road_suppression`, `missing_start_patch`, `push_target_off_road`, or `no_contact`. The probe covers patch and EDG geometry for one evaluation. Vehicle dynamics, scene props, damage, and full-lap behavior are checked in the game. The probe preserves the document revision and history.
+
+### Refine native road collision
+
+Use `probe_collision` to identify a collision-only native Road article and primitive. Read `get_editor_context` and inspect the target via `edit_native_road_collision`:
+
+```json
+{"document_id":"<current>","expected_revision":12,"mode":"inspect","article_id":3,"primitive_id":6}
+```
+
+The response contains the original/effective grid, flags and material. World coordinates are XYZ in metres, **Y up**. `along` runs from the first cross-section to the last; `across` runs between the two edge vertices of each row. Do not infer this ordering from compass direction. Grid vertices and requested heights are stored row-major, across changing fastest. Compare against visible asphalt from `get_track_geometry` and nearby probes. Inspect neighbouring pieces too: stacked roads, curbs or barriers can have very different heights at the same XZ. The tool does not guess which visual layer is asphalt.
+
+For example, given an inspected flat quad at Y=10, subdivide into 2×2 cells and raise only the centre by 0.15 m. Replace example IDs, revision and **all** heights with inspected values:
+
+```json
+{"document_id":"<current>","expected_revision":12,"mode":"preview","grids":[{"article_id":3,"primitive_id":6,"along":[0,0.5,1],"across":[0,0.5,1],"heights":[10,10,10,10,10.15,10,10,10,10]}]}
+```
+
+Repeat the *same* request with `mode:"apply"` at that revision. One batch is one undoable in-memory edit. No file is written. Probe again after applying. X/Z comes from bilinear interpolation of the native anchors; triangle winding, primitive identity and material remain unchanged. Keep all four source corner heights exactly and preserve outside-edge profiles within 1 mm. Include both adjacent primitives with identical edge profiles in the same edited set when changing a shared edge. A seam also shared by an unedited third Road is rejected. Limits: 128 unique primitives/request, 512 active targets, 2–17 increasing fractions per axis with endpoints 0 and 1, at most 16 cells (96 triangle corners) per primitive, ±5 m from the bilinear source ribbon. Supported: untransformed Road world article with a hidden LOD0 type-3 quad or this tool's canonical refined grid, matching position/UV indices and uniform per-corner diffuse. Visible geometry, arbitrary imported triangle networks and generated route documents are not native grid targets. Use their respective editing tools; unsupported layouts fail without changing the document.
+
+### Save the existing track in the game
+
+**`save_installed_track` overwrites the currently open, already installed `CustomTracks` package in the selected game installation**. It does not create, install, export or stage a track. It takes no destination path. Inspect `get_editor_context.in_place_save.target_directory` and `track_id` before calling it. Use a staged export instead if the original should remain unmodified.
+
+1. Preview: `{"document_id":"<current>","expected_revision":13,"confirm_overwrite":false}`. Check the absolute `installation`, `target_directory`, `track_id` and `would_write`. Empty means nothing needs saving.
+2. Commit intentionally: send the same request with `confirm_overwrite:true`. Read `saved_files`, `dirty` and `committed`. A successful save updates baselines, not the content revision; undo/redo still work. Save again to persist an undo.
+3. Reopen or use the game's next track load to pick up saved files. A save is not a hot reload.
+
+Supports the desktop in-place save set (e.g. supported camera/scene/texture edits), plus native Road collision. Operations that require staging, including EDG, regenerated routes, surface overrides, private mesh edits, sky/intro/knockable or environment changes, are not partially written by this tool. Stock tracks, manifest remapping, changed external inputs and pending recovery journals are refused. Reopen to recover/reconcile instead of retrying against stale identity. For isolated collision-only changes, each previously authentic diffuse/sampler marker is rebound to the new CRP SHA-256 in the same save transaction. Missing or invalid markers are not enabled. The loader's strict checks remain in force.

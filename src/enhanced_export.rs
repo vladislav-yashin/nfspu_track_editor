@@ -500,6 +500,13 @@ fn geometry_sidecar(path: &Path, suffix: &str) -> PathBuf {
     name.into()
 }
 
+pub(crate) fn geometry_bytes_digest(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 fn geometry_digest(path: &Path) -> Result<String> {
     use std::fmt::Write as _;
     let mut input = fs::File::open(path)?;
@@ -532,8 +539,8 @@ fn verified_geometry_markers(geometry: &Path) -> Result<Vec<(&'static str, Strin
         let text = format!("{prefix} {hash}\n");
         let path = geometry_sidecar(geometry, suffix);
         if path
-            .metadata()
-            .is_ok_and(|info| info.len() == text.len() as u64)
+            .symlink_metadata()
+            .is_ok_and(|info| info.file_type().is_file() && info.len() == text.len() as u64)
             && fs::read(&path).is_ok_and(|bytes| bytes == text.as_bytes())
         {
             result.push((suffix, text));
@@ -542,14 +549,29 @@ fn verified_geometry_markers(geometry: &Path) -> Result<Vec<(&'static str, Strin
     Ok(result)
 }
 
-/// Rebind a sidecar only when the caller changed no rendering data, e.g. CmAn.
-pub(crate) fn preserve_geometry_markers(source: &Path, destination: &Path) -> Result<()> {
+/// Rebind only markers valid for both the on-disk input and the actual
+/// immutable snapshot that produced this output. A concurrent package swap
+/// must not confer marker eligibility on an unrelated editor document.
+pub(crate) fn preserve_geometry_markers_from_snapshot(
+    source: &Path,
+    snapshot: &[u8],
+    destination: &Path,
+    allow_rebind: bool,
+) -> Result<()> {
     let markers = verified_geometry_markers(source)?;
     if markers.is_empty() {
         return Ok(());
     }
+    let snapshot_hash = geometry_bytes_digest(snapshot);
     let hash = geometry_digest(destination)?;
-    for (suffix, _) in markers {
+    // Identity is proof even for a pipeline that may otherwise author new materials.
+    if !allow_rebind && hash != snapshot_hash {
+        return Ok(());
+    }
+    for (suffix, source_text) in markers {
+        if !source_text.ends_with(&format!(" {snapshot_hash}\n")) {
+            continue;
+        }
         let (_, prefix) = GEOMETRY_MARKERS
             .iter()
             .find(|(kind, _)| *kind == suffix)

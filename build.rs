@@ -1,6 +1,17 @@
 use std::{env, fs, path::PathBuf};
 
+mod app_icon_resource;
+
 fn main() {
+    println!("cargo:rerun-if-changed=assets/app-icon.ico");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let target = env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH");
+        let object = app_icon_resource::icon_object(include_bytes!("assets/app-icon.ico"), &target);
+        let path = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("app-icon.obj");
+        fs::write(&path, object).expect("Cannot write the Track Editor icon object");
+        println!("cargo:rustc-link-arg-bins={}", path.display());
+    }
+
     const SOURCE_VAR: &str = "NFS5_TRACK_LOADER_ASI";
     println!("cargo:rerun-if-env-changed={SOURCE_VAR}");
     let supplied = env::var_os(SOURCE_VAR).map(PathBuf::from);

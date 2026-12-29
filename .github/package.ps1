@@ -7,6 +7,8 @@ if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne $version) {
 }
 
 $exe = 'target/release/nfspu-track-editor.exe'
+node .github/verify-icon.mjs $exe assets/app-icon.ico
+if ($LASTEXITCODE) { throw 'Icon verification failed' }
 node -e "const fs=require('node:fs'), asi=fs.readFileSync(process.env.NFS5_TRACK_LOADER_ASI); if (!asi.length || !fs.readFileSync(process.argv[1]).includes(asi)) throw Error('Embedded Track Loader missing or different'); console.log('Verified embedded ASI bytes:', asi.length)" $exe
 if ($LASTEXITCODE) { throw 'Loader verification failed' }
 
